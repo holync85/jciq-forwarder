@@ -41,7 +41,7 @@ class TestNowLater(unittest.TestCase):
         self.assertTrue(self.host.dispatch('/now', chat=-55, topic=77))
         self.assertEqual(self.wire.call_args.args[1]['text'], expected)
         self.assertEqual(self.wire.call_args.args[1]['message_thread_id'], 77)
-        self.assertEqual(self.ask('/times 11.42pm', now), 'Times 11.42pm\n🇲🇾 MM\n🇹🇭 222')
+        self.assertEqual(self.ask('/times 11.42pm', now), expected.replace('Now', 'Times 11.42pm', 1))
         self.assertIn('🇹🇭 222/908', self.ask('/now', self.at(25)))
         self.db.cancel(booking_id)
         self.assertEqual(self.ask('/now', now), 'Now\n🇲🇾 MM\n🇹🇭 222/908\n🇲🇾 LX👉12:10am')
@@ -81,3 +81,21 @@ class TestNowLater(unittest.TestCase):
                             overnight={'A1': ('🇲🇾', True), 'B1': ('🇹🇭', True)})
         self.assertEqual(self.ask('/now', self.at(25, 15)), 'Now\n🇹🇭 A1👉2:30am')
 
+    def test_times_shows_first_full_slot_from_requested_time_in_private_and_sp(self):
+        self.roster({'MM': ('🇲🇾', True), '908': ('🇹🇭', False), '222': ('🇹🇭', True)})
+        self.book('908', self.at(24), 60, 1)
+        self.book('222', self.at(24), 30, 2)
+        # At the time of the query both jobs are over. Midnight is in the same duty day.
+        now = self.at(25, 15)
+        expected = 'Times 12am\n🇲🇾 MM\n🇹🇭 222👉12:30am\n🇹🇭 908👉1am'
+        self.assertEqual(self.ask('/times 12am', now), expected)
+        # The same query sent before midnight must put the jobs on the next civil date.
+        self.assertEqual(self.ask('/times 12am', self.at(22)), expected)
+        self.assertTrue(self.host.dispatch('/times@TestBot 12am', chat=fixture.DESK, topic=7))
+        reply = self.wire.call_args.args[1]
+        self.assertEqual((reply['text'], reply['message_thread_id']), (expected, 7))
+        self.assertEqual(self.ask('/times 1am', now), 'Times 1am\n🇲🇾 MM\n🇹🇭 222/908')
+        # An extra short job splits 908's remaining time into gaps shorter than two hours.
+        self.book('908', self.at(26), 15, 3)
+        self.assertEqual(self.ask('/times 12am 2h', now),
+                         'Times 12am · 2h\n🇲🇾 MM\n🇹🇭 222👉12:30am')
