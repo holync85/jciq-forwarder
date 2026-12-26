@@ -1519,12 +1519,10 @@ class BookingBot:
                 text = "查询跨过凌晨 3 点换班，所需的上班名单还没齐。"
             self.reply(message, text)
             return
-        finish = end.strftime("%H:%M") if end.date() == start.date() else end.strftime("%d/%m %H:%M")
-        heading = f"{start:%H:%M}–{finish} 有空的上班编号"
         if not rows:
-            self.reply(message, heading + "：暂无")
+            self.reply(message, "Now\n暂无")
             return
-        self.reply_grouped_codes(message, heading, rows)
+        self.reply_grouped_codes(message, "Now", rows)
 
     def duty(self, message, args):
         day = duty_day(self.now())
