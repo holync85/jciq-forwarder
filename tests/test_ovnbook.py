@@ -71,6 +71,12 @@ class TestOvernightBook(unittest.TestCase):
         self.assertNotIn('internal note', text)
         self.assertEqual(payload['entities'], [{'type':'pre', 'offset':0, 'length':len(text.encode('utf-16-le'))//2}])
         self.assertNotIn('parse_mode', payload)
+        buttons = [b for row in payload['reply_markup']['inline_keyboard'] for b in row]
+        self.assertEqual([b['text'] for b in buttons], ['复制表格'])
+        copy = buttons[0]['copy_text']['text']
+        self.assertIn('10/02/2028', copy)
+        self.assertIn("23:00→次日07:00\tNorth 🧸\tA2+A1\t'=Two workers package\t100+20=120", copy)
+        self.assertLessEqual(len(copy.encode('utf-16-le')) // 2, 256)
         self.assertTrue(self.db.cancel(second))
         self.private(OWNER)
         text = self.wire.call_args.args[1]['text']
@@ -140,6 +146,18 @@ class TestOvernightBook(unittest.TestCase):
         for order in orders:
             self.assertEqual(combined.count('\t'+order.codes[0]+'\t'), 1)
         self.assertEqual(combined.count('合计 RM13000'), 1)
+        messages = list(booking.overnight_report_messages(DAY, orders))
+        all_buttons = []
+        for _, keyboard in messages:
+            buttons = [b for row in keyboard['inline_keyboard'] for b in row]
+            self.assertTrue(1 <= len(buttons) <= 10)
+            all_buttons.extend(buttons)
+        self.assertEqual([b['text'] for b in all_buttons],
+                         [f'复制表格 {i}/{len(all_buttons)}' for i in range(1, len(all_buttons)+1)])
+        copy = ''.join(b['copy_text']['text'] for b in all_buttons)
+        self.assertTrue(all(1 <= len(b['copy_text']['text'].encode('utf-16-le'))//2 <= 256 for b in all_buttons))
+        for order in orders:
+            self.assertEqual(copy.count('\t'+order.codes[0]+'\t'), 1)
 
     def test_long_single_arrangement_has_lossless_unicode_continuations(self):
         for service in ['X' * 4200, '🐼' * 2050]:
@@ -154,3 +172,7 @@ class TestOvernightBook(unittest.TestCase):
                 copied = ''.join(pages)
                 self.assertIn(f'\t{service}\t7\t0\t7', copied)
                 self.assertEqual(copied.count('共 1 单'), 1)
+                parts = [b['copy_text']['text'] for _, k in booking.overnight_report_messages(DAY, [order])
+                         for row in k['inline_keyboard'] for b in row]
+                self.assertTrue(all(1 <= len(part.encode('utf-16-le')) // 2 <= 256 for part in parts))
+                self.assertIn(f'\t{service}\t7', ''.join(parts))
