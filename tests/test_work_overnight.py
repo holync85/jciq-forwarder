@@ -146,3 +146,102 @@ class TestWorkOvernight(unittest.TestCase):
         self.original(text=CONFIRMATION.replace('400','800'), edited=True)
         self.assertIn('编辑消息不会改动预约', self.wire.call_args.args[1]['text'])
         self.assertEqual(self.report()[0].total, 420)
+
+    def test_work_ordinary_default_and_explicit_duration_are_not_overnight_orders(self):
+        self.db.set_default(90, 'T71')
+        self.original('t71 12am RM250')
+        first = self.db.lookup(GROUP, 3)
+        midnight = (NOW + timedelta(days=1)).replace(hour=0, minute=0)
+        self.assertEqual((first.start, first.end, first.state), (midnight, midnight + timedelta(hours=1), 'sent'))
+        self.assertEqual(self.translated, ['t71 12am RM250'])
+        self.wire.assert_not_called()
+        for mid, suffix in [(4, '2h'), (5, '2小时')]:
+            self.original(f'T71 2028-02-{mid+8} 12am 250 {suffix}', mid=mid)
+            row = self.db.lookup(GROUP, mid)
+            self.assertEqual(row.end - row.start, timedelta(hours=2))
+            self.assertEqual(self.db.overnight_orders(row.start.date() - timedelta(days=1)), [])
+        window = (NOW, midnight + timedelta(hours=3))
+        self.db.import_duty(NOW.date(), ['T71'], int(NOW.timestamp()), 1, int(NOW.timestamp()),
+                            windows={'T71':window}, overnight={'T71':('🇹🇭',True)})
+        self.assertEqual(self.db.available_codes(midnight - timedelta(hours=1), 60), ['T71'])
+        self.assertEqual(self.db.available_codes(midnight, 60), [])
+        self.assertEqual(self.db.overnight_starts(NOW), [('T71', '🇹🇭', int(first.end.timestamp()))])
+        self.assertEqual(self.report(), [])
+
+    def test_work_ordinary_filters_messages_and_preserves_sp_topic_in_dual_role(self):
+        self.db.set_route('T72', -18)
+        for extra in ({'sender_chat':{'id':GROUP}}, {'from':{'id':3,'is_bot':True}},
+                      {'sender_business_bot':{'id':7}}, {'via_bot':{'id':7}},
+                      {'forward_origin':{'type':'user'}}, {'is_automatic_forward':True}):
+            self.original('T71 12am 250', **extra)
+        for text in ('T71 12am 250？', '取消 T71 12am 250', 'T71 12am 250 报价', 'T71 12am 250 8h OVN'):
+            self.original(text)
+        self.original('T71 12am 250', chat=-44)
+        self.assertEqual(self.count(), 0)
+        self.wire.assert_not_called()
+        self.original('T72 12am 250')
+        self.assertIn('绑定不符', self.wire.call_args.args[1]['text'])
+        self.wire.reset_mock()
+        self.db.add_source(GROUP, topic=4)
+        self.original('T71 12am 250', mid=6, topic=4)
+        self.assertEqual(self.db.lookup(GROUP, 6).target_chat, GROUP)
+        self.assertEqual(self.translated[-1], 'T71 12am 250')
+        self.wire.assert_not_called()
+        self.original('T72 12am 250', mid=7, topic=4)
+        self.assertEqual(self.db.lookup(GROUP, 7).target_chat, -18)
+        self.assertEqual(self.wire.call_args_list[0].args[1]['chat_id'], -18)
+
+    def test_work_ordinary_reconciles_preexisting_operator_marker_and_future_sp_event(self):
+        midnight = (NOW + timedelta(days=1)).replace(hour=0, minute=0)
+        with self.db._write() as cn:
+            cn.execute("INSERT INTO bookings(source_chat,source_message,code,starts,ends,amount,target_chat,state) "
+                       "VALUES(?,?,?,?,?,?,?,'sent')", (GROUP,-101,'T71',int(midnight.timestamp()),
+                                                       int(midnight.timestamp())+3600,'250',GROUP))
+        original = self.db.lookup(GROUP, -101)
+        self.original('T71 12am 250.00', mid=11)
+        self.assertTrue(self.db.has_work_confirmation(GROUP, 11))
+        self.wire.assert_not_called()
+        self.original('T71 12am 250', mid=12, chat=SOURCE)
+        self.assertEqual(self.wire.call_count, 1)
+        self.assertEqual(self.wire.call_args.args[1]['chat_id'], SOURCE)
+        self.assertIn('已登记', self.wire.call_args.args[1]['text'])
+        self.assertEqual(self.count(), 1)
+        self.assertTrue(self.db.cancel(original.id))
+        self.original('T71 12am 250.00', mid=11)
+        self.original('T71 12am 250', mid=12, chat=SOURCE)
+        self.assertEqual(self.count(), 1)
+        self.original('T71 12am 250', mid=13)
+        self.assertEqual(self.count(), 2)
+        self.assertEqual(self.db.lookup(GROUP,13).state, 'sent')
+
+    def test_worker_match_on_active_sp_reservation_and_later_conflict_replay(self):
+        self.original('T71 12am 250', mid=11, chat=SOURCE)
+        first = self.db.lookup(SOURCE, 11)
+        self.wire.reset_mock()
+        self.original('T71 12am 250', mid=12)
+        self.wire.assert_not_called()
+        # A repost in a second SP can use the exact work-confirmed reservation.
+        self.db.add_source(-42)
+        self.original('T71 12am 250', mid=15, chat=-42)
+        self.assertIn('已登记', self.wire.call_args.args[1]['text'])
+        self.original('T71 12am 250 2h', mid=13)
+        self.assertIn('已有预约', self.wire.call_args.args[1]['text'])
+        self.assertEqual(self.count(), 1)
+        self.assertTrue(self.db.cancel(first.id))
+        self.original('T71 12am 250', mid=12)
+        self.original('T71 12am 250 2h', mid=13)
+        self.original('T71 12am 250', mid=15, chat=-42)
+        self.assertEqual(self.count(), 1)
+        self.original('T71 12am 250 2h', mid=14)
+        self.assertEqual(self.count(), 2)
+
+    def test_matching_worker_confirmation_while_sp_delivery_is_in_flight(self):
+        midnight = (NOW + timedelta(days=1)).replace(hour=0, minute=0)
+        result = self.db.reserve(SOURCE, 8, 'T71', midnight, 60, '250')
+        self.assertTrue(self.db.claim(result.booking.id))
+        self.original('T71 12am 250')
+        self.assertFalse(self.db.mark_rejected(result.booking.id))
+        self.assertFalse(self.db.mark_uncertain(result.booking.id))
+        self.assertEqual(self.count(), 1)
+        self.assertEqual(self.db.get(result.booking.id).state, 'sent')
+        self.assertEqual(self.report(), [])
