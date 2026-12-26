@@ -1134,6 +1134,7 @@ class Ledger:
         begin = _timestamp(start)
         end = start.astimezone(_LEDGER_MYT) + timedelta(minutes=minutes)
         finish = _timestamp(end)
+        overnight_cutoff = finish + 15 * 60
         first_day = duty_day(start)
         last_day = duty_day(end - timedelta(microseconds=1))
         span = (first_day.isoformat(), last_day.isoformat())
@@ -1170,7 +1171,7 @@ class Ledger:
                     )
                     GROUP BY duty_members.code HAVING COUNT(*) = ?
                     ORDER BY code""",
-                (*span, begin, finish, days_needed, first_day.isoformat(), finish, begin, begin, begin + 75 * 60, days_needed),
+                (*span, begin, finish, days_needed, first_day.isoformat(), finish, begin, begin, overnight_cutoff, days_needed),
             ).fetchall()
             if rows and rows[0]["code"] is None:
                 return None

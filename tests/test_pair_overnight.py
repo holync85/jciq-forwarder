@@ -93,7 +93,7 @@ class PairTest(unittest.TestCase):
         self.original(BRIEF,mid=16)
         self.assertIsNone(self.report()[0].total)
 
-    def test_start_time_guard_checks_future_overnight_types_not_duration_or_query_end(self):
+    def test_preparation_time_applies_only_to_active_overnight_bookings(self):
         at = self.at23 - timedelta(minutes=75)
         self.original(BRIEF,mid=1)
         self.original(BRIEF+'\nHold',chat=ROOM2,mid=2)
@@ -113,6 +113,30 @@ class PairTest(unittest.TestCase):
         self.assertTrue(self.db.mark_rejected(tag.booking.id))
         self.db.reserve(work.SOURCE,28,'T72',midnight,60,'9')
         self.assertEqual(self.db.available_codes(midnight-timedelta(minutes=74),60),['T71','T72'])
+
+    def test_times_and_now_leave_fifteen_minutes_after_the_requested_duration(self):
+        self.original(BRIEF, mid=1)
+        available = '🇹🇭 T71/T72'
+        for hour, minute, clock, duration, expected in (
+            (20, 45, '8.45pm', ' 2h', available),
+            (20, 46, '8.46pm', ' 2小时', '暂无'),
+            (21, 45, '9.45pm', '', available),
+            (21, 46, '9.46pm', '', '暂无'),
+            (22, 15, '10.15pm', ' 30min', available),
+            (22, 16, '10.16pm', ' 30min', '暂无'),
+        ):
+            booking.datetime.now.return_value = self.at23.replace(hour=hour, minute=minute)
+            for cmd in ('/times ' + clock + duration, '/now' + duration):
+                with self.subTest(cmd=cmd, clock=clock):
+                    self.original(cmd, chat=work.SOURCE, mid=2)
+                    self.assertEqual(self.wire.call_args.args[1]['text'].splitlines()[1:], [expected])
+
+    def test_ordinary_booking_allows_a_query_ending_at_its_start(self):
+        self.original('T71 11pm 30', mid=1)
+        for clock, expected in (('9pm', '🇹🇭 T71/T72'), ('9.01pm', '🇹🇭 T72')):
+            with self.subTest(clock=clock):
+                self.original('/times ' + clock + ' 2h', chat=work.SOURCE, mid=2)
+                self.assertEqual(self.wire.call_args.args[1]['text'].splitlines()[1:], [expected])
 
     def test_bad_arithmetic_forwards_and_unbound_routes_never_acquire_one_seat(self):
         self.original(BRIEF,mid=1,forward_origin={'type':'user'})
