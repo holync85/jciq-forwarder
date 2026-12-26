@@ -2038,7 +2038,7 @@ class BookingBot:
         shift_change = start.replace(hour=3, minute=0)
         minutes_left = int((shift_change - start).total_seconds()) // 60
         if not duration and 0 < minutes_left < minutes:
-            self.show_available(message, start, minutes_left, "Now\n可用至 3am", through_close=True)
+            self.show_available(message, start, minutes_left, "Now", through_close=True)
         else:
             self.show_available(message, start, minutes, "Now")
 
