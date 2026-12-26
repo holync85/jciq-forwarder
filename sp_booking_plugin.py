@@ -67,12 +67,12 @@ def duration_minutes(match) -> int:
     return int(quantity)
 
 
-def query_minutes(text: str) -> int:
+def query_minutes(text: str, *, hint="查一小时发 /now，查两小时发 /now 2小时。") -> int:
     if not text:
         return 60
     match = re.fullmatch(_DURATION, text, _FLAGS)
     if not match:
-        raise OrderError("查一小时发 /now，查两小时发 /now 2小时。")
+        raise OrderError(hint)
     return duration_minutes(match)
 
 
@@ -1295,6 +1295,7 @@ def source_topic(message):
 
 HELP = (
     "在有本机器人的群或话题发 /now 查当班编号接下来一小时的空档，/now 2小时 查两小时。\n"
+    "发 /times 9.30pm 查本营业日指定时间起一小时的空档，查两小时可发 /times 9.30pm 2h。\n"
     "发 /ovn 查上午 11 点至次日凌晨 3 点前可以开单、连续有空 8 小时的当班编号。\n"
     "授权账号也可以私聊发 /now 查当前空档，发 /ovn 查过夜空档，发 /ovnbook 查看本营业日已订过夜单，点「复制表格」复制。\n"
     "在工作编号群直接回复原预约「取消」或「cc」，即可释放该编号的时段。\n"
@@ -1520,10 +1521,12 @@ class BookingBot:
         if command in {"/start", "/id"} and private:
             self.reply(message, f"你的 Telegram 用户 ID 是 {sender}。" + ("\n" + HELP if owner else ""))
             return
-        if command in {"/now", "/ovn"}:
+        if command in {"/now", "/ovn", "/times"}:
             if self.owner and (group(message) or can_view_overnight_orders(message, self.owner, self.report_user_id)):
                 if command == "/now":
                     self.show_now(message, " ".join(args))
+                elif command == "/times":
+                    self.show_times(message, args)
                 elif args:
                     self.reply(message, "查询今晚的过夜名单请发送 /ovn。")
                 else:
@@ -1604,6 +1607,37 @@ class BookingBot:
             self.reply(message, str(error))
             return
         start = self.now().astimezone(MYT).replace(second=0, microsecond=0)
+        self.show_available(message, start, minutes, "Now")
+
+    def show_times(self, message, args):
+        hint = "请指定本营业日的查询时间，例如 /times 9.30pm。查两小时可发 /times 9.30pm 2h。"
+        if not args:
+            self.reply(message, hint)
+            return
+        clock, *duration = args
+        if duration and duration[0].lower() in ("am", "pm"):
+            clock += duration.pop(0)
+        try:
+            start = _hotel_clock(clock, duty_day(self.now()))
+            minutes = query_minutes(" ".join(duration), hint=hint)
+        except MorningFormatError:
+            self.reply(message, hint)
+            return
+        except OrderError as error:
+            self.reply(message, str(error))
+            return
+        if 3 <= start.hour < 11:
+            self.reply(message, "可查询的开始时间是上午 11:00 至次日凌晨 03:00 前。")
+            return
+        if start.hour < 3:
+            start += timedelta(days=1)
+        minute = f".{start.minute:02d}" if start.minute else ""
+        heading = f"Times {start.hour % 12 or 12}{minute}{'am' if start.hour < 12 else 'pm'}"
+        if minutes != 60:
+            heading += f" · {minutes // 60}h" if minutes % 60 == 0 else f" · {minutes}min"
+        self.show_available(message, start, minutes, heading)
+
+    def show_available(self, message, start, minutes, heading):
         end = start + timedelta(minutes=minutes)
         rows = self.db.available_code_flags(start, minutes)
         if rows is None:
@@ -1613,9 +1647,9 @@ class BookingBot:
             self.reply(message, text)
             return
         if not rows:
-            self.reply(message, "Now\n暂无")
+            self.reply(message, heading + "\n暂无")
             return
-        self.reply_grouped_codes(message, "Now", rows)
+        self.reply_grouped_codes(message, heading, rows)
 
     def duty(self, message, args):
         day = duty_day(self.now())
@@ -1983,7 +2017,7 @@ def install(bot, owner_id=None):
                 return False
             if cmd == "/ovnbook":
                 return can_view_overnight_orders(data, owner, report_user_id)
-            if cmd in {"/now", "/ovn"}:
+            if cmd in {"/now", "/ovn", "/times"}:
                 return is_group or can_view_overnight_orders(data, owner, report_user_id)
             if cmd == "/agenda":
                 return source or (private and is_owner)
