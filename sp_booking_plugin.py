@@ -998,8 +998,11 @@ class Telegram:
             raise SendUncertain("getUpdates 返回格式无效")
         return updates
 
-    def send(self, chat_id, text, reply_to=None, *, message_thread_id=None, preformatted=False):
+    def send(self, chat_id, text, reply_to=None, *, message_thread_id=None, preformatted=False,
+             reply_markup=None):
         payload = {"chat_id": chat_id, "text": text}
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
         if preformatted:
             # Bot API entity offsets use UTF-16 code units, including non-BMP emoji.
             payload["entities"] = [{"type": "pre", "offset": 0, "length": len(text.encode("utf-16-le")) // 2}]
@@ -1063,13 +1066,12 @@ def _report_cell(value):
     return "'" + cell if cell.startswith(("=", "+", "-", "@")) else cell
 
 
-def _split_report_text(text):
-    # Keep each Telegram pre entity within 4,000 UTF-16 units and never split
-    # a non-BMP character. Continuations can be concatenated without losing text.
+def _split_report_text(text, limit=4000):
+    # UTF-16 units; continuations can be concatenated without losing text.
     encoded = text.encode("utf-16-le")
     start = 0
-    while len(encoded) - start > 8000:
-        stop = start + 8000
+    while len(encoded) - start > limit * 2:
+        stop = start + limit * 2
         if 0xD8 <= encoded[stop - 1] <= 0xDB:
             stop -= 2
         yield encoded[start:stop].decode("utf-16-le")
@@ -1077,40 +1079,114 @@ def _split_report_text(text):
     yield encoded[start:].decode("utf-16-le")
 
 
-def overnight_report_pages(day, orders):
+def _report_header(day):
     title = f"OVN Book · 营业日 {day:%d/%m/%Y} (MYT)"
     columns = "开始\t结束\t来源\t编号\t安排\t基本金额(RM)\t附加(RM)\t总额(RM)"
-    header = title + "\n" + columns
-    page = header
-    with localcontext() as money:
-        largest = max((len(o.total.as_tuple().digits) for o in orders), default=0)
-        money.prec = max(money.prec, largest + len(str(len(orders))) + 2)
-        total = sum((o.total for o in orders), Decimal(0))
-    member_count = 0
+    return title, columns
+
+
+def _report_rows(day, orders):
+    def slot_time(value):
+        days = (value.date() - day).days
+        if days == 1:
+            return "次日" + value.strftime("%H:%M")
+        if days:
+            return value.strftime("%d/%m %H:%M")
+        return value.strftime("%H:%M")
+
     for order in orders:
         start = datetime.fromtimestamp(order.start, MYT)
         end = datetime.fromtimestamp(order.end, MYT)
         service = order.service + (f"（{order.status}）" if order.status else "")
-        row = "\t".join((f"{start:%d/%m %H:%M}", f"{end:%d/%m %H:%M}",
-                         _report_cell(order.agent or order.origin or "未注明"),
-                         _report_cell(" + ".join(order.codes)), _report_cell(service),
-                         format(order.base, "f"), format(order.supplement, "f"), format(order.total, "f")))
-        if page != header and len((page + "\n" + row).encode("utf-16-le")) > 8000:
-            yield page
-            page = header
-        chunks = iter(_split_report_text(page + "\n" + row))
-        page = next(chunks)
-        for continuation in chunks:
-            yield page
-            page = continuation
-        member_count += len(order.codes)
+        source = _report_cell(order.agent or order.origin or "未注明")
+        service = _report_cell(service)
+        base, supplement, total = (format(n,"f") for n in (order.base, order.supplement, order.total))
+        row = "\t".join((f"{start:%d/%m %H:%M}", f"{end:%d/%m %H:%M}", source,
+                         _report_cell(" + ".join(order.codes)), service, base, supplement, total))
+        amount = f"{base}+{supplement}={total}" if order.supplement else total
+        compact = "\t".join((slot_time(start) + "→" + slot_time(end), source,
+                             _report_cell("+".join(order.codes)), service, amount))
+        yield row, compact
+
+
+def _copy_parts(text):
+    """Keep complete TSV rows together where possible, preserving every character."""
+    part = ""
+    for row in text.splitlines(keepends=True):
+        if part and len((part + row).encode("utf-16-le")) > 512:
+            yield part
+            part = ""
+        pieces = iter(_split_report_text(part + row, 256))
+        part = next(pieces)
+        for continuation in pieces:
+            yield part
+            part = continuation
+    if part:
+        yield part
+
+
+def _report_blocks(day, orders):
+    title, columns = _report_header(day)
+    header = title + "\n" + columns
+    copy_header = f"{day:%d/%m/%Y} MYT 时段\t来源\t编号\t安排\t金额(RM)"
+    page, clipboard = header, copy_header
+    # A smaller message than Telegram's text limit keeps its inline keyboard short.
+    page_units = 1200
+    for row, compact in _report_rows(day, orders):
+        if page != header and len((page + "\n" + row).encode("utf-16-le")) > 2 * page_units:
+            yield page, clipboard + "\n"
+            page, clipboard = header, ""
+        if len((header + "\n" + row).encode("utf-16-le")) > 2 * page_units:
+            # A single cell can span several messages. Keep the clipboard schema
+            # consistent and divide its complete row between those same messages.
+            chunks = list(_split_report_text(header + "\n" + row, page_units))
+            copy_row = clipboard + ("\n" if clipboard else "") + compact
+            for i, chunk in enumerate(chunks):
+                page = chunk
+                start = len(copy_row) * i // len(chunks)
+                stop = len(copy_row) * (i + 1) // len(chunks)
+                clipboard = copy_row[start:stop]
+                if i + 1 < len(chunks):
+                    yield page, clipboard
+        else:
+            page += "\n" + row
+            clipboard += ("\n" if clipboard else "") + compact
     if not orders:
         page += "\n暂无已登记过夜订单"
+        clipboard = page
+    with localcontext() as money:
+        largest = max((len(o.total.as_tuple().digits) for o in orders), default=0)
+        money.prec = max(money.prec, largest + len(str(len(orders))) + 2)
+        total = sum((o.total for o in orders), Decimal(0))
+    member_count = sum(len(order.codes) for order in orders)
     summary = f"共 {len(orders)} 单 · {member_count} 个编号 · 合计 RM{total:f}"
-    if len((page + "\n" + summary).encode("utf-16-le")) > 8000:
+    if len((page + "\n" + summary).encode("utf-16-le")) > 2 * page_units:
+        yield page, clipboard + "\n"
+        for part in _split_report_text(title + "\n" + summary, page_units):
+            yield part, part
+    else:
+        with_summary = clipboard + "\n" + summary
+        if len(with_summary.encode("utf-16-le")) <= 512 or not orders:
+            clipboard = with_summary
+        yield page + "\n" + summary, clipboard
+
+
+def overnight_report_pages(day, orders):
+    for page, _ in _report_blocks(day, orders):
         yield page
-        page = title
-    yield from _split_report_text(page + "\n" + summary)
+
+
+def overnight_report_messages(day, orders):
+    pages = [(page, list(_copy_parts(clipboard))) for page, clipboard in _report_blocks(day, orders)]
+    count = sum(len(parts) for _, parts in pages)
+    index = 0
+    for page, parts in pages:
+        buttons = []
+        for part in parts:
+            index += 1
+            label = "复制表格" if count == 1 else f"复制表格 {index}/{count}"
+            buttons.append({"text": label, "copy_text": {"text": part}})
+        yield page, {"inline_keyboard": [buttons[i:i+2] for i in range(0, len(buttons), 2)]}
 
 
 class BookingBot:
@@ -1301,9 +1377,10 @@ class BookingBot:
     def show_overnight_orders(self, message):
         day = duty_day(self.now())
         orders = self.db.overnight_orders(day)
-        for page in overnight_report_pages(day, orders):
+        for page, keyboard in overnight_report_messages(day, orders):
             try:
-                self.tg.send(message["chat"]["id"], page, reply_to=message["message_id"], preformatted=True)
+                self.tg.send(message["chat"]["id"], page, reply_to=message["message_id"],
+                             preformatted=True, reply_markup=keyboard)
             except (SendRejected, SendUncertain):
                 log.warning("过夜订单表发送未确认。")
                 return
@@ -1471,9 +1548,9 @@ class _MessageSender:
         self.chat = message["chat"]["id"]
         self.topic = message.get("message_thread_id") if message.get("is_topic_message") else None
 
-    def send(self, chat_id, text, reply_to=None, *, preformatted=False):
+    def send(self, chat_id, text, reply_to=None, *, preformatted=False, reply_markup=None):
         if preformatted:
-            return self.client.send(chat_id, text, reply_to=reply_to, preformatted=True)
+            return self.client.send(chat_id, text, reply_to=reply_to, preformatted=True, reply_markup=reply_markup)
         if self.topic and chat_id == self.chat and reply_to is not None:
             return self.client.send(chat_id, text, reply_to=reply_to, message_thread_id=self.topic)
         return self.client.send(chat_id, text, reply_to=reply_to)
