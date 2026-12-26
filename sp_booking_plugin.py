@@ -26,13 +26,14 @@ _FLAGS = re.IGNORECASE | re.ASCII
 _CODE = r"[A-Z0-9][A-Z0-9_-]{0,31}"
 _HEADER = re.compile(rf"(?P<code>{_CODE})[ \t]+(?P<body>[\s\S]*)", _FLAGS)
 _LOOKS_LIKE_ORDER = re.compile(
-    r"(?:\d{4}[-/]\d|\d{1,2}(?:[:.]\d|[ \t]*[ap]m?\b)|\d{1,2}[ \t]+(?:RM[ \t]*)?\d)",
+    r"(?:\d{4}[-/]\d|\d{3,4}[ \t]*[ap]m\b|\d{1,2}(?:[:.]\d|[ \t]*[ap]m?\b)|\d{1,2}[ \t]+(?:RM[ \t]*)?\d)",
     _FLAGS,
 )
 _DURATION = r"(?P<duration>\d{1,6}(?:\.\d{1,2})?)[ \t]*(?P<unit>hours?|hrs?|h|jam|小时|minutes?|mins?|m|分钟)"
 _BODY = re.compile(
     r"(?:(?P<date>\d{4}-\d{2}-\d{2})[ \t]+)?"
-    r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?(?:[ \t]*(?P<ampm>am|pm))?"
+    r"(?P<hour>\d{1,2})(?:[:.](?P<minute>\d{2})|(?P<compact_minute>\d{2})(?=[ \t]*[ap]m\b))?"
+    r"(?:[ \t]*(?P<ampm>am|pm))?"
     r"[ \t]+(?:RM[ \t]*)?(?P<amount>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)"
     rf"(?:[ \t]+(?P<ovn_prefix>OVN))?(?:[ \t]+{_DURATION})?(?:[ \t]+(?P<ovn_suffix>OVN))?",
     _FLAGS,
@@ -88,7 +89,7 @@ def parse_order(text: str, sent_at: datetime, *, allow_past: bool = False) -> Or
         raise OrderError(_FORMAT_HINT)
 
     hour = int(body["hour"])
-    minute = int(body["minute"] or 0)
+    minute = int(body["minute"] or body["compact_minute"] or 0)
     if minute > 59:
         raise OrderError("分钟应为 00 至 59。")
     if body["ampm"]:
@@ -164,6 +165,17 @@ def _work_confirmation_lines(message):
             or not re.match(r"OVN\b", lines[2], _FLAGS) or not lines[3].upper().startswith("RM")):
         return None
     return lines
+
+
+def _ordinary_work_line(text):
+    """Accept a single order, optionally preceded by a one-line agent tag."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) == 1:
+        return lines[0]
+    if (len(lines) == 2 and lines[0].lower() != "cc" and re.fullmatch(r"[^\s/@?？]{1,64}", lines[0])
+            and not _NONBOOKING.search(lines[0])):
+        return lines[1]
+    return None
 
 
 def parse_work_overnight(lines, sent_at):
@@ -2021,10 +2033,11 @@ class BookingBot:
             except OrderError as error:
                 self.reply(message, str(error))
                 return True
-        if "\n" in text:
+        order_line = _ordinary_work_line(text)
+        if order_line is None:
             self.observe_work_overnight(message)
             return False
-        header = _HEADER.fullmatch(text)
+        header = _HEADER.fullmatch(order_line)
         if not header or not _LOOKS_LIKE_ORDER.match(header["body"]) or re.search(r"\bOVN\b", header["body"], _FLAGS):
             return False
         target = self.db.get_route(header["code"])
@@ -2036,7 +2049,7 @@ class BookingBot:
         if not _direct_worker_author(message) or _NONBOOKING.search(text):
             return True
         try:
-            order = parse_order(text, datetime.fromtimestamp(message["date"], MYT))
+            order = parse_order(order_line, datetime.fromtimestamp(message["date"], MYT))
         except OrderError as error:
             self.reply(message, str(error))
             return True
