@@ -998,6 +998,11 @@ class Ledger:
 
     def overnight_codes(self, instant: datetime) -> list[tuple[str, str]] | None:
         """Find staff with an eight-hour gap starting before their shift closes."""
+        rows = self.overnight_starts(instant)
+        return None if rows is None else [(code, flags) for code, flags, _ in rows]
+
+    def overnight_starts(self, instant: datetime) -> list[tuple[str, str, int]] | None:
+        """Return each eligible worker's earliest full eight-hour start as a Unix timestamp."""
         day = duty_day(instant)
         hotel_open = datetime.combine(day, time(11), _LEDGER_MYT)
         hotel_close = datetime.combine(day + timedelta(days=1), time(3), _LEDGER_MYT)
@@ -1035,7 +1040,7 @@ class Ledger:
                 if start >= closing:
                     break
             if start < closing:
-                available.append((code, flags))
+                available.append((code, flags, start))
         return available
 
     def claim(self, booking_id):
@@ -1554,33 +1559,50 @@ class BookingBot:
                 return
 
     def show_overnight(self, message):
-        rows = self.db.overnight_codes(self.now())
+        now = self.now().astimezone(MYT).replace(second=0, microsecond=0)
+        rows = self.db.overnight_starts(now)
         if rows is None:
             self.reply(message, "今晚的完整上班名单或过夜资料尚未录入。")
             return
         if not rows:
             self.reply(message, "Ovn list\n暂无")
             return
-        self.reply_grouped_codes(message, "Ovn list", rows)
+        current = _timestamp(now)
+        ready = [(code, flags) for code, flags, start in rows if start == current]
+        later = [(code, flags, start) for code, flags, start in rows if start > current]
+        self.reply_grouped_codes(message, "Ovn list", ready, later=later)
 
-    def reply_grouped_codes(self, message, heading, rows):
+    def reply_grouped_codes(self, message, heading, rows, *, later=()):
         groups = {}
         for code, flags in rows:
             groups.setdefault(flags or "", []).append(code)
         ranks = {"": 6, "🇲🇾": 0, "🇻🇳": 2, "🇹🇭": 3, "🇮🇩": 4, "🇱🇦": 5}
         pages = [heading]
+
+        def flag_key(flags):
+            return ranks.get(flags[:2], 1), flags
+
         def natural_key(code):
             return [int(part) if part.isdigit() else part for part in re.split(r"([0-9]+)", code)]
 
-        for flags in sorted(groups, key=lambda f: (ranks.get(f[:2], 1), f)):
+        def append(part, continuation):
+            if len((pages[-1] + part).encode("utf-16-le")) > 7000:
+                pages.append(heading + continuation)
+            else:
+                pages[-1] += part
+
+        for flags in sorted(groups, key=flag_key):
             group_prefix = "\n" + (flags or "国旗未注明") + " "
             separator = group_prefix
             for code in sorted(groups[flags], key=natural_key):
-                if len((pages[-1] + separator + code).encode("utf-16-le")) > 7000:
-                    pages.append(heading)
-                    separator = group_prefix
-                pages[-1] += separator + code
+                append(separator + code, group_prefix + code)
                 separator = "/"
+        for code, flags, start in sorted(later, key=lambda row: (row[2], flag_key(row[1]), natural_key(row[0]))):
+            local = datetime.fromtimestamp(start, MYT)
+            minute = f":{local.minute:02d}" if local.minute else ""
+            clock = f"{local.hour % 12 or 12}{minute}{'am' if local.hour < 12 else 'pm'}"
+            line = f"\n{flags} {code}👉{clock}"
+            append(line, line)
         for page in pages:
             self.reply(message, page)
 
