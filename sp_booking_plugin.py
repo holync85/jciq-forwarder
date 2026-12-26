@@ -154,6 +154,17 @@ def _direct_worker_author(message, *, allow_quote=False):
             and (allow_quote or not message.get("quote")) and not any(k.startswith("forward_") for k in message))
 
 
+def _can_record_work_reply(message, owner):
+    if not owner or not _direct_worker_author(message, allow_quote=True):
+        return False
+    sender = message["from"]["id"]
+    original = message.get("reply_to_message") or {}
+    return sender == owner or (
+        _direct_worker_author(original) and original["from"]["id"] == sender
+        and original.get("chat", {}).get("id") == message["chat"]["id"]
+    )
+
+
 def _work_confirmation_lines(message):
     if not group(message) or not _direct_worker_author(message):
         return None
@@ -1772,6 +1783,10 @@ class BookingBot:
             self.reply(message, f"{code} 进行中及接下来的预约\n" + ("\n".join(lines) or "当前没有预约。")
                        + (f"\n只显示最近 40 笔，共 {len(rows)} 笔。" if len(rows) > 40 else ""))
             return
+        if (command == "/record" and not args and message.get("reply_to_message") and group(message)
+                and self.db.is_destination(chat) and _can_record_work_reply(message, self.owner)):
+            self.record_work_reply(message, args)
+            return
         if not owner:
             return
         if command == "/help" and private:
@@ -1816,6 +1831,9 @@ class BookingBot:
             self.reply(message, f"{code or '全局'}时长设置：{rule}。")
         elif command == "/record" and group(message) and self.db.is_source(chat, topic):
             self.order(message, " ".join(args), manual=True)
+        elif command == "/record" and group(message) and self.db.is_destination(chat):
+            if _direct_worker_author(message, allow_quote=True):
+                self.record_work_reply(message, args)
         elif command in {"/delivered", "/release"} and private:
             if len(args) != 1 or not re.fullmatch(r"[0-9]{1,12}", args[0]):
                 self.reply(message, "请在命令后填写预约单号，例如 /release 12。")
@@ -1975,6 +1993,35 @@ class BookingBot:
         suffix = (f"{day:%d/%m} 名单已登记，共 {len(codes)} 个当班编号。"
                   if codes is not None else "可在有本机器人的群里用 /now 查看当天名单是否已就绪。")
         self.reply(message, "已绑定本群为早班名单群，群里任何人发布的名单都会识别。" + suffix)
+
+    def record_work_reply(self, message, args):
+        original = message.get("reply_to_message") or {}
+        chat = message["chat"]["id"]
+        mid = original.get("message_id")
+        posted = original.get("date")
+        if (args or original.get("chat", {}).get("id") != chat or type(mid) is not int
+                or not 0 < mid < message["message_id"] or type(posted) is not int or posted <= 0
+                or not _direct_worker_author(original)):
+            self.reply(message, "请直接回复本工作群的普通预约原消息，只发 /record。")
+            return
+        text = original.get("text") or ""
+        line = _ordinary_work_line(text)
+        try:
+            order = parse_order(line, datetime.fromtimestamp(posted, MYT)) if line and not _NONBOOKING.search(text) else None
+        except OrderError as error:
+            self.reply(message, str(error))
+            return
+        if order is None or order.overnight or self.db.get_route(order.code) != chat:
+            self.reply(message, "这条原消息未识别为本工作编号的普通预约。")
+            return
+        result = self.db.reserve(chat, mid, order.code, order.start, order.minutes, order.amount, work_confirmed=True)
+        row = result.booking
+        if result.status in ("new", "matched", "duplicate") and row.state == "sent":
+            self.reply(message, f"已登记 #{row.id} · {row.code} · {interval(row)}。")
+        elif result.status == "conflict":
+            self.reply(message, f"{order.code} 的这个时段已有预约，未新增。")
+        else:
+            self.reply(message, "这条原消息未新增预约。")
 
     def cancel_work_order(self, message):
         target = message.get("reply_to_message")
@@ -2296,7 +2343,10 @@ def install(bot, owner_id=None):
             if cmd == "/duty":
                 return is_owner and (private or source)
             if cmd == "/record":
-                return is_owner and source
+                if is_owner and source:
+                    return True
+                return (is_group and db.is_destination(chat["id"]) and _can_record_work_reply(data, owner)
+                        and (is_owner or len(text.split()) == 1))
             return bool(is_owner and (private and cmd in OWNER_PRIVATE or is_group and cmd in OWNER_GROUP))
         if not source:
             return False
