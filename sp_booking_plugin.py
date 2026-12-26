@@ -26,13 +26,14 @@ _FLAGS = re.IGNORECASE | re.ASCII
 _CODE = r"[A-Z0-9][A-Z0-9_-]{0,31}"
 _HEADER = re.compile(rf"(?P<code>{_CODE})[ \t]+(?P<body>[\s\S]*)", _FLAGS)
 _LOOKS_LIKE_ORDER = re.compile(
-    r"(?:\d{4}[-/]\d|\d{1,2}(?:[:.]\d|[ \t]*[ap]m?\b)|\d{1,2}[ \t]+(?:RM[ \t]*)?\d)",
+    r"(?:\d{4}[-/]\d|\d{3,4}[ \t]*[ap]m\b|\d{1,2}(?:[:.]\d|[ \t]*[ap]m?\b)|\d{1,2}[ \t]+(?:RM[ \t]*)?\d)",
     _FLAGS,
 )
 _DURATION = r"(?P<duration>\d{1,6}(?:\.\d{1,2})?)[ \t]*(?P<unit>hours?|hrs?|h|jam|小时|minutes?|mins?|m|分钟)"
 _BODY = re.compile(
     r"(?:(?P<date>\d{4}-\d{2}-\d{2})[ \t]+)?"
-    r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?(?:[ \t]*(?P<ampm>am|pm))?"
+    r"(?P<hour>\d{1,2})(?:[:.](?P<minute>\d{2})|(?P<compact_minute>\d{2})(?=[ \t]*[ap]m\b))?"
+    r"(?:[ \t]*(?P<ampm>am|pm))?"
     r"[ \t]+(?:RM[ \t]*)?(?P<amount>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)"
     rf"(?:[ \t]+(?P<ovn_prefix>OVN))?(?:[ \t]+{_DURATION})?(?:[ \t]+(?P<ovn_suffix>OVN))?",
     _FLAGS,
@@ -88,7 +89,7 @@ def parse_order(text: str, sent_at: datetime, *, allow_past: bool = False) -> Or
         raise OrderError(_FORMAT_HINT)
 
     hour = int(body["hour"])
-    minute = int(body["minute"] or 0)
+    minute = int(body["minute"] or body["compact_minute"] or 0)
     if minute > 59:
         raise OrderError("分钟应为 00 至 59。")
     if body["ampm"]:
@@ -153,6 +154,17 @@ def _direct_worker_author(message, *, allow_quote=False):
             and (allow_quote or not message.get("quote")) and not any(k.startswith("forward_") for k in message))
 
 
+def _can_record_work_reply(message, owner):
+    if not owner or not _direct_worker_author(message, allow_quote=True):
+        return False
+    sender = message["from"]["id"]
+    original = message.get("reply_to_message") or {}
+    return sender == owner or (
+        _direct_worker_author(original) and original["from"]["id"] == sender
+        and original.get("chat", {}).get("id") == message["chat"]["id"]
+    )
+
+
 def _work_confirmation_lines(message):
     if not group(message) or not _direct_worker_author(message):
         return None
@@ -164,6 +176,17 @@ def _work_confirmation_lines(message):
             or not re.match(r"OVN\b", lines[2], _FLAGS) or not lines[3].upper().startswith("RM")):
         return None
     return lines
+
+
+def _ordinary_work_line(text):
+    """Accept a single order, optionally preceded by a one-line agent tag."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) == 1:
+        return lines[0]
+    if (len(lines) == 2 and lines[0].lower() != "cc" and re.fullmatch(r"[^\s/@?？]{1,64}", lines[0])
+            and not _NONBOOKING.search(lines[0])):
+        return lines[1]
+    return None
 
 
 def parse_work_overnight(lines, sent_at):
@@ -1760,6 +1783,10 @@ class BookingBot:
             self.reply(message, f"{code} 进行中及接下来的预约\n" + ("\n".join(lines) or "当前没有预约。")
                        + (f"\n只显示最近 40 笔，共 {len(rows)} 笔。" if len(rows) > 40 else ""))
             return
+        if (command == "/record" and not args and message.get("reply_to_message") and group(message)
+                and self.db.is_destination(chat) and _can_record_work_reply(message, self.owner)):
+            self.record_work_reply(message, args)
+            return
         if not owner:
             return
         if command == "/help" and private:
@@ -1804,6 +1831,9 @@ class BookingBot:
             self.reply(message, f"{code or '全局'}时长设置：{rule}。")
         elif command == "/record" and group(message) and self.db.is_source(chat, topic):
             self.order(message, " ".join(args), manual=True)
+        elif command == "/record" and group(message) and self.db.is_destination(chat):
+            if _direct_worker_author(message, allow_quote=True):
+                self.record_work_reply(message, args)
         elif command in {"/delivered", "/release"} and private:
             if len(args) != 1 or not re.fullmatch(r"[0-9]{1,12}", args[0]):
                 self.reply(message, "请在命令后填写预约单号，例如 /release 12。")
@@ -1964,6 +1994,35 @@ class BookingBot:
                   if codes is not None else "可在有本机器人的群里用 /now 查看当天名单是否已就绪。")
         self.reply(message, "已绑定本群为早班名单群，群里任何人发布的名单都会识别。" + suffix)
 
+    def record_work_reply(self, message, args):
+        original = message.get("reply_to_message") or {}
+        chat = message["chat"]["id"]
+        mid = original.get("message_id")
+        posted = original.get("date")
+        if (args or original.get("chat", {}).get("id") != chat or type(mid) is not int
+                or not 0 < mid < message["message_id"] or type(posted) is not int or posted <= 0
+                or not _direct_worker_author(original)):
+            self.reply(message, "请直接回复本工作群的普通预约原消息，只发 /record。")
+            return
+        text = original.get("text") or ""
+        line = _ordinary_work_line(text)
+        try:
+            order = parse_order(line, datetime.fromtimestamp(posted, MYT)) if line and not _NONBOOKING.search(text) else None
+        except OrderError as error:
+            self.reply(message, str(error))
+            return
+        if order is None or order.overnight or self.db.get_route(order.code) != chat:
+            self.reply(message, "这条原消息未识别为本工作编号的普通预约。")
+            return
+        result = self.db.reserve(chat, mid, order.code, order.start, order.minutes, order.amount, work_confirmed=True)
+        row = result.booking
+        if result.status in ("new", "matched", "duplicate") and row.state == "sent":
+            self.reply(message, f"已登记 #{row.id} · {row.code} · {interval(row)}。")
+        elif result.status == "conflict":
+            self.reply(message, f"{order.code} 的这个时段已有预约，未新增。")
+        else:
+            self.reply(message, "这条原消息未新增预约。")
+
     def cancel_work_order(self, message):
         target = message.get("reply_to_message")
         if not target or not _direct_worker_author(message, allow_quote=True):
@@ -2021,10 +2080,11 @@ class BookingBot:
             except OrderError as error:
                 self.reply(message, str(error))
                 return True
-        if "\n" in text:
+        order_line = _ordinary_work_line(text)
+        if order_line is None:
             self.observe_work_overnight(message)
             return False
-        header = _HEADER.fullmatch(text)
+        header = _HEADER.fullmatch(order_line)
         if not header or not _LOOKS_LIKE_ORDER.match(header["body"]) or re.search(r"\bOVN\b", header["body"], _FLAGS):
             return False
         target = self.db.get_route(header["code"])
@@ -2036,7 +2096,7 @@ class BookingBot:
         if not _direct_worker_author(message) or _NONBOOKING.search(text):
             return True
         try:
-            order = parse_order(text, datetime.fromtimestamp(message["date"], MYT))
+            order = parse_order(order_line, datetime.fromtimestamp(message["date"], MYT))
         except OrderError as error:
             self.reply(message, str(error))
             return True
@@ -2283,7 +2343,10 @@ def install(bot, owner_id=None):
             if cmd == "/duty":
                 return is_owner and (private or source)
             if cmd == "/record":
-                return is_owner and source
+                if is_owner and source:
+                    return True
+                return (is_group and db.is_destination(chat["id"]) and _can_record_work_reply(data, owner)
+                        and (is_owner or len(text.split()) == 1))
             return bool(is_owner and (private and cmd in OWNER_PRIVATE or is_group and cmd in OWNER_GROUP))
         if not source:
             return False
