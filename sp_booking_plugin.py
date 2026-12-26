@@ -114,7 +114,7 @@ def parse_order(text: str, sent_at: datetime, *, allow_past: bool = False) -> Or
     return Order(header["code"].upper(), start, body["amount"].replace(",", ""), minutes)
 
 
-# Read a morning duty message from a configured sender.
+# Read a morning duty message from the configured group.
 
 _MORNING_HEADER = re.compile(
     r"(?:(?:今日|今天)?上班名单|today['’]s working list)[ \t]*(?:[:：]|\r?\n|$)",
@@ -142,8 +142,13 @@ def parse_morning(text, known_code) -> list[str] | None:
         return []
     if not body:
         raise MorningFormatError("上班名单缺少编号。如当天全员休息，请写「上班名单：无人上班」。")
+    tokens = _SEPARATOR.split(body)
+    if body.endswith(("?", "？")) and not any(
+        valid_code(token) and known_code(token.upper()) for token in tokens
+    ):
+        return None
     codes = []
-    for token in _SEPARATOR.split(body):
+    for token in tokens:
         if not valid_code(token):
             raise MorningFormatError("名单中请只写完整的工作编号，用空格、逗号、顿号或换行分隔。")
         code = token.upper()
@@ -196,7 +201,12 @@ def parse_hotel(text: str) -> HotelRoster | None:
     lines = [clean for line in text.splitlines() if (clean := line.replace("\ufe0f", "").strip())]
     if not any(_HOTEL.fullmatch(line) for line in lines):
         return None
-    if not any(line.startswith(("📅", "⏰")) or _MAIN_HEADING.fullmatch(line) for line in lines):
+    headings = [i for i, line in enumerate(lines) if _MAIN_HEADING.fullmatch(line)]
+    # Group members also post hotel photos and hours. Only roster-shaped messages
+    # can replace or invalidate a day, even when a date and hours are present.
+    has_divider = any(_DIVIDER.fullmatch(line) for line in lines)
+    has_rows = any(_ROW.fullmatch(line) for line in lines)
+    if sum((bool(headings), has_divider, has_rows)) < 2:
         return None
 
     date_fields = [m.groups() for line in lines if (m := _DAY.fullmatch(line))]
@@ -221,7 +231,6 @@ def parse_hotel(text: str) -> HotelRoster | None:
         except OverflowError as exc:
             raise MorningFormatError("酒店营业结束日期无效。", day) from exc
 
-    headings = [i for i, line in enumerate(lines) if _MAIN_HEADING.fullmatch(line)]
     if len(headings) != 1:
         raise MorningFormatError("请核对星号下方的完整工作编号名单。", day)
     main_start = headings[0] + 1
@@ -553,11 +562,11 @@ class Ledger:
                 "VALUES (1,?,?,?)", (chat_id, sender_id, sender_is_chat)
             )
 
-    def is_roster_feed(self, chat_id, sender_id, sender_is_chat):
+    def is_roster_feed(self, chat_id, sender_id=None, sender_is_chat=None):
+        """Match the group, including calls that still pass legacy sender metadata."""
         with self._lock:
             return self._db.execute(
-                "SELECT 1 FROM roster_feed WHERE chat=? AND sender=? AND sender_is_chat=?",
-                (chat_id, sender_id, sender_is_chat)
+                "SELECT 1 FROM roster_feed WHERE chat=?", (chat_id,)
             ).fetchone() is not None
 
     @staticmethod
@@ -593,10 +602,14 @@ class Ledger:
             return date.fromisoformat(row["day"]) if row else None
 
     def import_duty(self, day: date, codes: list[str] | None, sent_at: int,
-                    message_id: int, revision: int, *, windows=None, source_chat=None) -> bool:
+                    message_id: int, revision: int, *, windows=None, source_chat=None,
+                    check_feed=False) -> bool:
         key = day.isoformat()
         stamp = (sent_at, message_id, revision)
         with self._write() as db:
+            # A rebind can occur between parsing a post and acquiring the write lock.
+            if check_feed and not self.is_roster_feed(source_chat):
+                return False
             if source_chat is not None:
                 post = (source_chat, sent_at, message_id)
                 last = db.execute(
@@ -844,7 +857,7 @@ def source_topic(message):
 
 HELP = (
     "在 SP 群发 /now 查当班编号接下来一小时的空档，/now 2小时 查两小时。\n"
-    "在早班名单群中回复发单人的一份原名单，发 /rosterfeed 绑定来源。\n"
+    "在早班名单群中回复一份原名单，发 /rosterfeed。这个群里任何人发布的名单都能更新排班。\n"
     "负责人可用 /duty 查看当班名单，用 /duty 编号 编号 更新整份名单。\n"
     "在 SP 群发 MM 5pm 680，默认约 1 小时。两小时单写 MM 5pm 680 2小时 或 2h。查预约用 /agenda MM。\n"
     "负责人在 SP 群或指定接单话题发 /source，在对应的工作群发 /bind MM。\n"
@@ -1037,24 +1050,24 @@ class BookingBot:
         post = message.get("reply_to_message") or {}
         chat = message["chat"]["id"]
         sender, as_chat = self.author(post)
-        if not sender or post.get("chat", {}).get("id") != chat:
+        if post.get("chat", {}).get("id") != chat:
             self.reply(message, "请在发早班名单的群里，直接回复一条原名单并发送 /rosterfeed。")
             return
-        self.db.set_roster_feed(chat, sender, as_chat)
+        # Keep the original author's metadata for compatibility with older databases.
+        self.db.set_roster_feed(chat, sender or 0, as_chat)
         self.observe_morning(post)
         day = self.db.roster_post_day(chat, post["date"], post["message_id"])
         codes = self.db.read_duty(day) if day else None
         suffix = (f"{day:%d/%m} 名单已登记，共 {len(codes)} 个当班编号。"
                   if codes is not None else "可在 SP 群用 /now 查看当天名单是否已就绪。")
-        self.reply(message, "已绑定这个群和这位名单发布人。" + suffix)
+        self.reply(message, "已绑定本群为早班名单群，群里任何人发布的名单都会识别。" + suffix)
 
     def observe_morning(self, message):
         text = message.get("text") or message.get("caption")
-        sender, as_chat = self.author(message)
-        if not self.owner or not sender or not group(message):
+        if not self.owner or not group(message):
             return False
         chat = message["chat"]["id"]
-        if not self.db.is_roster_feed(chat, sender, as_chat):
+        if not self.db.is_roster_feed(chat):
             return False
         sent = message["date"]
         mid = message["message_id"]
@@ -1065,13 +1078,14 @@ class BookingBot:
             hotel = parse_hotel(text or "")
             if hotel is not None:
                 return self.db.import_duty(hotel.day, list(hotel.windows), sent, mid, revision,
-                                           source_chat=chat, windows=hotel.windows)
+                                           source_chat=chat, windows=hotel.windows, check_feed=True)
             posted_day = duty_day(datetime.fromtimestamp(sent, MYT))
             if posted_day == duty_day(self.now()):
                 day = posted_day
                 codes = parse_morning(text, self.db.get_route)
                 if codes is not None:
-                    return self.db.import_duty(day, codes, sent, mid, revision, source_chat=chat)
+                    return self.db.import_duty(day, codes, sent, mid, revision,
+                                               source_chat=chat, check_feed=True)
             if previous_day is None:
                 return False
             day = previous_day
@@ -1080,7 +1094,8 @@ class BookingBot:
             invalid_day = getattr(error, "day", None) or previous_day or day
             if invalid_day is None:
                 notice = f"早班名单日期需要核对。{error}"
-            elif self.db.import_duty(invalid_day, None, sent, mid, revision, source_chat=chat):
+            elif self.db.import_duty(invalid_day, None, sent, mid, revision,
+                                     source_chat=chat, check_feed=True):
                 notice = f"{invalid_day:%d/%m} 的早班名单需要核对。{error}"
             else:
                 return False
