@@ -146,13 +146,15 @@ class WorkOvernight:
     supplement: int
 
 
-def _work_confirmation_lines(message):
-    if not group(message):
-        return None
+def _direct_worker_author(message):
     sender = message.get("from") or {}
-    if (type(sender.get("id")) is not int or sender["id"] <= 0 or sender.get("is_bot")
-            or message.get("sender_chat") or message.get("via_bot") or message.get("is_automatic_forward")
-            or message.get("external_reply") or message.get("quote") or any(k.startswith("forward_") for k in message)):
+    return (type(sender.get("id")) is int and sender["id"] > 0 and not sender.get("is_bot")
+            and not any(message.get(k) for k in ("sender_chat", "via_bot", "sender_business_bot", "is_automatic_forward", "external_reply", "quote"))
+            and not any(k.startswith("forward_") for k in message))
+
+
+def _work_confirmation_lines(message):
+    if not group(message) or not _direct_worker_author(message):
         return None
     text = message.get("text") or ""
     if "\n" not in text or "ovn" not in text.lower() or _NONBOOKING.search(text):
@@ -671,35 +673,68 @@ class Ledger:
             ).fetchone())
 
     def reserve(self, source_chat, source_message, code, start, minutes, amount, *, topic=None,
-                overnight=False, origin=""):
+                overnight=False, origin="", work_confirmed=False):
         key = _code(code)
         begin = _timestamp(start)
         with self._write() as db:
-            if not self.is_source(source_chat, topic):
+            target = self.get_route(key)
+            if work_confirmed:
+                if source_chat != target or overnight:
+                    return Result("wrong_group")
+            elif not self.is_source(source_chat, topic):
                 return Result("not_source")
             previous = self.lookup(source_chat, source_message)
             if previous:
                 return Result("duplicate", previous)
-            target = self.get_route(key)
+            event = (source_chat, source_message)
+            # This deployed receipt table also links ordinary worker confirmations and SP mirrors.
+            if db.execute("SELECT 1 FROM work_ovn_receipts WHERE chat=? AND message_id=?", event).fetchone():
+                return Result("observed")
             if target is None:
                 return Result("no_route")
-            duration = self.get_default(key) if minutes is None else _duration(minutes)
+            if minutes is None:
+                minutes = 60 if work_confirmed else self.get_default(key)
+            duration = _duration(minutes)
             if not duration:
                 return Result("need_duration")
             finish = _timestamp(start + timedelta(minutes=duration))
             occupied = db.execute(
                 f"SELECT * FROM bookings WHERE code=? AND {OVERLAPS_BOOKING} "
-                "ORDER BY starts, id LIMIT 1",
+                "ORDER BY starts, id LIMIT 2",
                 (key, finish, begin),
-            ).fetchone()
+            ).fetchall()
             if occupied:
-                return Result("conflict", _booking(occupied))
+                existing = _booking(occupied[0])
+                worker_origin = existing.source_chat == existing.target_chat == target
+                if not overnight and not worker_origin and not work_confirmed:
+                    worker_origin = db.execute(
+                        "SELECT 1 FROM work_ovn_receipts WHERE chat=? AND booking_id=? LIMIT 1",
+                        (target, existing.id),
+                    ).fetchone() is not None
+                if work_confirmed or (worker_origin and not overnight):
+                    matches = (len(occupied) == 1 and (occupied[0]["starts"], occupied[0]["ends"]) == (begin, finish)
+                               and Decimal(existing.amount) == Decimal(str(amount))
+                               and not db.execute("SELECT 1 FROM ovn_booking_tags WHERE booking_id=? UNION ALL "
+                                                  "SELECT 1 FROM ovn_order_members WHERE booking_id=?",
+                                                  (existing.id, existing.id)).fetchone())
+                    db.execute("INSERT INTO work_ovn_receipts(chat,message_id,booking_id) VALUES(?,?,?)",
+                               (*event, existing.id if matches else None))
+                    if matches:
+                        if work_confirmed and existing.state != "sent":
+                            db.execute("UPDATE bookings SET state='sent',target_message=? WHERE id=?",
+                                       (source_message, existing.id))
+                        return Result("matched", self.get(existing.id))
+                return Result("conflict", existing)
             inserted = db.execute(
                 "INSERT INTO bookings "
-                "(source_chat,source_message,code,starts,ends,amount,target_chat,state) "
-                "VALUES (?,?,?,?,?,?,?,'held')",
-                (source_chat, source_message, key, begin, finish, str(amount), target),
+                "(source_chat,source_message,code,starts,ends,amount,target_chat,state,target_message) "
+                "VALUES (?,?,?,?,?,?,?,?,?)",
+                (*event, key, begin, finish, str(amount), target,
+                 "sent" if work_confirmed else "held", source_message if work_confirmed else None),
             )
+            if work_confirmed:
+                db.execute("INSERT INTO work_ovn_receipts(chat,message_id,booking_id) VALUES(?,?,?)",
+                           (*event, inserted.lastrowid))
             if overnight:
                 db.execute("INSERT INTO ovn_booking_tags (booking_id,duty_day,origin) VALUES (?,?,?)",
                            (inserted.lastrowid, duty_day(start).isoformat(), origin))
@@ -1385,7 +1420,8 @@ class BookingBot:
 
     def handle(self, message):
         self.observe_morning(message)
-        self.observe_work_overnight(message)
+        if self.observe_work_order(message):
+            return
         text = (message.get("text") or "").strip()
         if not text or message.get("from", {}).get("is_bot") and not message.get("sender_chat"):
             return
@@ -1396,7 +1432,8 @@ class BookingBot:
 
     def on_edit(self, message):
         self.observe_morning(message)
-        self.observe_work_overnight(message, edited=True)
+        if self.observe_work_order(message, edited=True):
+            return
         if not self.owner or not group(message) or not self.db.is_source(message["chat"]["id"], source_topic(message)):
             return
         existing = self.db.lookup(message["chat"]["id"], message["message_id"])
@@ -1629,15 +1666,44 @@ class BookingBot:
                   if codes is not None else "可在有本机器人的群里用 /now 查看当天名单是否已就绪。")
         self.reply(message, "已绑定本群为早班名单群，群里任何人发布的名单都会识别。" + suffix)
 
-    def observe_work_overnight(self, message, *, edited=False):
+    def observe_work_order(self, message, *, edited=False):
         if not self.owner or not group(message):
-            return
-        chat = message["chat"]["id"]
-        mid = message["message_id"]
+            return False
+        chat, mid = message["chat"]["id"], message["message_id"]
         if edited:
             if self.db.has_work_confirmation(chat, mid):
                 self.reply(message, "这笔已登记。编辑消息不会改动预约，如需更改或取消请联系负责人。")
-            return
+                return True
+            return False
+        text = (message.get("text") or "").strip()
+        if "\n" in text:
+            self.observe_work_overnight(message)
+            return False
+        header = _HEADER.fullmatch(text)
+        if not header or not _LOOKS_LIKE_ORDER.match(header["body"]) or re.search(r"\bOVN\b", header["body"], _FLAGS):
+            return False
+        target = self.db.get_route(header["code"])
+        if target != chat:
+            if (_direct_worker_author(message) and target is not None and self.db.is_destination(chat)
+                    and not self.db.is_source(chat, source_topic(message)) and _BODY.fullmatch(header["body"])):
+                self.reply(message, "这条预约的编号与本工作群绑定不符，未登记。请核对编号或工作群。")
+            return False
+        if not _direct_worker_author(message) or _NONBOOKING.search(text):
+            return True
+        try:
+            order = parse_order(text, datetime.fromtimestamp(message["date"], MYT))
+        except OrderError as error:
+            self.reply(message, str(error))
+            return True
+        if order is not None and not order.overnight:
+            result = self.db.reserve(chat, mid, order.code, order.start, order.minutes, order.amount, work_confirmed=True)
+            if result.status == "conflict":
+                self.reply(message, f"{order.code} 的这个时段已有预约，本条未新增。请负责人核对原单。")
+        return True
+
+    def observe_work_overnight(self, message):
+        chat = message["chat"]["id"]
+        mid = message["message_id"]
         lines = _work_confirmation_lines(message)
         if lines is None:
             return
@@ -1723,7 +1789,9 @@ class BookingBot:
                                  topic=source_topic(message), overnight=order.overnight,
                                  origin=message["chat"].get("title") or "")
         booking = result.booking
-        if result.status == "conflict":
+        if result.status == "matched":
+            self.reply(message, f"这笔预约已登记 #{booking.id} · {booking.code} · {interval(booking)}。")
+        elif result.status == "conflict":
             self.reply(message, f"⛔ {order.code} 撞期。已有预约 #{booking.id}，{interval(booking)}。请换时间，这笔未发到工作群。")
         elif result.status == "no_route":
             self.reply(message, f"编号 {order.code} 还没绑定工作群，请负责人先到对应群发 /bind {order.code}，再重新下单。")
@@ -1744,10 +1812,12 @@ class BookingBot:
             try:
                 target_message = self.tg.send(booking.target_chat, notice)
             except SendRejected:
-                self.db.mark_rejected(booking.id)
+                if not self.db.mark_rejected(booking.id):
+                    return
                 self.reply(message, f"⚠️ #{booking.id} 发送被 Telegram 拒绝，已释放时段。请负责人检查工作群和发言权限后重新下单。")
             except SendUncertain:
-                self.db.mark_uncertain(booking.id)
+                if not self.db.mark_uncertain(booking.id):
+                    return
                 self.reply(message, f"⚠️ #{booking.id} 送达情况待核对，{interval(booking)} 已保留。请负责人先检查 {booking.code} 工作群。")
             else:
                 self.db.mark_sent(booking.id, target_message)
@@ -1819,6 +1889,8 @@ def install(bot, owner_id=None):
         is_group = chat["type"] in {"group", "supergroup"}
         source = is_group and db.is_source(chat["id"], source_topic(data))
         is_owner = data.get("from", {}).get("id") == owner and not data.get("sender_chat")
+        if edited and source and db.has_work_confirmation(chat["id"], data["message_id"]):
+            return False
         if edited and source and db.lookup(chat["id"], data["message_id"]):
             return True
         if text.startswith("/"):
@@ -1843,11 +1915,13 @@ def install(bot, owner_id=None):
         if not source:
             return False
         try:
-            return parse_order(text, datetime.fromtimestamp(data["date"], MYT)) is not None
+            order = parse_order(text, datetime.fromtimestamp(data["date"], MYT))
+            return order is not None and (order.overnight or db.get_route(order.code) != chat["id"])
         except OrderError:
             # Ordinary chat like "meet 5pm tomorrow" belongs to the translator.
             # A malformed order headed by a registered code can be corrected in SP.
-            return db.get_route(text.split(None, 1)[0]) is not None
+            target = db.get_route(text.split(None, 1)[0])
+            return target is not None and target != chat["id"]
 
     def handler_for(message):
         return BookingBot(db, _MessageSender(client, message.json), owner, username,
@@ -1859,7 +1933,7 @@ def install(bot, owner_id=None):
         try:
             handler = handler_for(message)
             handler.observe_morning(message.json)
-            handler.observe_work_overnight(message.json, edited=edited)
+            handler.observe_work_order(message.json, edited=edited)
         except Exception as error:
             log.exception("群内登记同步失败（%s）。", type(error).__name__)
         # A roster may contain photos also needed by the existing forwarder.
