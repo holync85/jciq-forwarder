@@ -1,0 +1,1224 @@
+"""Booking and availability for the existing JCIQ Telegram bot. Register with install(bot)."""
+import http.client
+import json
+import logging
+import os
+import re
+import sqlite3
+import sys
+import threading
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
+from urllib import error, parse, request
+
+
+# Parse a single Telegram booking, using Malaysian civil time.
+
+MYT = timezone(timedelta(hours=8), "MYT")
+_FLAGS = re.IGNORECASE | re.ASCII
+_CODE = r"[A-Z0-9][A-Z0-9_-]{0,31}"
+_HEADER = re.compile(rf"(?P<code>{_CODE})[ \t]+(?P<body>[\s\S]*)", _FLAGS)
+_LOOKS_LIKE_ORDER = re.compile(
+    r"(?:\d{4}[-/]\d|\d{1,2}(?:[:.]\d|[ \t]*[ap]m?\b)|\d{1,2}[ \t]+(?:RM[ \t]*)?\d)",
+    _FLAGS,
+)
+_DURATION = r"(?P<duration>\d{1,6}(?:\.\d{1,2})?)[ \t]*(?P<unit>hours?|hrs?|h|小时|minutes?|mins?|m|分钟)"
+_BODY = re.compile(
+    r"(?:(?P<date>\d{4}-\d{2}-\d{2})[ \t]+)?"
+    r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?(?:[ \t]*(?P<ampm>am|pm))?"
+    r"[ \t]+(?:RM[ \t]*)?(?P<amount>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)"
+    rf"(?:[ \t]+{_DURATION})?",
+    _FLAGS,
+)
+_FORMAT_HINT = "请按「编号 时间 金额」写一笔预约，例如 MM 5pm 680 1h。指定日期时，请在编号和时间之间加上 YYYY-MM-DD。"
+
+
+class OrderError(ValueError):
+    """Booking-like input that requires clarification."""
+
+
+@dataclass(frozen=True)
+class Order:
+    code: str
+    start: datetime
+    amount: str
+    minutes: int | None
+
+
+def valid_code(code: str) -> bool:
+    return re.fullmatch(_CODE, code, _FLAGS) is not None
+
+
+def duration_minutes(match) -> int:
+    quantity = Decimal(match["duration"])
+    if match["unit"].lower().startswith("h") or match["unit"] == "小时":
+        quantity *= 60
+    if not 1 <= quantity <= 1440 or quantity != quantity.to_integral_value():
+        raise OrderError("预约时长应为 1 至 1440 的整数分钟，例如 1.5h 或 90min。")
+    return int(quantity)
+
+
+def query_minutes(text: str) -> int:
+    if not text:
+        return 60
+    match = re.fullmatch(_DURATION, text, _FLAGS)
+    if not match:
+        raise OrderError("查一小时发 /now，查两小时发 /now 2小时。")
+    return duration_minutes(match)
+
+
+def parse_order(text: str, sent_at: datetime, *, allow_past: bool = False) -> Order | None:
+    """Return None for chatter and raise OrderError for a malformed order."""
+    if sent_at.tzinfo is None or sent_at.utcoffset() is None:
+        raise ValueError("sent_at must be timezone-aware")
+    header = _HEADER.fullmatch(text.strip())
+    if not header or not _LOOKS_LIKE_ORDER.match(header["body"]):
+        return None
+    body = _BODY.fullmatch(header["body"])
+    if not body:
+        raise OrderError(_FORMAT_HINT)
+
+    hour = int(body["hour"])
+    minute = int(body["minute"] or 0)
+    if minute > 59:
+        raise OrderError("分钟应为 00 至 59。")
+    if body["ampm"]:
+        if not 1 <= hour <= 12:
+            raise OrderError("AM/PM 时间应为 1 至 12 点，例如 12am 或 5:30pm。")
+        hour = hour % 12 + (12 if body["ampm"].lower() == "pm" else 0)
+    elif body["minute"] is None or hour > 23:
+        raise OrderError("请写明 AM/PM，或使用 24 小时制，例如 5pm 或 17:00。")
+
+    now = sent_at.astimezone(MYT).replace(second=0, microsecond=0)
+    day = now.date()
+    if body["date"]:
+        try:
+            day = date.fromisoformat(body["date"])
+        except ValueError as exc:
+            raise OrderError("请检查预约日期，格式为 YYYY-MM-DD。") from exc
+    elif hour < 3 <= now.hour:
+        day += timedelta(days=1)
+    start = datetime.combine(day, time(hour, minute), MYT)
+    if start < now and not (allow_past and body["date"]):
+        raise OrderError("这个预约时间已经过去。请核对日期和时间，按「编号 YYYY-MM-DD 时间 金额」重发。")
+
+    minutes = duration_minutes(body) if body["duration"] is not None else None
+    # A default duration can be filled in later, up to 24 hours.
+    try:
+        start + timedelta(minutes=minutes or 1440)
+    except OverflowError as exc:
+        raise OrderError("预约结束日期超出范围，请检查时间和时长。") from exc
+    return Order(header["code"].upper(), start, body["amount"].replace(",", ""), minutes)
+
+
+# Read a morning duty message from a configured sender.
+
+_MORNING_HEADER = re.compile(
+    r"(?:(?:今日|今天)?上班名单|today['’]s working list)[ \t]*(?:[:：]|\r?\n|$)",
+    re.IGNORECASE | re.ASCII,
+)
+_SEPARATOR = re.compile(r"[\s,，、]+")
+
+
+class MorningFormatError(ValueError):
+    def __init__(self, message, day=None):
+        super().__init__(message)
+        self.day = day
+
+
+def parse_morning(text, known_code) -> list[str] | None:
+    """Return complete, validated roster, or None for an unrelated message."""
+    if not text:
+        return None
+    text = text.strip()
+    header = _MORNING_HEADER.match(text)
+    if not header:
+        return None
+    body = text[header.end():].strip()
+    if body in {"休息", "无人上班"}:
+        return []
+    if not body:
+        raise MorningFormatError("上班名单缺少编号。如当天全员休息，请写「上班名单：无人上班」。")
+    codes = []
+    for token in _SEPARATOR.split(body):
+        if not valid_code(token):
+            raise MorningFormatError("名单中请只写完整的工作编号，用空格、逗号、顿号或换行分隔。")
+        code = token.upper()
+        if not known_code(code):
+            raise MorningFormatError(f"编号 {code} 还没绑定工作群，请先核对。")
+        codes.append(code)
+    return list(dict.fromkeys(codes))
+
+
+@dataclass(frozen=True)
+class HotelRoster:
+    day: date
+    windows: dict[str, tuple[datetime, datetime]]
+
+
+_HOTEL = re.compile(r"(?:🏩\s*)?GRAND\s+JADE\s+CIQ\s+HOTEL", re.I)
+_DAY = re.compile(r"(?:📅\s*)?(\d{1,2})\s*/\s*(\d{1,2})\s*/\s*(\d{4})")
+_DIVIDER = re.compile(r"={3,}")
+_MAIN_HEADING = re.compile(r"⭐(?:\s*⭐){2,}")
+_LATE_HEADING = re.compile(r"(?:🕰\s*)?LATE\s+START\s+WORK(?:\s*🕰)?", re.I)
+_ROW = re.compile(
+    r"(?P<code>[A-Z0-9][A-Z0-9_-]{0,31})\s*(?:[🇦-🇿]{2}\s*)+"
+    r"(?:-|➖|–|—)\s*(?P<details>.+)", re.ASCII | re.I,
+)
+_AWAY = re.compile(r"❌|📴|🈵|(?<![A-Z])(?:OFF(?:\s*DAY)?|FULL)(?![A-Z])", re.I)
+_CLOCK = re.compile(r"(\d{1,2})(?:[.:](\d{2}))?\s*([ap]m)?", re.ASCII | re.I)
+
+
+def _hotel_clock(text, day):
+    match = _CLOCK.fullmatch(text.strip())
+    if not match:
+        raise MorningFormatError("请核对酒店名单中的开工或营业时间。", day)
+    hour, minute, period = match.groups()
+    hour, minute = int(hour), int(minute or 0)
+    if period:
+        if not 1 <= hour <= 12:
+            raise MorningFormatError("名单上的 12 小时制时间无效。", day)
+        hour = hour % 12 + (12 if period.lower() == "pm" else 0)
+    elif match[2] is None or hour > 23:
+        raise MorningFormatError("请写明 AM/PM 或使用 24 小时制。", day)
+    if minute >= 60:
+        raise MorningFormatError("名单上的分钟数无效。", day)
+    return datetime.combine(day, time(hour, minute), MYT)
+
+
+def parse_hotel(text: str) -> HotelRoster | None:
+    """Parse a dated Grand Jade roster and its separate late-start overrides."""
+    if not text:
+        return None
+    lines = [clean for line in text.splitlines() if (clean := line.replace("\ufe0f", "").strip())]
+    if not any(_HOTEL.fullmatch(line) for line in lines):
+        return None
+    if not any(line.startswith(("📅", "⏰")) or _MAIN_HEADING.fullmatch(line) for line in lines):
+        return None
+
+    date_fields = [m.groups() for line in lines if (m := _DAY.fullmatch(line))]
+    if len(date_fields) != 1:
+        raise MorningFormatError("酒店名单需要一个明确的日期，例如 26/12/2026。")
+    day_num, month, year = map(int, date_fields[0])
+    try:
+        day = date(year, month, day_num)
+    except ValueError as exc:
+        raise MorningFormatError("酒店名单上的日期无效。") from exc
+
+    hours = [line[1:] for line in lines if line.startswith("⏰")]
+    parts = re.split(r"[-➖–—]", hours[0]) if len(hours) == 1 else []
+    if len(parts) != 2:
+        raise MorningFormatError("请核对酒店营业时间的起止两端。", day)
+    opens, closes = (_hotel_clock(part, day) for part in parts)
+    if closes == opens:
+        raise MorningFormatError("营业开始与结束时间相同，请核对。", day)
+    if closes < opens:
+        try:
+            closes += timedelta(days=1)
+        except OverflowError as exc:
+            raise MorningFormatError("酒店营业结束日期无效。", day) from exc
+
+    headings = [i for i, line in enumerate(lines) if _MAIN_HEADING.fullmatch(line)]
+    if len(headings) != 1:
+        raise MorningFormatError("请核对星号下方的完整工作编号名单。", day)
+    main_start = headings[0] + 1
+    main_end = next((i for i in range(main_start, len(lines)) if _DIVIDER.fullmatch(lines[i])), None)
+    if main_end is None or main_end == main_start:
+        raise MorningFormatError("主名单为空或缺少结尾分隔线。", day)
+    windows = {}
+    excluded = set()
+    for line in lines[main_start:main_end]:
+        row = _ROW.fullmatch(line)
+        if not row:
+            raise MorningFormatError("主名单有一行无法识别，请核对编号、国旗和分隔符。", day)
+        code = row["code"].upper()
+        if code in windows:
+            raise MorningFormatError(f"主名单编号 {code} 重复，请核对。", day)
+        windows[code] = (opens, closes)
+        if _AWAY.search(row["details"]):
+            excluded.add(code)
+
+    late = [i for i in range(main_end + 1, len(lines)) if _LATE_HEADING.fullmatch(lines[i])]
+    if len(late) > 1:
+        raise MorningFormatError("晚开工名单重复，请核对。", day)
+    if late:
+        seen_late = set()
+        for line in lines[late[0] + 1:]:
+            if _DIVIDER.fullmatch(line):
+                break
+            row = _ROW.fullmatch(line)
+            if not row:
+                raise MorningFormatError("晚开工行格式有误，请核对编号及时间。", day)
+            code = row["code"].upper()
+            if code not in windows or code in seen_late:
+                raise MorningFormatError(f"晚开工编号 {code} 与主名单不符或重复。", day)
+            seen_late.add(code)
+            if _AWAY.search(row["details"]):
+                excluded.add(code)
+                continue
+            starts = _hotel_clock(row["details"], day)
+            if starts < opens and closes.date() > day:
+                starts += timedelta(days=1)
+            if not opens <= starts < closes:
+                raise MorningFormatError(f"{code} 的开工时间不在营业时段内。", day)
+            windows[code] = (starts, closes)
+
+    return HotelRoster(day, {code: window for code, window in windows.items() if code not in excluded})
+
+
+# SQLite appointment ledger. All intervals use absolute, half-open timestamps.
+
+_LEDGER_MYT = timezone(timedelta(hours=8))
+OCCUPIED = "('held', 'sending', 'sent', 'uncertain')"
+OVERLAPS_BOOKING = f"state IN {OCCUPIED} AND starts < ? AND ends > ?"
+
+
+def duty_day(instant: datetime) -> date:
+    """The local duty day begins at 03:00 Malaysia time."""
+    if instant.utcoffset() is None:
+        raise ValueError("值班时间必须包括时区")
+    return (instant.astimezone(_LEDGER_MYT) - timedelta(hours=3)).date()
+
+
+@dataclass(frozen=True)
+class Booking:
+    id: int
+    source_chat: int
+    source_message: int
+    code: str
+    start: datetime
+    end: datetime
+    amount: str
+    target_chat: int
+    state: str
+    target_message: int | None
+
+
+@dataclass(frozen=True)
+class Result:
+    status: str
+    booking: Booking | None = None
+
+
+def _code(value):
+    value = value.strip().upper()
+    if not value:
+        raise ValueError("需要工作编号")
+    return value
+
+
+def _timestamp(value):
+    if value.utcoffset() is None:
+        raise ValueError("预约时间必须包括时区")
+    return int(value.timestamp())
+
+
+def _duration(value):
+    if value is None:
+        return 0
+    if type(value) is not int or value < 0:
+        raise ValueError("时长必须是非负整数分钟")
+    return value
+
+
+def _booking(row):
+    if row is None:
+        return None
+    return Booking(
+        id=row["id"],
+        source_chat=row["source_chat"],
+        source_message=row["source_message"],
+        code=row["code"],
+        start=datetime.fromtimestamp(row["starts"], _LEDGER_MYT),
+        end=datetime.fromtimestamp(row["ends"], _LEDGER_MYT),
+        amount=row["amount"],
+        target_chat=row["target_chat"],
+        state=row["state"],
+        target_message=row["target_message"],
+    )
+
+
+class Ledger:
+    def __init__(self, path):
+        self._lock = threading.RLock()
+        self._db = sqlite3.connect(
+            path, isolation_level=None, timeout=15, check_same_thread=False
+        )
+        self._db.row_factory = sqlite3.Row
+        self._db.executescript("""
+            CREATE TABLE IF NOT EXISTS sources (chat INTEGER PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS routes (
+                code TEXT PRIMARY KEY, target INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS duty_days (day TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS duty_members (
+                day TEXT NOT NULL, code TEXT NOT NULL, PRIMARY KEY(day, code)
+            );
+            CREATE TABLE IF NOT EXISTS duty_windows (
+                day TEXT NOT NULL, code TEXT NOT NULL, starts INTEGER NOT NULL,
+                ends INTEGER NOT NULL CHECK(ends > starts), PRIMARY KEY(day, code)
+            );
+            CREATE TABLE IF NOT EXISTS roster_feed (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                chat INTEGER NOT NULL, sender INTEGER NOT NULL,
+                sender_is_chat INTEGER NOT NULL CHECK (sender_is_chat IN (0,1))
+            );
+            CREATE TABLE IF NOT EXISTS duty_update_cursor (
+                day TEXT PRIMARY KEY, sent_at INTEGER NOT NULL,
+                message_id INTEGER NOT NULL, revision INTEGER NOT NULL, source_chat INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS duty_posts (
+                chat INTEGER NOT NULL, sent_at INTEGER NOT NULL, message_id INTEGER NOT NULL,
+                day TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(chat,sent_at,message_id)
+            );
+            CREATE TABLE IF NOT EXISTS durations (
+                code TEXT PRIMARY KEY, minutes INTEGER NOT NULL CHECK(minutes >= 0)
+            );
+            INSERT INTO durations (code, minutes) VALUES ('', 60)
+                ON CONFLICT(code) DO NOTHING;
+            CREATE TABLE IF NOT EXISTS bookings (
+                id INTEGER PRIMARY KEY,
+                source_chat INTEGER NOT NULL,
+                source_message INTEGER NOT NULL,
+                code TEXT NOT NULL,
+                starts INTEGER NOT NULL,
+                ends INTEGER NOT NULL CHECK(ends > starts),
+                amount TEXT NOT NULL,
+                target_chat INTEGER NOT NULL,
+                target_message INTEGER,
+                state TEXT NOT NULL CHECK (
+                    state IN ('held','sending','sent','uncertain','cancelled','rejected')
+                ),
+                UNIQUE(source_chat, source_message)
+            );
+            CREATE INDEX IF NOT EXISTS appointments_by_code
+                ON bookings(code, starts, ends);
+        """)
+        # Existing databases predate tracking edits that change a roster's date.
+        with self._write() as db:
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(duty_update_cursor)")}
+            if "source_chat" not in columns:
+                db.execute("ALTER TABLE duty_update_cursor ADD COLUMN source_chat INTEGER")
+
+    def close(self):
+        with self._lock:
+            self._db.close()
+
+    @contextmanager
+    def _write(self):
+        # Serialize the availability check and reservation even across processes.
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._db
+                self._db.commit()
+            except BaseException:
+                self._db.rollback()
+                raise
+
+    def set_source(self, chat_id, enabled=True):
+        with self._write() as db:
+            if enabled:
+                db.execute("INSERT OR IGNORE INTO sources VALUES (?)", (chat_id,))
+            else:
+                db.execute("DELETE FROM sources WHERE chat=?", (chat_id,))
+
+    def add_source(self, chat_id):
+        self.set_source(chat_id)
+
+    def is_source(self, chat_id):
+        with self._lock:
+            return self._db.execute(
+                "SELECT 1 FROM sources WHERE chat=?", (chat_id,)
+            ).fetchone() is not None
+
+    def set_route(self, code, chat_id):
+        with self._write() as db:
+            db.execute(
+                "INSERT INTO routes VALUES (?, ?) "
+                "ON CONFLICT(code) DO UPDATE SET target=excluded.target",
+                (_code(code), chat_id),
+            )
+
+    def get_route(self, code):
+        with self._lock:
+            row = self._db.execute(
+                "SELECT target FROM routes WHERE code=?", (_code(code),)
+            ).fetchone()
+            return row["target"] if row else None
+
+    def is_destination(self, chat_id):
+        with self._lock:
+            return self._db.execute(
+                "SELECT 1 FROM routes WHERE target=? LIMIT 1", (chat_id,)
+            ).fetchone() is not None
+
+    def unbind(self, code):
+        with self._write() as db:
+            return db.execute(
+                "DELETE FROM routes WHERE code=?", (_code(code),)
+            ).rowcount == 1
+
+    def set_default(self, minutes, code=None):
+        key = "" if code is None else _code(code)
+        with self._write() as db:
+            db.execute(
+                "INSERT INTO durations VALUES (?, ?) "
+                "ON CONFLICT(code) DO UPDATE SET minutes=excluded.minutes",
+                (key, _duration(minutes)),
+            )
+
+    def get_default(self, code):
+        key = _code(code)
+        with self._lock:
+            row = self._db.execute(
+                "SELECT minutes FROM durations WHERE code IN (?, '') "
+                "ORDER BY (code=?) DESC LIMIT 1", (key, key)
+            ).fetchone()
+            return (row["minutes"] or None) if row else None
+
+    def get(self, booking_id):
+        with self._lock:
+            return _booking(self._db.execute(
+                "SELECT * FROM bookings WHERE id=?", (booking_id,)
+            ).fetchone())
+
+    def lookup(self, source_chat, source_message):
+        with self._lock:
+            return _booking(self._db.execute(
+                "SELECT * FROM bookings WHERE source_chat=? AND source_message=?",
+                (source_chat, source_message),
+            ).fetchone())
+
+    def reserve(self, source_chat, source_message, code, start, minutes, amount):
+        key = _code(code)
+        begin = _timestamp(start)
+        with self._write() as db:
+            if not self.is_source(source_chat):
+                return Result("not_source")
+            previous = self.lookup(source_chat, source_message)
+            if previous:
+                return Result("duplicate", previous)
+            target = self.get_route(key)
+            if target is None:
+                return Result("no_route")
+            duration = self.get_default(key) if minutes is None else _duration(minutes)
+            if not duration:
+                return Result("need_duration")
+            finish = _timestamp(start + timedelta(minutes=duration))
+            occupied = db.execute(
+                f"SELECT * FROM bookings WHERE code=? AND {OVERLAPS_BOOKING} "
+                "ORDER BY starts, id LIMIT 1",
+                (key, finish, begin),
+            ).fetchone()
+            if occupied:
+                return Result("conflict", _booking(occupied))
+            inserted = db.execute(
+                "INSERT INTO bookings "
+                "(source_chat,source_message,code,starts,ends,amount,target_chat,state) "
+                "VALUES (?,?,?,?,?,?,?,'held')",
+                (source_chat, source_message, key, begin, finish, str(amount), target),
+            )
+            return Result("new", self.get(inserted.lastrowid))
+
+    def set_roster_feed(self, chat_id, sender_id, sender_is_chat):
+        with self._write() as db:
+            db.execute(
+                "INSERT OR REPLACE INTO roster_feed (id,chat,sender,sender_is_chat) "
+                "VALUES (1,?,?,?)", (chat_id, sender_id, sender_is_chat)
+            )
+
+    def is_roster_feed(self, chat_id, sender_id, sender_is_chat):
+        with self._lock:
+            return self._db.execute(
+                "SELECT 1 FROM roster_feed WHERE chat=? AND sender=? AND sender_is_chat=?",
+                (chat_id, sender_id, sender_is_chat)
+            ).fetchone() is not None
+
+    @staticmethod
+    def _replace_duty(db, day_key, codes, windows=None):
+        db.execute("DELETE FROM duty_windows WHERE day=?", (day_key,))
+        db.execute("DELETE FROM duty_members WHERE day=?", (day_key,))
+        if codes is None:
+            db.execute("DELETE FROM duty_days WHERE day=?", (day_key,))
+            return
+        roster = {_code(code) for code in codes}
+        db.execute("INSERT OR IGNORE INTO duty_days VALUES (?)", (day_key,))
+        db.executemany("INSERT INTO duty_members (day,code) VALUES (?,?)",
+                       [(day_key, code) for code in roster])
+        if windows is not None:
+            if {_code(code) for code in windows} != roster:
+                raise ValueError("排班时间与工作编号不一致")
+            rows = [(day_key, _code(code), _timestamp(start), _timestamp(end))
+                    for code, (start, end) in windows.items()]
+            db.executemany("INSERT INTO duty_windows (day,code,starts,ends) VALUES (?,?,?,?)", rows)
+
+    def set_duty(self, day: date, codes: list[str]):
+        with self._write() as db:
+            key = day.isoformat()
+            self._replace_duty(db, key, codes)
+            db.execute("UPDATE duty_update_cursor SET source_chat=NULL WHERE day=?", (key,))
+
+    def roster_post_day(self, source_chat: int, sent_at: int, message_id: int) -> date | None:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT day FROM duty_posts WHERE chat=? AND sent_at=? AND message_id=?",
+                (source_chat, sent_at, message_id),
+            ).fetchone()
+            return date.fromisoformat(row["day"]) if row else None
+
+    def import_duty(self, day: date, codes: list[str] | None, sent_at: int,
+                    message_id: int, revision: int, *, windows=None, source_chat=None) -> bool:
+        key = day.isoformat()
+        stamp = (sent_at, message_id, revision)
+        with self._write() as db:
+            if source_chat is not None:
+                post = (source_chat, sent_at, message_id)
+                last = db.execute(
+                    "SELECT day,revision FROM duty_posts WHERE chat=? AND sent_at=? AND message_id=?", post
+                ).fetchone()
+                if last and last["revision"] >= revision:
+                    return False
+                if last and last["day"] != key:
+                    # Moving this post only retracts the old day if it still owns that day.
+                    owned = db.execute(
+                        "UPDATE duty_update_cursor SET revision=?,source_chat=NULL "
+                        "WHERE day=? AND source_chat=? AND sent_at=? AND message_id=?",
+                        (revision, last["day"], *post),
+                    ).rowcount
+                    if owned:
+                        self._replace_duty(db, last["day"], None)
+                db.execute("INSERT OR REPLACE INTO duty_posts VALUES (?,?,?,?,?)", (*post, key, revision))
+            previous = db.execute(
+                "SELECT sent_at,message_id,revision FROM duty_update_cursor WHERE day=?", (key,)
+            ).fetchone()
+            if previous is not None and stamp <= tuple(previous):
+                return False
+            self._replace_duty(db, key, codes, windows)
+            db.execute("INSERT OR REPLACE INTO duty_update_cursor "
+                       "(day,sent_at,message_id,revision,source_chat) VALUES (?,?,?,?,?)",
+                       (key, *stamp, source_chat))
+            return True
+
+    def read_duty(self, day: date) -> list[str] | None:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT code FROM duty_days LEFT JOIN duty_members USING (day) "
+                "WHERE day=? ORDER BY code",
+                (day.isoformat(),),
+            ).fetchall()
+            if not rows:
+                return None
+            return [row["code"] for row in rows if row["code"] is not None]
+
+    def available_codes(self, start, minutes) -> list[str] | None:
+        """Return on-duty, routed codes free throughout, or None for missing rosters."""
+        if not _duration(minutes):
+            raise ValueError("查询时长必须是正整数分钟")
+        begin = _timestamp(start)
+        end = start.astimezone(_LEDGER_MYT) + timedelta(minutes=minutes)
+        finish = _timestamp(end)
+        first_day = duty_day(start)
+        last_day = duty_day(end - timedelta(microseconds=1))
+        span = (first_day.isoformat(), last_day.isoformat())
+        days_needed = (last_day - first_day).days + 1
+        with self._lock:
+            # The NULL row distinguishes a missing roster from a complete, empty result.
+            # Keeping both checks in one statement gives them the same SQLite snapshot.
+            rows = self._db.execute(
+                f"""WITH days AS (
+                        SELECT day, CAST(strftime('%s', day || 'T03:00:00+08:00') AS INTEGER) AS boundary
+                        FROM duty_days WHERE day BETWEEN ? AND ?
+                    ), segments AS (
+                        SELECT day, MAX(?, boundary) AS starts, MIN(?, boundary+86400) AS ends FROM days
+                    )
+                    SELECT NULL AS code WHERE (SELECT COUNT(*) FROM days) < ?
+                    UNION ALL
+                    SELECT duty_members.code FROM segments JOIN duty_members USING (day)
+                    JOIN routes USING (code) LEFT JOIN duty_windows AS w USING (day, code)
+                    WHERE (w.code IS NULL OR (w.starts <= segments.starts AND w.ends >= segments.ends))
+                    AND NOT EXISTS (
+                        SELECT 1 FROM bookings
+                        WHERE bookings.code = duty_members.code AND {OVERLAPS_BOOKING}
+                    )
+                    GROUP BY duty_members.code HAVING COUNT(*) = ?
+                    ORDER BY code""",
+                (*span, begin, finish, days_needed, finish, begin, days_needed),
+            ).fetchall()
+            if rows and rows[0]["code"] is None:
+                return None
+            return [row["code"] for row in rows]
+
+    def upcoming(self, code, since):
+        with self._lock:
+            rows = self._db.execute(
+                f"SELECT * FROM bookings WHERE state IN {OCCUPIED} AND code=? "
+                "AND ends > ? ORDER BY starts, id",
+                (_code(code), _timestamp(since)),
+            ).fetchall()
+            return [_booking(row) for row in rows]
+
+    def claim(self, booking_id):
+        # Commit before the network request. Redelivery must never send again
+        # after this transition, including a crash before recording success.
+        with self._write() as db:
+            return db.execute(
+                "UPDATE bookings SET state='sending' WHERE id=? AND state='held'",
+                (booking_id,),
+            ).rowcount == 1
+
+    def mark_sent(self, booking_id, target_message):
+        with self._write() as db:
+            return db.execute(
+                "UPDATE bookings SET state='sent', target_message=? "
+                "WHERE id=? AND state IN ('sending','uncertain')",
+                (target_message, booking_id),
+            ).rowcount == 1
+
+    def mark_uncertain(self, booking_id):
+        with self._write() as db:
+            return db.execute(
+                "UPDATE bookings SET state='uncertain' WHERE id=? AND state='sending'",
+                (booking_id,),
+            ).rowcount == 1
+
+    def mark_rejected(self, booking_id):
+        with self._write() as db:
+            return db.execute(
+                "UPDATE bookings SET state='rejected' WHERE id=? AND state='sending'",
+                (booking_id,),
+            ).rowcount == 1
+
+    def cancel(self, booking_id):
+        with self._write() as db:
+            return db.execute(
+                f"UPDATE bookings SET state='cancelled' WHERE id=? AND state IN {OCCUPIED}",
+                (booking_id,),
+            ).rowcount == 1
+
+
+# Small synchronous Telegram Bot API client. Never retries sendMessage implicitly.
+
+class SendRejected(Exception):
+    """Telegram explicitly rejected this request."""
+
+    def __init__(self, message, code=None, retry_after=None):
+        super().__init__(message)
+        self.code = code
+        self.retry_after = retry_after
+
+
+class SendUncertain(Exception):
+    """The request may have reached Telegram, but delivery cannot be confirmed."""
+
+
+class NoRedirect(request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+class Telegram:
+    def __init__(self, token, opener=None):
+        self._base = "https://api.telegram.org/bot" + parse.quote(token, safe=":") + "/"
+        self._open = opener or request.build_opener(NoRedirect()).open
+
+    @staticmethod
+    def _decode(method, status, data):
+        try:
+            body = json.loads(data)
+        except (ValueError, UnicodeError):
+            body = None
+
+        if isinstance(body, dict):
+            if status == 200 and body.get("ok") is True and "result" in body:
+                return body["result"]
+            code = body.get("error_code")
+            if (status < 500 and body.get("ok") is False
+                    and type(code) is int and 400 <= code < 500):
+                params = body.get("parameters")
+                retry = params.get("retry_after") if isinstance(params, dict) else None
+                if type(retry) is not int or retry < 0:
+                    retry = None
+                raise SendRejected(f"{method} 被 Telegram 拒绝（{code}）", code, retry)
+        raise SendUncertain(f"{method} 未返回有效结果（HTTP {status}）")
+
+    def _call(self, method, payload=None, timeout=20):
+        req = request.Request(
+            self._base + method,
+            data=json.dumps(payload or {}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        # Exceptions from urllib may contain the entire request URL, including the token.
+        # Construct public errors without attaching that exception to a traceback.
+        try:
+            try:
+                response = self._open(req, timeout=timeout)
+            except error.HTTPError as exc:
+                response = exc
+            with response:
+                status = response.getcode()
+                raw = response.read()
+        except (OSError, ValueError, EOFError, http.client.HTTPException):
+            raise SendUncertain(f"{method} 连接中断，结果未知") from None
+        return self._decode(method, status, raw)
+
+    def identity(self):
+        info = self._call("getMe")
+        if not isinstance(info, dict) or not info.get("username") or type(info.get("id")) is not int:
+            raise SendUncertain("getMe 返回资料不完整")
+        return info
+
+    def check_webhook(self):
+        info = self._call("getWebhookInfo")
+        if not isinstance(info, dict) or not isinstance(info.get("url"), str):
+            raise SendUncertain("无法核实当前 Webhook 设置")
+        return bool(info["url"])
+
+    def poll(self, offset):
+        payload = {"timeout": 25, "allowed_updates": ["message", "edited_message"]}
+        if offset is not None:
+            payload["offset"] = offset
+        updates = self._call("getUpdates", payload, timeout=40)
+        if not isinstance(updates, list):
+            raise SendUncertain("getUpdates 返回格式无效")
+        return updates
+
+    def send(self, chat_id, text, reply_to=None, *, message_thread_id=None):
+        payload = {"chat_id": chat_id, "text": text}
+        if message_thread_id is not None:
+            payload["message_thread_id"] = message_thread_id
+        if reply_to is not None:
+            payload["reply_parameters"] = {
+                "message_id": reply_to,
+                "allow_sending_without_reply": True,
+            }
+        sent = self._call("sendMessage", payload)
+        if not isinstance(sent, dict) or type(sent.get("message_id")) is not int:
+            raise SendUncertain("Telegram 未返回有效的消息编号")
+        return sent["message_id"]
+
+
+# Route Telegram orders. Only configured groups can receive or place bookings.
+
+def interval(booking):
+    finish = "%H:%M" if booking.start.date() == booking.end.date() else "%d/%m/%Y %H:%M"
+    return f"{booking.start:%d/%m/%Y %H:%M}–{booking.end.strftime(finish)}"
+
+
+def group(message):
+    return message["chat"]["type"] in {"group", "supergroup"}
+
+
+HELP = (
+    "在 SP 群发 /now 查当班编号接下来一小时的空档，/now 2小时 查两小时。\n"
+    "在早班名单群中回复发单人的一份原名单，发 /rosterfeed 绑定来源。\n"
+    "负责人可用 /duty 查看当班名单，用 /duty 编号 编号 更新整份名单。\n"
+    "在 SP 群发 MM 5pm 680，默认约 1 小时。两小时单写 MM 5pm 680 2小时 或 2h。查预约用 /agenda MM。\n"
+    "负责人在 SP 群发 /source，在对应的工作群发 /bind MM。\n"
+    "私聊设置默认分钟：/duration 60 或 /duration MM 90。填 0 表示逐单询问。\n"
+    "补登记已接订单：在 SP 群发 /record MM 5pm 680 1h。\n"
+    "人工核实后，负责人可私聊 /delivered 订单号 确认已送达，或 /release 订单号 释放时段。"
+)
+
+
+class BookingBot:
+    def __init__(self, ledger, telegram, owner_id, username, clock=None):
+        self.db = ledger
+        self.tg = telegram
+        self.owner = owner_id
+        self.username = username.lower().lstrip("@")
+        self.now = clock or (lambda: datetime.now(MYT))
+
+    def reply(self, message, text):
+        try:
+            self.tg.send(message["chat"]["id"], text, reply_to=message["message_id"])
+        except (SendRejected, SendUncertain):
+            print("群内回执发送失败，请核对机器人的发言权限或使用 /agenda 查询。", file=sys.stderr)
+
+    def handle(self, message):
+        self.observe_morning(message)
+        text = (message.get("text") or "").strip()
+        if not text or message.get("from", {}).get("is_bot") and not message.get("sender_chat"):
+            return
+        if text.startswith("/"):
+            self.command(message, text)
+        elif self.owner and group(message) and self.db.is_source(message["chat"]["id"]):
+            self.order(message, text)
+
+    def on_edit(self, message):
+        self.observe_morning(message)
+        if not self.owner or not group(message) or not self.db.is_source(message["chat"]["id"]):
+            return
+        existing = self.db.lookup(message["chat"]["id"], message["message_id"])
+        if existing:
+            self.reply(message, f"原订单 #{existing.id} 的记录未更改。改期请先让负责人核实并释放原时段，再发新订单。")
+            return
+        text = (message.get("text") or "").strip()
+        if text and not text.startswith("/"):
+            self.order(message, text)
+
+    def command(self, message, text):
+        parts = text.split()
+        command, _, target = parts[0].lower().partition("@")
+        if target and target != self.username:
+            return
+        args = parts[1:]
+        chat = message["chat"]["id"]
+        private = message["chat"]["type"] == "private"
+        sender = message.get("from", {}).get("id")
+        owner = bool(self.owner and self.owner == sender and not message.get("sender_chat"))
+        if command == "/rosterfeed":
+            if owner and group(message):
+                self.bind_morning(message)
+            return
+        if command in {"/start", "/id"} and private:
+            self.reply(message, f"你的 Telegram 用户 ID 是 {sender}。" + ("\n" + HELP if owner else ""))
+            return
+        if command in {"/now", "/duty"}:
+            if not self.owner or not (owner and private or group(message) and self.db.is_source(chat)):
+                return
+            if command == "/now":
+                self.show_now(message, " ".join(args))
+            elif owner:
+                self.duty(message, args)
+            return
+        if command == "/agenda" and (owner and private or group(message) and self.db.is_source(chat)):
+            if len(args) != 1 or not valid_code(args[0]):
+                self.reply(message, "查某个编号的预约，例如 /agenda MM")
+                return
+            code = args[0].upper()
+            rows = self.db.upcoming(code, self.now())
+            lines = [f"#{row.id}  {interval(row)}" + ("（待核对送达）" if row.state != "sent" else "")
+                     for row in rows[:40]]
+            self.reply(message, f"{code} 进行中及接下来的预约\n" + ("\n".join(lines) or "当前没有预约。")
+                       + (f"\n只显示最近 40 笔，共 {len(rows)} 笔。" if len(rows) > 40 else ""))
+            return
+        if not owner:
+            return
+        if command == "/help" and private:
+            self.reply(message, HELP)
+        elif command == "/source" and group(message) and not args:
+            if self.db.is_destination(chat):
+                self.reply(message, "这个群已经绑定为工作群。请在收订单的 SP 群发送 /source。")
+                return
+            self.db.add_source(chat)
+            self.reply(message, "已绑定为 SP 订单群。")
+        elif command == "/unsource" and group(message) and not args and self.db.is_source(chat):
+            self.db.set_source(chat, False)
+            self.reply(message, "已停止在本群接收新订单。已有预约仍保留。")
+        elif command == "/bind" and group(message):
+            if self.db.is_source(chat) or len(args) != 1 or not valid_code(args[0]):
+                self.reply(message, "请在对应的工作群发送 /bind 编号，例如 /bind MM。")
+                return
+            code = args[0].upper()
+            if self.db.get_route(code) not in (None, chat):
+                self.reply(message, f"{code} 已绑定其他群。如需改群，负责人先在原群发 /unbind {code}。")
+                return
+            self.db.set_route(code, chat)
+            self.reply(message, f"工作编号 {code} 已绑定本群。")
+        elif command == "/unbind" and group(message) and len(args) == 1 and valid_code(args[0]):
+            code = args[0].upper()
+            if self.db.get_route(code) == chat:
+                self.db.unbind(code)
+                self.reply(message, f"已解除 {code} 与本群的绑定。原预约仍保留。")
+        elif command == "/duration" and private:
+            if len(args) not in (1, 2) or not re.fullmatch(r"[0-9]{1,4}", args[-1]) or (
+                len(args) == 2 and not valid_code(args[0])
+            ) or int(args[-1]) > 1440:
+                self.reply(message, "用法：/duration 60 或 /duration MM 90。分钟数为 0–1440。")
+                return
+            code = args[0].upper() if len(args) == 2 else None
+            minutes = int(args[-1])
+            self.db.set_default(minutes, code)
+            rule = f"默认 {minutes} 分钟" if minutes else "未写时长时在 SP 群询问"
+            self.reply(message, f"{code or '全局'}时长设置：{rule}。")
+        elif command == "/record" and group(message) and self.db.is_source(chat):
+            self.order(message, " ".join(args), manual=True)
+        elif command in {"/delivered", "/release"} and private:
+            if len(args) != 1 or not re.fullmatch(r"[0-9]{1,12}", args[0]):
+                self.reply(message, "请在命令后填写预约单号，例如 /release 12。")
+                return
+            number = int(args[0])
+            changed = self.db.cancel(number) if command == "/release" else self.db.mark_sent(number, None)
+            self.reply(message, ("已释放预约时段，请确保相关群已收到人工通知。" if command == "/release"
+                                 else "已记为人工确认送达。") if changed else "没有可执行这项操作的预约，请核对单号及状态。")
+
+    def show_now(self, message, duration):
+        try:
+            minutes = query_minutes(duration)
+        except OrderError as error:
+            self.reply(message, str(error))
+            return
+        start = self.now().astimezone(MYT).replace(second=0, microsecond=0)
+        end = start + timedelta(minutes=minutes)
+        codes = self.db.available_codes(start, minutes)
+        if codes is None:
+            text = "今天的上班名单还没录入，暂时无法确认谁有空。"
+            if duty_day(start) != duty_day(end - timedelta(microseconds=1)):
+                text = "查询跨过凌晨 3 点换班，所需的上班名单还没齐。"
+            self.reply(message, text)
+            return
+        finish = end.strftime("%H:%M") if end.date() == start.date() else end.strftime("%d/%m %H:%M")
+        heading = f"{start:%H:%M}–{finish} 有空的上班编号"
+        if not codes:
+            self.reply(message, heading + "：暂无")
+            return
+        lines = [heading]
+        for code in codes:
+            if len(lines[-1]) + len(code) >= 3500:
+                lines.append(heading)
+            lines[-1] += ("\n" if lines[-1] == heading else "、") + code
+        for page in lines:
+            self.reply(message, page)
+
+    def duty(self, message, args):
+        day = duty_day(self.now())
+        if args:
+            posted_day = duty_day(datetime.fromtimestamp(message["date"], MYT))
+            if posted_day != day:
+                self.reply(message, "这条名单来自之前的营业日，请重新发送今天的名单。")
+                return
+            codes = [] if len(args) == 1 and args[0].lower() == "none" else [x.upper() for x in args]
+            for code in codes:
+                if not valid_code(code) or self.db.get_route(code) is None:
+                    self.reply(message, f"请核对工作编号 {code} 及其群绑定，本次未更改名单。")
+                    return
+            sent = message["date"]
+            self.db.import_duty(day, codes, sent, message["message_id"], sent)
+        codes = self.db.read_duty(day)
+        roster = "尚未录入" if codes is None else "、".join(codes) or "无人上班"
+        self.reply(message, f"{day:%d/%m} 上班名单：{roster}")
+
+    @staticmethod
+    def author(message):
+        sender_chat = message.get("sender_chat")
+        if sender_chat:
+            return sender_chat.get("id"), True
+        return message.get("from", {}).get("id"), False
+
+    def bind_morning(self, message):
+        post = message.get("reply_to_message") or {}
+        chat = message["chat"]["id"]
+        sender, as_chat = self.author(post)
+        if not sender or post.get("chat", {}).get("id") != chat:
+            self.reply(message, "请在发早班名单的群里，直接回复一条原名单并发送 /rosterfeed。")
+            return
+        self.db.set_roster_feed(chat, sender, as_chat)
+        self.observe_morning(post)
+        day = self.db.roster_post_day(chat, post["date"], post["message_id"])
+        codes = self.db.read_duty(day) if day else None
+        suffix = (f"{day:%d/%m} 名单已登记，共 {len(codes)} 个当班编号。"
+                  if codes is not None else "可在 SP 群用 /now 查看当天名单是否已就绪。")
+        self.reply(message, "已绑定这个群和这位名单发布人。" + suffix)
+
+    def observe_morning(self, message):
+        text = message.get("text") or message.get("caption")
+        sender, as_chat = self.author(message)
+        if not self.owner or not sender or not group(message):
+            return False
+        chat = message["chat"]["id"]
+        if not self.db.is_roster_feed(chat, sender, as_chat):
+            return False
+        sent = message["date"]
+        mid = message["message_id"]
+        revision = message.get("edit_date") or sent
+        previous_day = self.db.roster_post_day(chat, sent, mid) if message.get("edit_date") else None
+        day = None
+        try:
+            hotel = parse_hotel(text or "")
+            if hotel is not None:
+                return self.db.import_duty(hotel.day, list(hotel.windows), sent, mid, revision,
+                                           source_chat=chat, windows=hotel.windows)
+            posted_day = duty_day(datetime.fromtimestamp(sent, MYT))
+            if posted_day == duty_day(self.now()):
+                day = posted_day
+                codes = parse_morning(text, self.db.get_route)
+                if codes is not None:
+                    return self.db.import_duty(day, codes, sent, mid, revision, source_chat=chat)
+            if previous_day is None:
+                return False
+            day = previous_day
+            raise MorningFormatError("编辑后的消息里找不到完整名单。")
+        except MorningFormatError as error:
+            invalid_day = getattr(error, "day", None) or previous_day or day
+            if invalid_day is None:
+                notice = f"早班名单日期需要核对。{error}"
+            elif self.db.import_duty(invalid_day, None, sent, mid, revision, source_chat=chat):
+                notice = f"{invalid_day:%d/%m} 的早班名单需要核对。{error}"
+            else:
+                return False
+            try:
+                self.tg.send(self.owner, notice + " 请修改原名单或发一份完整名单。")
+            except (SendRejected, SendUncertain):
+                print("名单待核对，未能向负责人送达提醒。", file=sys.stderr)
+            return False
+
+    def order(self, message, text, manual=False):
+        source = message["chat"]["id"]
+        mid = message["message_id"]
+        old = self.db.lookup(source, mid)
+        if old and old.state != "held":
+            if old.state in {"sending", "uncertain"}:
+                self.reply(message, f"订单 #{old.id} 送达情况待核对，时段已保留。请负责人核对工作群。")
+            return
+        sent = datetime.fromtimestamp(message["date"], MYT)
+        try:
+            order = parse_order(text, sent, allow_past=manual)
+        except OrderError as error:
+            self.reply(message, str(error))
+            return
+        if order is None:
+            if manual:
+                self.reply(message, "补登记格式：/record MM 5pm 680 1h")
+            return
+        if old is None and order.start < self.now().replace(second=0, microsecond=0) and not manual:
+            self.reply(message, f"{order.code} 的开始时间已过，请核对日期和时间后重新下单。")
+            return
+        result = self.db.reserve(source, mid, order.code, order.start, order.minutes, order.amount)
+        booking = result.booking
+        if result.status == "conflict":
+            self.reply(message, f"⛔ {order.code} 撞期。已有预约 #{booking.id}，{interval(booking)}。请换时间，这笔未发到工作群。")
+        elif result.status == "no_route":
+            self.reply(message, f"编号 {order.code} 还没绑定工作群，请负责人先到对应群发 /bind {order.code}，再重新下单。")
+        elif result.status == "need_duration":
+            self.reply(message, f"{order.code} 这单要留多久？请编辑原订单，在金额后加 1h 或 90min 等实际时长，再安排。")
+        elif result.status in {"new", "duplicate"} and booking.state == "held":
+            if not manual and booking.start < self.now().replace(second=0, microsecond=0):
+                self.db.cancel(booking.id)
+                self.reply(message, f"#{booking.id} 开始时间已过，已释放时段，请核对后重新下单。")
+                return
+            if not self.db.claim(booking.id):
+                return
+            if manual:
+                self.db.mark_sent(booking.id, None)
+                self.reply(message, f"已补登记 #{booking.id} · {booking.code} · {interval(booking)}。")
+                return
+            notice = f"{text}\n预约 #{booking.id} · {booking.code} · {interval(booking)}"
+            try:
+                target_message = self.tg.send(booking.target_chat, notice)
+            except SendRejected:
+                self.db.mark_rejected(booking.id)
+                self.reply(message, f"⚠️ #{booking.id} 发送被 Telegram 拒绝，已释放时段。请负责人检查工作群和发言权限后重新下单。")
+            except SendUncertain:
+                self.db.mark_uncertain(booking.id)
+                self.reply(message, f"⚠️ #{booking.id} 送达情况待核对，{interval(booking)} 已保留。请负责人先检查 {booking.code} 工作群。")
+            else:
+                self.db.mark_sent(booking.id, target_message)
+                self.reply(message, f"✅ 已发到 {booking.code} 工作群 · #{booking.id}\n{interval(booking)} · RM{booking.amount}")
+
+
+# Attach SP booking handlers to the existing pyTelegramBotAPI receiver.
+
+log = logging.getLogger(__name__)
+OWNER_GROUP = {"/source", "/unsource", "/bind", "/unbind", "/rosterfeed"}
+OWNER_PRIVATE = {"/duration", "/release", "/delivered"}
+QUERIES = {"/now", "/agenda"}
+
+
+class _MessageSender:
+    """Route replies to their forum topic without changing the target work group."""
+    def __init__(self, client, message):
+        self.client = client
+        self.chat = message["chat"]["id"]
+        self.topic = message.get("message_thread_id") if message.get("is_topic_message") else None
+
+    def send(self, chat_id, text, reply_to=None):
+        if self.topic and chat_id == self.chat and reply_to is not None:
+            return self.client.send(chat_id, text, reply_to=reply_to, message_thread_id=self.topic)
+        return self.client.send(chat_id, text, reply_to=reply_to)
+
+
+def install(bot, owner_id=None):
+    """Register on the host bot using its existing owner ID and Telegram receiver."""
+    db_path = os.environ.get("BOOKING_DB", "").strip()
+    owner_text = str(owner_id if owner_id is not None else os.environ.get("OWNER_ID", "")).strip()
+    if not db_path or not Path(db_path).is_absolute():
+        log.warning("预约未启用，请将 BOOKING_DB 设为持久磁盘上数据库文件的绝对路径。")
+        return None
+    if not re.fullmatch(r"[0-9]{1,19}", owner_text) or int(owner_text) == 0:
+        log.warning("预约未启用，请检查传入的 OWNER_ID 是否为负责人的 Telegram 数字 ID。")
+        return None
+    owner = int(owner_text)
+    try:
+        from telebot.handler_backends import ContinueHandling
+    except ImportError:
+        log.warning("预约未启用，请检查项目的 pyTelegramBotAPI 依赖版本。")
+        return None
+    try:
+        username = bot.get_me().username.lower().lstrip("@")
+        client = Telegram(bot.token)
+    except Exception:
+        log.warning("预约未启用，暂时无法取得机器人资料。请核对 Telegram 连接后重新部署。")
+        return None
+    try:
+        db = Ledger(db_path)
+    except (OSError, sqlite3.Error, ValueError):
+        log.warning("预约未启用，无法打开预约数据库。请核对持久磁盘的挂载路径和写入权限。")
+        return None
+
+    def match(message, edited=False):
+        data = message.json
+        text = (data.get("text") or "").strip()
+        if not text or data.get("from", {}).get("is_bot") and not data.get("sender_chat"):
+            return False
+        chat = data["chat"]
+        private = chat["type"] == "private"
+        is_group = chat["type"] in {"group", "supergroup"}
+        source = is_group and db.is_source(chat["id"])
+        is_owner = data.get("from", {}).get("id") == owner and not data.get("sender_chat")
+        if edited and source and db.lookup(chat["id"], data["message_id"]):
+            return True
+        if text.startswith("/"):
+            if edited:
+                return False
+            cmd, _, recipient = text.split(None, 1)[0].lower().partition("@")
+            if recipient and recipient != username:
+                return False
+            if cmd in QUERIES:
+                return source or (private and is_owner)
+            if cmd == "/id":
+                return private
+            if cmd == "/duty":
+                return is_owner and (private or source)
+            if cmd == "/record":
+                return is_owner and source
+            return bool(is_owner and (private and cmd in OWNER_PRIVATE or is_group and cmd in OWNER_GROUP))
+        if not source:
+            return False
+        try:
+            return parse_order(text, datetime.fromtimestamp(data["date"], MYT)) is not None
+        except OrderError:
+            # Ordinary chat like "meet 5pm tomorrow" belongs to the translator.
+            # A malformed order headed by a registered code can be corrected in SP.
+            return db.get_route(text.split(None, 1)[0]) is not None
+
+    def handler_for(message):
+        return BookingBot(db, _MessageSender(client, message.json), owner, username)
+
+    roster_content = ["text", "photo", "video", "animation", "document"]
+
+    def observe_roster(message):
+        try:
+            handler_for(message).observe_morning(message.json)
+        except Exception as error:
+            log.error("名单同步失败（%s），请核对当班名单。", type(error).__name__)
+        # A roster may contain photos also needed by the existing forwarder.
+        return ContinueHandling()
+
+    bot.message_handler(content_types=roster_content, func=lambda m: True)(observe_roster)
+    bot.edited_message_handler(content_types=roster_content, func=lambda m: True)(observe_roster)
+
+    @bot.message_handler(content_types=["text"], func=match)
+    def booking_text(message):
+        handler_for(message).handle(message.json)
+
+    @bot.edited_message_handler(content_types=["text"], func=lambda m: match(m, edited=True))
+    def booking_edit(message):
+        handler_for(message).on_edit(message.json)
+
+    print("预约模块已启用 /now", flush=True)
+    return db

@@ -29,6 +29,9 @@ SOURCE_CHAT_IDS = {
 
 bot = telebot.TeleBot(BOT_TOKEN, threaded=True, num_threads=50)
 
+from sp_booking_plugin import install as install_sp_booking
+install_sp_booking(bot, owner_id=OWNER_ID)
+
 CONFIG_FILE = "targets.json"
 TRANSLATE_FILE = "translate_settings.json"
 DELETE_MAP_FILE = "delete_map.json"
