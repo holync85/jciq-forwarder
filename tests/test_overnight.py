@@ -1,0 +1,170 @@
+import os
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import sp_booking_plugin as booking
+from test_source_topics import Host, ContinueHandling
+
+
+NOW = datetime(2028, 2, 10, 18, tzinfo=booking.MYT)
+DAY = NOW.date()
+STAMP = int(NOW.timestamp())
+FEED = -41
+FORUM = -42
+ROSTER = """📅 10/02/2028
+🏩 GRAND JADE CIQ HOTEL
+⏰ 11am - 3am
+⭐️ ⭐️ ⭐️
+M01 🇲🇾 - 🍺
+T11 🇲🇾🇹🇭 - ❌
+T02 🇹🇭 - 🟢
+T03 🇹🇭 - 🟤
+T04 🇹🇭 - 🟤
+T05 🇹🇭 - 🟢
+T06 🇹🇭 - 🍐
+T07 🇹🇭 - 🍺
+T08 🇹🇭 - 🍺
+T09 🇹🇭 - 🍺
+T10 🇹🇭 - 🍺
+T12 🇹🇭 - 🍺
+T13 🇹🇭 - 🍺
+====================
+🟢 ➖ NO OVN INDIA
+😪 ➖ NO OVN
+🕰 LATE START WORK 🕰
+M01🇲🇾 - 1PM
+T02🇹🇭 - 2PM
+T05🇹🇭 - 2PM
+T12🇹🇭 - 3PM
+T11🇲🇾🇹🇭 - 📴OFF"""
+
+
+class TestOvernight(unittest.TestCase):
+    def setUp(self):
+        self.db = booking.Ledger(':memory:')
+        self.addCleanup(self.db.close)
+        self.db.set_roster_feed(FEED, 8, False)
+        self.db.add_source(FORUM, topic=3)
+        self.send = Mock()
+        self.bot = booking.BookingBot(self.db, self.send, 81, 'TestBot', clock=lambda: NOW)
+
+    def post(self, text=ROSTER, mid=1, rev=None, chat=FEED):
+        message = dict(chat={'id': chat, 'type': 'supergroup'}, date=STAMP+mid, message_id=mid, text=text)
+        if rev is not None:
+            message['edit_date'] = rev
+        return message
+
+    def add_booking(self, code, start, duration, mid):
+        self.db.set_route(code, -30)
+        result = self.db.reserve(FORUM, mid, code, start, duration, '125', topic=3)
+        self.assertEqual(result.status, 'new')
+
+    def test_exact_example_no_destination_route_needed_and_read_only(self):
+        self.assertTrue(self.bot.observe_morning(self.post()))
+        at23 = NOW.replace(hour=23)
+        midnight = at23 + timedelta(hours=1)
+        for mid, (code, start) in enumerate([('T03',at23), ('T04',midnight), ('T08',midnight),
+                                             ('T10',at23), ('T12',at23)], 30):
+            self.add_booking(code, start, 480, mid)
+        self.bot.handle(self.post('/ovn@TestBot', chat=-300))
+        self.send.send.assert_called_once_with(-300, 'Ovn list\n🇲🇾 M01\n🇹🇭 T02/T05/T06/T07/T09/T13', reply_to=1)
+        self.assertFalse(self.db.has_source(-300))
+        self.assertIsNone(self.db.get_route('M01'))
+
+    def test_alternative_slots_half_open_boundaries_late_starts_and_occupied_states(self):
+        source = ROSTER.replace('M01🇲🇾 - 1PM', 'M01🇲🇾 - 12AM')
+        self.bot.observe_morning(self.post(source))
+        at23 = NOW.replace(hour=23)
+        midnight = at23 + timedelta(hours=1)
+        def codes(t):
+            return {code for code, flags in self.db.overnight_codes(t)}
+        self.add_booking('T02', at23, 60, 20)  # ends exactly at midnight
+        self.add_booking('T05', at23 + timedelta(hours=8), 60, 21)  # starts at 07:00
+        self.add_booking('T06', at23 + timedelta(hours=6), 60, 22)  # blocks both
+        self.add_booking('T08', midnight + timedelta(hours=8), 60, 23)  # starts at 08:00
+        self.assertTrue(self.db.claim(self.db.lookup(FORUM,22).id))
+        self.db.mark_uncertain(self.db.lookup(FORUM,22).id)
+        self.assertTrue({'M01','T02','T05','T08'} <= codes(at23.replace(second=59)))
+        self.assertNotIn('T06', codes(NOW))
+        self.assertNotIn('T05', codes(at23.replace(minute=1)))
+        self.assertTrue({'M01','T02','T08'} <= codes(midnight.replace(second=59)))
+        self.assertFalse(codes(midnight + timedelta(minutes=1)))
+        self.db.cancel(self.db.lookup(FORUM,22).id)
+        self.assertIn('T06', codes(NOW))
+
+    def test_exact_flags_natural_order_and_eligibility(self):
+        text = ROSTER.replace('T02 🇹🇭 - 🟢', 'T02 🇹🇭 - NO OVN INDIA')\
+                     .replace('T03 🇹🇭 - 🟤', 'T03 🇹🇭 - NO OVN / RM200')\
+                     .replace('T04 🇹🇭 - 🟤', 'T04 🇹🇭 - 😪')\
+                     .replace('T07 🇹🇭 - 🍺', 'T07 🇹🇭 - FULL')\
+                     .replace('M01 🇲🇾 - 🍺', 'M01 🇲🇾 - 🍺\n10 🇳🇿🇮🇪 - 🍺\n2 🇳🇿 🇮🇪 - 🍺\nAC 🇬🇧 - 🟠')
+        self.bot.observe_morning(self.post(text))
+        self.bot.handle(self.post('/ovn', chat=-500))
+        output=self.send.send.call_args.args[1].splitlines()
+        self.assertEqual(output[:4], ['Ovn list', '🇲🇾 M01','🇬🇧 AC','🇳🇿🇮🇪 2/10'])
+        self.assertIn('T02',output[4])
+        for code in ('T03','T04','T07','T11'):
+            self.assertNotIn(code, output[4])
+
+    def test_compact_refresh_invalidation_and_stale_post(self):
+        self.assertIsNone(self.db.overnight_codes(NOW))
+        self.bot.observe_morning(self.post())
+        self.db.set_route('M01', -30)
+        self.db.set_route('T02', -31)
+        self.db.set_route('NEW', -32)
+        self.bot.observe_morning(self.post('上班名单：M01、T02', mid=2))
+        self.assertCountEqual(self.db.overnight_codes(NOW), [('T02','🇹🇭'),('M01','🇲🇾')])
+        self.bot.observe_morning(self.post('上班名单：NEW、M01', mid=3))
+        self.assertIsNone(self.db.overnight_codes(NOW))
+        self.assertFalse(self.bot.observe_morning(self.post()))
+        self.assertIsNone(self.db.overnight_codes(NOW))
+        self.bot.observe_morning(self.post(mid=4))
+        self.bot.observe_morning(self.post('撤回名单', mid=4, rev=STAMP+8))
+        self.assertIsNone(self.db.overnight_codes(NOW))
+        self.bot.observe_morning(self.post('上班名单：无人上班',mid=5))
+        self.assertEqual(self.db.overnight_codes(NOW), [])
+
+    def test_backfill_only_the_exact_existing_cursor_and_windows(self):
+        hotel = booking.parse_hotel(ROSTER)
+        self.db.import_duty(DAY, list(hotel.windows), STAMP+1, 1, STAMP+1,
+                            source_chat=FEED, windows=hotel.windows, check_feed=True)
+        self.assertIsNone(self.db.overnight_codes(NOW))
+        self.assertFalse(self.bot.observe_morning(self.post(chat=OTHER_FEED)))
+        changed = ROSTER.replace('M01🇲🇾 - 1PM','M01🇲🇾 - 2PM')
+        self.assertFalse(self.bot.observe_morning(self.post(changed)))
+        self.assertIsNone(self.db.overnight_codes(NOW))
+        self.assertTrue(self.bot.observe_morning(self.post()))
+        self.assertFalse(self.bot.observe_morning(self.post()))
+        self.assertIn(('T02','🇹🇭'), self.db.overnight_codes(NOW))
+
+    def test_current_topic_and_other_bot_suffix(self):
+        host = Host()
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            'BOOKING_DB': str(Path(tmp) / 'test.db')
+        }), patch.dict(sys.modules, {
+            'telebot.handler_backends':SimpleNamespace(ContinueHandling=ContinueHandling)
+        }), patch.object(booking, 'Telegram', autospec=True) as telegram:
+            db = booking.install(host, owner_id=81)
+            self.addCleanup(db.close)
+            client = telegram.return_value
+            self.assertTrue(host.dispatch('/ovn@TestBot', topic=51))
+            self.assertEqual(client.send.call_args.kwargs, {'reply_to':1, 'message_thread_id':51})
+            self.assertIn('尚未录入', client.send.call_args.args[1])
+            self.assertFalse(host.dispatch('/ovn@OtherBot',topic=51))
+            self.assertFalse(host.dispatch('/ovn',chat_type='private',chat=99))
+            self.assertFalse(host.dispatch('/agenda M01',topic=51))
+
+    def test_overnight_order_suffixes(self):
+        for line in ('T08 12am 125 8h OVN', 'T08 12am 125 OVN 8jam'):
+            with self.subTest(line=line):
+                order = booking.parse_order(line, NOW)
+                self.assertEqual(order.minutes, 480)
+                self.assertEqual(order.start, NOW.replace(hour=0) + timedelta(days=1))
+
+
+OTHER_FEED = -44
