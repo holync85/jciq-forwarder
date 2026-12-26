@@ -138,7 +138,7 @@ class TestOvernightBook(unittest.TestCase):
         self.wire.assert_not_called()
 
     def test_private_overnight_availability_requires_exact_authorized_viewer(self):
-        with patch.object(self.db, 'overnight_codes', return_value=[('T1', '🇹🇭')]):
+        with patch.object(self.db, 'overnight_starts', return_value=[('T1', '🇹🇭', int(CLOCK.timestamp()))]):
             for user in (VIEWER, OWNER):
                 self.assertTrue(self.private(user, '/OvN@TestBot'))
                 self.assertEqual(self.wire.call_args.args[1]['text'], 'Ovn list\n🇹🇭 T1')
