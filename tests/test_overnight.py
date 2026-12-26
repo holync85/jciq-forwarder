@@ -76,7 +76,7 @@ class TestOvernight(unittest.TestCase):
         self.assertFalse(self.db.has_source(-300))
         self.assertIsNone(self.db.get_route('M01'))
 
-    def test_alternative_slots_half_open_boundaries_late_starts_and_occupied_states(self):
+    def test_boundaries_late_starts_and_occupied_states(self):
         source = ROSTER.replace('M01🇲🇾 - 1PM', 'M01🇲🇾 - 12AM')
         self.bot.observe_morning(self.post(source))
         at23 = NOW.replace(hour=23)
@@ -90,12 +90,64 @@ class TestOvernight(unittest.TestCase):
         self.assertTrue(self.db.claim(self.db.lookup(FORUM,22).id))
         self.db.mark_uncertain(self.db.lookup(FORUM,22).id)
         self.assertTrue({'M01','T02','T05','T08'} <= codes(at23.replace(second=59)))
-        self.assertNotIn('T06', codes(NOW))
+        self.assertNotIn('T06', codes(at23))
         self.assertNotIn('T05', codes(at23.replace(minute=1)))
         self.assertTrue({'M01','T02','T08'} <= codes(midnight.replace(second=59)))
-        self.assertFalse(codes(midnight + timedelta(minutes=1)))
+        self.assertIn('T02', codes(midnight + timedelta(minutes=1)))
+        self.assertNotIn('T08', codes(midnight + timedelta(minutes=1)))
         self.db.cancel(self.db.lookup(FORUM,22).id)
         self.assertIn('T06', codes(NOW))
+
+    def test_start_at_two_am_and_checkout_against_next_morning_bookings(self):
+        self.bot.observe_morning(self.post())
+        two_am = NOW + timedelta(hours=8)
+        ten_am = two_am + timedelta(hours=8)
+        self.add_booking('T02', NOW, 480, 30)
+        self.add_booking('T02', ten_am, 60, 31)
+        self.add_booking('T03', NOW, 480, 32)
+        self.add_booking('T03', ten_am - timedelta(minutes=1), 60, 33)
+        self.add_booking('T04', NOW, 540, 34)  # ends at closing
+        for moment in [NOW, two_am]:
+            codes = {code for code, _ in self.db.overnight_codes(moment)}
+            self.assertIn('T02', codes)
+            self.assertNotIn('T03', codes)
+            self.assertNotIn('T04', codes)
+        self.assertNotIn(('T02', '🇹🇭'), self.db.overnight_codes(two_am + timedelta(minutes=1)))
+
+    def test_multiple_short_gaps_and_merged_intervals_do_not_add_up(self):
+        self.bot.observe_morning(self.post())
+        for mid, (start, minutes) in enumerate([
+            (NOW, 60), (NOW + timedelta(hours=2), 120), (NOW + timedelta(hours=4), 60),
+            (NOW + timedelta(hours=7), 75), (NOW + timedelta(hours=15), 120),
+        ], 40):
+            self.add_booking('T03', start, minutes, mid)
+        self.assertNotIn(('T03', '🇹🇭'), self.db.overnight_codes(NOW))
+        self.db.cancel(self.db.lookup(FORUM, 44).id)
+        self.assertIn(('T03', '🇹🇭'), self.db.overnight_codes(NOW))
+
+    def test_hotel_clock_limits_staff_hours_and_new_day_rollover(self):
+        source = ROSTER.replace('11am - 3am', '9am - 4am')
+        self.bot.observe_morning(self.post(source))
+        before_open = NOW.replace(hour=9)
+        self.add_booking('T03', NOW, 540, 50)  # from 11am to 6pm gives only seven hours
+        self.add_booking('M01', NOW.replace(hour=19, minute=30), 450, 51)
+        self.add_booking('T04', NOW.replace(hour=19, minute=30), 450, 52)
+        codes = {code for code, _ in self.db.overnight_codes(before_open)}
+        self.assertNotIn('T03', codes)
+        self.assertNotIn('M01', codes)  # starts at 1pm
+        self.assertIn('T04', codes)
+        before_close = NOW + timedelta(hours=8, minutes=59)
+        self.assertIn(('T02', '🇹🇭'), self.db.overnight_codes(before_close))
+        at_close = before_close + timedelta(minutes=1)
+        self.assertIsNone(self.db.overnight_codes(at_close))
+        self.bot.observe_morning(self.post(source.replace('10/02', '11/02'), mid=2))
+        self.assertIn(('T03', '🇹🇭'), self.db.overnight_codes(at_close))
+
+    def test_worker_closing_is_exclusive_when_earlier_than_the_hotel(self):
+        self.bot.observe_morning(self.post(ROSTER.replace('11am - 3am', '11am - 2am')))
+        two_am = NOW + timedelta(hours=8)
+        self.assertIn(('T02', '🇹🇭'), self.db.overnight_codes(two_am - timedelta(minutes=1)))
+        self.assertEqual(self.db.overnight_codes(two_am), [])
 
     def test_exact_flags_natural_order_and_eligibility(self):
         text = ROSTER.replace('T02 🇹🇭 - 🟢', 'T02 🇹🇭 - NO OVN INDIA')\
