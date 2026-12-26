@@ -1887,11 +1887,7 @@ class BookingBot:
             self.reply(message, str(error))
             return
         start = self.now().astimezone(MYT).replace(second=0, microsecond=0)
-        starts = self.db.available_starts(start, minutes)
-        if starts is None:
-            self.reply_missing_roster(message, start, minutes)
-            return
-        self.reply_available_starts(message, "Now", start, starts)
+        self.show_available(message, start, minutes, "Now")
 
     def show_times(self, message, args):
         hint = "请指定本营业日的查询时间，例如 /times 9.30pm。查两小时可发 /times 9.30pm 2h。"
@@ -1922,11 +1918,11 @@ class BookingBot:
         self.show_available(message, start, minutes, heading)
 
     def show_available(self, message, start, minutes, heading):
-        rows = self.db.available_code_flags(start, minutes)
-        if rows is None:
+        starts = self.db.available_starts(start, minutes)
+        if starts is None:
             self.reply_missing_roster(message, start, minutes)
             return
-        self.reply_grouped_codes(message, heading, rows)
+        self.reply_available_starts(message, heading, start, starts)
 
     def reply_missing_roster(self, message, start, minutes):
         end = start + timedelta(minutes=minutes)
