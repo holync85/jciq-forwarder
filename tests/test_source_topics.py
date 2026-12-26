@@ -135,11 +135,12 @@ class SourceTopicsTest(unittest.TestCase):
 
             self.assertTrue(host.dispatch('/now', chat=-80, chat_type='group', forum=False, mid=71))
             call = client.send.call_args
-            self.assertEqual(call.args, (-80, 'Now\n国旗未注明 222/908'))
+            self.assertEqual(call.args, (-80, 'Now\n国旗未注明 222/908\n国旗未注明 MM👉6pm'))
             self.assertEqual(call.kwargs, {'reply_to': 71})
             for chat, topic in [(-10, 4), (-81, 3)]:
                 self.assertTrue(host.dispatch('/now@TestBot 2h', chat=chat, topic=topic, mid=72))
-                self.assertEqual(client.send.call_args.args, (chat, 'Now\n国旗未注明 908'))
+                self.assertEqual(client.send.call_args.args,
+                                 (chat, 'Now\n国旗未注明 908\n国旗未注明 MM👉6pm\n国旗未注明 222👉7:30pm'))
                 self.assertEqual(client.send.call_args.kwargs, {'reply_to': 72, 'message_thread_id': topic})
                 for txt in ['/agenda MM', '/duty', '/record MM 5pm 400', 'MM 5pm 400']:
                     self.assertFalse(host.dispatch(txt, chat=chat, topic=topic, owner=True))

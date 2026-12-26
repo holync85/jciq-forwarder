@@ -1200,6 +1200,43 @@ class Ledger:
                 return None
             return [(row["code"], row["flags"]) for row in rows]
 
+    def available_starts(self, start, minutes) -> list[tuple[str, str | None, int]] | None:
+        """Return the first full ordinary slot per worker starting this duty day."""
+        day = duty_day(start)
+        begin = _timestamp(start)
+        close = _timestamp(datetime.combine(day + timedelta(days=1), time(3), _LEDGER_MYT))
+        # Evaluate the current list and all future starts against one ledger snapshot.
+        with self._lock, self._db:
+            self._db.execute("BEGIN")
+            ready = self.available_code_flags(start, minutes)
+            if ready is None:
+                return None
+            earliest = {code: (code, flags, begin) for code, flags in ready}
+            # A blocked worker can first become available at a shift start or checkout.
+            # Round up to a whole minute, matching the granularity of /now and /times.
+            events = self._db.execute(
+                f"""WITH staff AS (
+                        SELECT code FROM duty_members JOIN routes USING (code) WHERE day=:day
+                    ), events(stamp) AS (
+                        SELECT w.starts FROM duty_windows w JOIN staff USING (code)
+                        WHERE w.day=:day AND w.starts>:now AND w.starts<:close
+                        UNION ALL
+                        SELECT b.ends FROM bookings b JOIN staff USING (code)
+                        WHERE b.state IN {OCCUPIED} AND b.ends>:now AND b.ends<:close
+                    )
+                    SELECT DISTINCT ((stamp+59)/60)*60 AS slot FROM events WHERE ((stamp+59)/60)*60<:close
+                    ORDER BY slot""",
+                {"day": day.isoformat(), "now": begin, "close": close},
+            )
+            for (slot,) in events:
+                candidate = datetime.fromtimestamp(slot, _LEDGER_MYT)
+                available = self.available_code_flags(candidate, minutes)
+                if available is None:
+                    break  # This and all later intervals require a missing subsequent roster.
+                for code, flags in available:
+                    earliest.setdefault(code, (code, flags, slot))
+        return list(earliest.values())
+
     def upcoming(self, code, since):
         with self._lock:
             rows = self._db.execute(
@@ -1850,7 +1887,11 @@ class BookingBot:
             self.reply(message, str(error))
             return
         start = self.now().astimezone(MYT).replace(second=0, microsecond=0)
-        self.show_available(message, start, minutes, "Now")
+        starts = self.db.available_starts(start, minutes)
+        if starts is None:
+            self.reply_missing_roster(message, start, minutes)
+            return
+        self.reply_available_starts(message, "Now", start, starts)
 
     def show_times(self, message, args):
         hint = "请指定本营业日的查询时间，例如 /times 9.30pm。查两小时可发 /times 9.30pm 2h。"
@@ -1881,18 +1922,18 @@ class BookingBot:
         self.show_available(message, start, minutes, heading)
 
     def show_available(self, message, start, minutes, heading):
-        end = start + timedelta(minutes=minutes)
         rows = self.db.available_code_flags(start, minutes)
         if rows is None:
-            text = "今天的上班名单还没录入，暂时无法确认谁有空。"
-            if duty_day(start) != duty_day(end - timedelta(microseconds=1)):
-                text = "查询跨过凌晨 3 点换班，所需的上班名单还没齐。"
-            self.reply(message, text)
-            return
-        if not rows:
-            self.reply(message, heading + "\n暂无")
+            self.reply_missing_roster(message, start, minutes)
             return
         self.reply_grouped_codes(message, heading, rows)
+
+    def reply_missing_roster(self, message, start, minutes):
+        end = start + timedelta(minutes=minutes)
+        if duty_day(start) != duty_day(end - timedelta(microseconds=1)):
+            self.reply(message, "查询跨过凌晨 3 点换班，所需的上班名单还没齐。")
+        else:
+            self.reply(message, "今天的上班名单还没录入，暂时无法确认谁有空。")
 
     def duty(self, message, args):
         day = duty_day(self.now())
@@ -1929,15 +1970,18 @@ class BookingBot:
         if rows is None:
             self.reply(message, "今晚的完整上班名单或过夜资料尚未录入。")
             return
-        if not rows:
-            self.reply(message, "Ovn list\n暂无")
-            return
+        self.reply_available_starts(message, "Ovn list", now, rows)
+
+    def reply_available_starts(self, message, heading, now, rows):
         current = _timestamp(now)
         ready = [(code, flags) for code, flags, start in rows if start == current]
-        later = [(code, flags, start) for code, flags, start in rows if start > current]
-        self.reply_grouped_codes(message, "Ovn list", ready, later=later)
+        later = [(code, flags or "", start) for code, flags, start in rows if start > current]
+        self.reply_grouped_codes(message, heading, ready, later=later)
 
     def reply_grouped_codes(self, message, heading, rows, *, later=()):
+        if not rows and not later:
+            self.reply(message, heading + "\n暂无")
+            return
         groups = {}
         for code, flags in rows:
             groups.setdefault(flags or "", []).append(code)
@@ -1966,7 +2010,7 @@ class BookingBot:
             local = datetime.fromtimestamp(start, MYT)
             minute = f":{local.minute:02d}" if local.minute else ""
             clock = f"{local.hour % 12 or 12}{minute}{'am' if local.hour < 12 else 'pm'}"
-            line = f"\n{flags} {code}👉{clock}"
+            line = f"\n{flags or '国旗未注明'} {code}👉{clock}"
             append(line, line)
         for page in pages:
             self.reply(message, page)
