@@ -11,6 +11,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
+from itertools import groupby
+from operator import itemgetter
 from pathlib import Path
 from urllib import error, parse, request
 
@@ -762,38 +764,46 @@ class Ledger:
             return [_booking(row) for row in rows]
 
     def overnight_codes(self, instant: datetime) -> list[tuple[str, str]] | None:
-        """Find staff able to take either eight-hour slot for this MYT duty day."""
+        """Find staff with an eight-hour gap starting before their shift closes."""
         day = duty_day(instant)
-        current = _timestamp(instant.replace(second=0, microsecond=0))
-        eleven = _timestamp(datetime.combine(day, time(23), _LEDGER_MYT))
-        midnight = eleven + 3600
+        hotel_open = datetime.combine(day, time(11), _LEDGER_MYT)
+        hotel_close = datetime.combine(day + timedelta(days=1), time(3), _LEDGER_MYT)
+        first = max(_timestamp(hotel_open), _timestamp(instant.replace(second=0, microsecond=0)))
+        duration = 8 * 3600
         with self._lock:
             rows = self._db.execute(
-                f"""WITH slots(start) AS (VALUES (?), (?)),
-                    roster AS (
-                        SELECT m.code, o.flags, o.eligible, o.opens, o.closes
+                f"""WITH roster AS (
+                        SELECT m.code, o.flags, o.eligible, max(o.opens,?) AS first,
+                               min(o.closes,?) AS closing
                         FROM duty_members m LEFT JOIN duty_overnight o USING (day,code)
                         WHERE m.day=?
                     )
-                    SELECT NULL AS code, NULL AS flags
+                    SELECT NULL AS code, NULL AS flags, NULL AS first, NULL AS closing,
+                           NULL AS starts, NULL AS ends
                     WHERE NOT EXISTS (SELECT 1 FROM duty_days WHERE day=?)
                        OR EXISTS (SELECT 1 FROM roster WHERE flags IS NULL)
                     UNION ALL
-                    SELECT code, flags FROM roster AS r
-                    WHERE eligible=1 AND EXISTS (
-                        SELECT 1 FROM slots AS s
-                        WHERE s.start>=? AND r.opens<=s.start AND s.start<r.closes
-                          AND NOT EXISTS (
-                            SELECT 1 FROM bookings AS b WHERE b.code=r.code
-                              AND b.state IN {OCCUPIED}
-                              AND b.starts<s.start+28800 AND b.ends>s.start
-                        )
-                    ) ORDER BY code""",
-                (eleven, midnight, day.isoformat(), day.isoformat(), current),
+                    SELECT r.code, r.flags, r.first, r.closing, b.starts, b.ends
+                    FROM roster r LEFT JOIN bookings b ON b.code=r.code
+                      AND b.state IN {OCCUPIED} AND b.ends>r.first AND b.starts<r.closing+?
+                    WHERE r.eligible=1 AND r.first<r.closing
+                    ORDER BY code, starts""",
+                (first, _timestamp(hotel_close), day.isoformat(), day.isoformat(), duration),
             ).fetchall()
         if rows and rows[0]["code"] is None:
             return None
-        return [(row["code"], row["flags"]) for row in rows]
+        available = []
+        for (code, flags, start, closing), bookings in groupby(rows, itemgetter("code", "flags", "first", "closing")):
+            for entry in bookings:
+                if entry["starts"] is None or start + duration <= entry["starts"]:
+                    break
+                # The next candidate is the first whole minute at or after checkout.
+                start = max(start, (entry["ends"] + 59) // 60 * 60)
+                if start >= closing:
+                    break
+            if start < closing:
+                available.append((code, flags))
+        return available
 
     def claim(self, booking_id):
         # Commit before the network request. Redelivery must never send again
@@ -956,7 +966,7 @@ def source_topic(message):
 
 HELP = (
     "在有本机器人的群或话题发 /now 查当班编号接下来一小时的空档，/now 2小时 查两小时。\n"
-    "发 /ovn 查今晚 11pm 或 12am 开始能接满 8 小时的当班编号。\n"
+    "发 /ovn 查上午 11 点至次日凌晨 3 点前可以开单、连续有空 8 小时的当班编号。\n"
     "在早班名单群中回复一份原名单，发 /rosterfeed。这个群里任何人发布的名单都能更新排班。\n"
     "负责人可用 /duty 查看当班名单，用 /duty 编号 编号 更新整份名单。\n"
     "在 SP 群发 MM 5pm 680，默认约 1 小时。两小时单写 MM 5pm 680 2小时 或 2h。查预约用 /agenda MM。\n"
