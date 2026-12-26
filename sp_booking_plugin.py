@@ -9,6 +9,7 @@ import re
 import sqlite3
 import sys
 import threading
+from bisect import bisect_right
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
@@ -500,6 +501,12 @@ def parse_hotel(text: str) -> HotelRoster | None:
 _LEDGER_MYT = timezone(timedelta(hours=8))
 OCCUPIED = "('held', 'sending', 'sent', 'uncertain')"
 OVERLAPS_BOOKING = f"state IN {OCCUPIED} AND starts < ? AND ends > ?"
+OVERNIGHT_LEAD_SECONDS = 15 * 60
+IS_OVERNIGHT_BOOKING = """(
+    EXISTS (SELECT 1 FROM ovn_booking_tags t WHERE t.booking_id=b.id)
+    OR EXISTS (SELECT 1 FROM ovn_order_members m WHERE m.booking_id=b.id)
+    OR EXISTS (SELECT 1 FROM pending_ovn_pair_members p WHERE p.booking_id=b.id)
+)"""
 
 
 def duty_day(instant: datetime) -> date:
@@ -527,6 +534,13 @@ class Booking:
 class Result:
     status: str
     booking: Booking | None = None
+
+
+@dataclass(frozen=True)
+class WorkerSchedule:
+    status: str
+    slots: tuple[tuple[str, int, int], ...]
+    ended_at: int | None
 
 
 @dataclass(frozen=True)
@@ -1184,7 +1198,7 @@ class Ledger:
         begin = _timestamp(start)
         end = start.astimezone(_LEDGER_MYT) + timedelta(minutes=minutes)
         finish = _timestamp(end)
-        overnight_cutoff = finish + 15 * 60
+        overnight_cutoff = finish + OVERNIGHT_LEAD_SECONDS
         first_day = duty_day(start)
         last_day = duty_day(end - timedelta(microseconds=1))
         span = (first_day.isoformat(), last_day.isoformat())
@@ -1215,11 +1229,7 @@ class Ledger:
                     )
                     AND NOT EXISTS (
                         SELECT 1 FROM bookings b WHERE b.code=duty_members.code AND b.state IN {OCCUPIED}
-                        AND b.starts > ? AND b.starts < ? AND (
-                            EXISTS (SELECT 1 FROM ovn_booking_tags t WHERE t.booking_id=b.id)
-                            OR EXISTS (SELECT 1 FROM ovn_order_members m WHERE m.booking_id=b.id)
-                            OR EXISTS (SELECT 1 FROM pending_ovn_pair_members p WHERE p.booking_id=b.id)
-                        )
+                        AND b.starts > ? AND b.starts < ? AND {IS_OVERNIGHT_BOOKING}
                     )
                     GROUP BY duty_members.code HAVING COUNT(*) = ?
                     ORDER BY code""",
@@ -1265,6 +1275,69 @@ class Ledger:
                 for code, flags in available:
                     earliest.setdefault(code, (code, flags, slot))
         return list(earliest.values())
+
+    def worker_schedule(self, code: str, day: date) -> WorkerSchedule:
+        """List an operating day's free time and active appointments without order details."""
+        key = _code(code)
+        opening = _timestamp(datetime.combine(day, time(11), _LEDGER_MYT))
+        closing = _timestamp(datetime.combine(day + timedelta(days=1), time(3), _LEDGER_MYT))
+        with self._lock, self._db:
+            self._db.execute("BEGIN")
+            shift = self._db.execute(
+                """SELECT r.code AS bound, d.day AS roster, m.code AS member,
+                          w.starts, w.ends, s.ended_at
+                   FROM (SELECT ? AS day, ? AS code) AS query
+                   LEFT JOIN routes r USING (code)
+                   LEFT JOIN duty_days d USING (day)
+                   LEFT JOIN duty_members m USING (day,code)
+                   LEFT JOIN duty_windows w USING (day,code)
+                   LEFT JOIN duty_shift_ends s USING (day,code)""",
+                (day.isoformat(), key),
+            ).fetchone()
+            if shift["bound"] is None:
+                return WorkerSchedule("unknown", (), None)
+            bookings = self._db.execute(
+                f"""SELECT b.starts, b.ends, {IS_OVERNIGHT_BOOKING} AS overnight
+                    FROM bookings b WHERE b.code=? AND b.state IN {OCCUPIED}
+                    AND b.ends>? AND b.starts<? ORDER BY b.starts,b.id""",
+                (key, opening, closing + OVERNIGHT_LEAD_SECONDS),
+            ).fetchall()
+
+        status = "ok"
+        if shift["roster"] is None:
+            status = "missing_roster"
+        elif shift["member"] is None:
+            status = "off_duty"
+        cursor = max(opening, shift["starts"] or opening)
+        shift_end = min(closing, shift["ends"] or closing, shift["ended_at"] or closing)
+        if status != "ok":
+            shift_end = opening
+
+        overnight_starts = [r["starts"] for r in bookings if r["overnight"]]
+        slots = []
+
+        def add_gap(start, end):
+            if start >= end:
+                return
+            # A short ordinary booking can split the next OVN's preparation time.
+            next_ovn = bisect_right(overnight_starts, start)
+            free_end = end
+            if next_ovn < len(overnight_starts):
+                free_end = max(start, min(end, overnight_starts[next_ovn] - OVERNIGHT_LEAD_SECONDS))
+            if start < free_end:
+                slots.append(("free", start, free_end))
+            if free_end < end:
+                slots.append(("buffer", free_end, end))
+
+        for row in bookings:
+            starts, ends = row["starts"], row["ends"]
+            add_gap(cursor, min(starts, shift_end))
+            if starts < closing:
+                kind = "overnight" if row["overnight"] else "booked"
+                slots.append((kind, starts, ends))
+            cursor = max(cursor, ends)
+        add_gap(cursor, shift_end)
+        return WorkerSchedule(status, tuple(slots), shift["ended_at"])
 
     def upcoming(self, code, since):
         with self._lock:
@@ -1587,6 +1660,7 @@ def source_topic(message):
 HELP = (
     "在有本机器人的群或话题发 /now 查当班编号接下来一小时的空档，/now 2小时 查两小时。\n"
     "发 /times 9.30pm 查本营业日指定时间起一小时的空档，查两小时可发 /times 9.30pm 2h。\n"
+    "发 /list 222 查看编号 222 本营业日的空档和预约时间。\n"
     "发 /ovn 查上午 11 点至次日凌晨 3 点前可以开单、连续有空 8 小时的当班编号。\n"
     "授权账号也可以私聊发 /now 查当前空档，发 /ovn 查过夜空档，发 /ovnbook 查看本营业日已订过夜单，点「复制表格」复制。\n"
     "在工作编号群直接回复原预约「取消」或「cc」，即可释放该编号的时段。\n"
@@ -1634,23 +1708,25 @@ def _split_report_text(text, limit=4000):
     yield encoded[start:].decode("utf-16-le")
 
 
-def _report_rows(day, orders):
-    def slot_time(value):
-        days = (value.date() - day).days
-        if days == 1:
-            return "次日" + value.strftime("%H:%M")
-        if days:
-            return value.strftime("%d/%m %H:%M")
-        return value.strftime("%H:%M")
+def _slot_time(value, day, *, precise=False):
+    clock = value.strftime("%H:%M:%S" if precise and value.second else "%H:%M")
+    days = (value.date() - day).days
+    if days == 1:
+        return "次日 " + clock
+    if days:
+        return f"{value:%d/%m} {clock}"
+    return clock
 
+
+def _report_rows(day, orders):
     for order in orders:
         start = datetime.fromtimestamp(order.start, MYT)
         end = datetime.fromtimestamp(order.end, MYT)
         service = order.service + (f"（{order.status}）" if order.status else "")
         source = " ".join((order.agent or order.origin or "未注明").split())
         service = " ".join(service.split())
-        start_label = slot_time(start).replace("次日", "次日 ")
-        end_label = end.strftime("%H:%M") if start.date() == end.date() else slot_time(end).replace("次日", "次日 ")
+        start_label = _slot_time(start, day)
+        end_label = end.strftime("%H:%M") if start.date() == end.date() else _slot_time(end, day)
         if order.total is None:
             price = amount = "金额待补"
         else:
@@ -1660,7 +1736,7 @@ def _report_rows(day, orders):
                 amount = f"{order.base:f}+{order.supplement:f}={order.total:f}"
         row = "\n".join((" + ".join(order.codes) + " · " + source,
                          start_label + " → " + end_label, service, price))
-        compact = _csv_row((slot_time(start) + "→" + slot_time(end), _report_cell(source),
+        compact = _csv_row(((_slot_time(start, day) + "→" + _slot_time(end, day)).replace("次日 ", "次日"), _report_cell(source),
                             _report_cell("+".join(order.codes)), _report_cell(service), amount))
         yield row, compact
 
@@ -1825,10 +1901,12 @@ class BookingBot:
         if command in {"/start", "/id"} and private:
             self.reply(message, f"你的 Telegram 用户 ID 是 {sender}。" + ("\n" + HELP if owner else ""))
             return
-        if command in {"/now", "/ovn", "/times"}:
+        if command in {"/now", "/ovn", "/times", "/list"}:
             if self.owner and (group(message) or can_view_overnight_orders(message, self.owner, self.report_user_id)):
                 if command == "/now":
                     self.show_now(message, " ".join(args))
+                elif command == "/list":
+                    self.show_worker_schedule(message, args)
                 elif command == "/times":
                     self.show_times(message, args)
                 elif args:
@@ -1910,6 +1988,44 @@ class BookingBot:
             changed = self.db.cancel(number) if command == "/release" else self.db.mark_sent(number, None)
             self.reply(message, ("已释放预约时段，请确保相关群已收到人工通知。" if command == "/release"
                                  else "已记为人工确认送达。") if changed else "没有可执行这项操作的预约，请核对单号及状态。")
+
+    def show_worker_schedule(self, message, args):
+        if len(args) != 1 or not valid_code(args[0]):
+            self.reply(message, "请输入工作编号，例如 /list 222。")
+            return
+        code = args[0].upper()
+        day = duty_day(self.now())
+        schedule = self.db.worker_schedule(code, day)
+        if schedule.status == "unknown":
+            self.reply(message, f"未找到工作编号 {code}。")
+            return
+
+        heading = f"编号 {code} · {day:%d/%m}"
+        page = heading
+        if schedule.status == "missing_roster":
+            page += "\n当天的上班名单还没录入。"
+        elif schedule.status == "off_duty":
+            page += "\n当天未排班。"
+
+        labels = {"free": "有空", "booked": "有预约", "overnight": "有预约（OVN）", "buffer": "OVN 前预留"}
+        lines = []
+        for kind, start, end in schedule.slots:
+            begin = datetime.fromtimestamp(start, MYT)
+            finish = datetime.fromtimestamp(end, MYT)
+            end_day = finish.date() if begin.date() == finish.date() else day
+            end_label = _slot_time(finish, end_day, precise=True)
+            lines.append((start, f"{_slot_time(begin, day, precise=True)}–{end_label}  {labels[kind]}"))
+        if schedule.ended_at is not None:
+            end_label = _slot_time(datetime.fromtimestamp(schedule.ended_at, MYT), day, precise=True)
+            lines.append((schedule.ended_at, f"{end_label}  已放工"))
+        if not lines and schedule.status == "ok":
+            page += "\n本营业日没有可排时段。"
+        for _, line in sorted(lines, key=itemgetter(0)):
+            if len(page) + len(line) + 1 > 3900:
+                self.reply(message, page)
+                page = heading
+            page += "\n" + line
+        self.reply(message, page)
 
     def show_now(self, message, duration):
         try:
@@ -2408,7 +2524,7 @@ def install(bot, owner_id=None):
                 return False
             if cmd == "/ovnbook":
                 return can_view_overnight_orders(data, owner, report_user_id)
-            if cmd in {"/now", "/ovn", "/times"}:
+            if cmd in {"/now", "/ovn", "/times", "/list"}:
                 return is_group or can_view_overnight_orders(data, owner, report_user_id)
             if cmd == "/agenda":
                 return source or (private and is_owner)
@@ -2486,7 +2602,7 @@ def install(bot, owner_id=None):
                 try:
                     read_cmd = (data.get("text") or "").lower().split("@", 1)[0].split()
                     query_clock = None
-                    if read_cmd and read_cmd[0] in ("/now", "/ovn", "/times", "/ovnbook"):
+                    if read_cmd and read_cmd[0] in ("/now", "/ovn", "/times", "/ovnbook", "/list"):
                         posted = datetime.fromtimestamp(data["date"], MYT)
                         query_clock = lambda when=posted: when
                     handler = BookingBot(db, prepared, owner, username, clock=query_clock, report_user_id=report_user_id)
