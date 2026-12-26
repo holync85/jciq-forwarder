@@ -76,6 +76,64 @@ class TestOvernight(unittest.TestCase):
         self.assertFalse(self.db.has_source(-300))
         self.assertIsNone(self.db.get_route('M01'))
 
+    def test_list_groups_ready_workers_then_shows_delayed_workers_individually(self):
+        self.bot.observe_morning(self.post())
+        for mid, name in enumerate(('T03', 'T04', 'T08', 'T10', 'T12'), 130):
+            self.add_booking(name, NOW.replace(hour=23), 480, mid)
+        # Ordinary booking in the shared ledger moves the worker's first overnight start to 01:00.
+        self.add_booking('T09', NOW, 420, 140)
+        self.bot.handle(self.post('/ovn', chat=-300))
+        expected = 'Ovn list\n🇲🇾 M01\n🇹🇭 T02/T05/T06/T07/T13\n🇹🇭 T09👉1am'
+        self.send.send.assert_called_once_with(-300, expected, reply_to=1)
+        # Crossing a boundary changes the grouping using the same business day's roster.
+        self.bot.now = lambda: NOW + timedelta(hours=7, seconds=42)
+        self.bot.handle(self.post('/ovn', chat=-300))
+        self.assertEqual(self.send.send.call_args.args[1], 'Ovn list\n🇲🇾 M01\n🇹🇭 T02/T05/T06/T07/T09/T13')
+
+    def test_delayed_starts_include_late_shift_and_exact_eight_hour_gap(self):
+        roster = ROSTER.replace('M01🇲🇾 - 1PM', 'M01🇲🇾 - 12AM').replace('T02🇹🇭 - 2PM', 'T02🇹🇭 - 12AM')
+        self.bot.observe_morning(self.post(roster))
+        self.add_booking('T05', NOW, 420, 50)
+        self.add_booking('T05', NOW + timedelta(hours=15), 60, 51)  # first gap exactly 01:00–09:00
+        self.add_booking('T06', NOW, 420, 52)
+        self.add_booking('T06', NOW + timedelta(hours=14, minutes=59), 60, 53)
+        self.add_booking('T09', NOW, 450, 54)
+        self.add_booking('T10', NOW, 360, 55)
+        self.add_booking('T12', NOW, 540, 56)  # checkout at 03:00 is too late to open an order
+        self.bot.handle(self.post('/OvN', chat=-300))
+        lines = self.send.send.call_args.args[1].splitlines()
+        self.assertEqual(lines[-5:], ['🇲🇾 M01👉12am', '🇹🇭 T02👉12am', '🇹🇭 T10👉12am',
+                                      '🇹🇭 T05👉1am', '🇹🇭 T09👉1:30am'])
+        self.assertNotIn('T06', '\n'.join(lines))
+        self.assertNotIn('T12', '\n'.join(lines))
+        starts = self.db.overnight_starts(NOW)
+        self.assertEqual(self.db.overnight_codes(NOW), [(code, flags) for code, flags, _ in starts])
+
+    def test_before_open_and_subminute_checkout(self):
+        self.bot.observe_morning(self.post())
+        self.bot.now = lambda: NOW.replace(hour=8)
+        self.bot.handle(self.post('/ovn', chat=-300))
+        lines = self.send.send.call_args.args[1].splitlines()
+        self.assertTrue(all('👉' in line for line in lines[1:]))
+        self.assertIn('🇹🇭 T03👉11am', lines)
+        self.assertIn('🇲🇾 M01👉1pm', lines)
+        # A non-minute-aligned commitment rounds its checkout up to the next start minute.
+        self.add_booking('T03', NOW.replace(second=25), 60, 71)
+        by_code = {code:start for code, _, start in self.db.overnight_starts(NOW.replace(second=59))}
+        self.assertEqual(by_code['T03'], int((NOW + timedelta(hours=1, minutes=1)).timestamp()))
+
+    def test_delayed_rows_keep_chronological_order_across_all_pages(self):
+        start = int((NOW + timedelta(minutes=30)).timestamp())
+        codes = [f'T{i}' for i in range(700)]
+        rows = [('M01', '🇲🇾', int(NOW.timestamp()))] + [(code, '🇹🇭', start) for code in reversed(codes)]
+        with patch.object(self.db, 'overnight_starts', return_value=rows):
+            self.bot.show_overnight(self.post('/ovn', chat=-300))
+        pages = [call.args[1] for call in self.send.send.call_args_list]
+        self.assertGreater(len(pages), 1)
+        self.assertTrue(all(p.startswith('Ovn list\n') and len(p.encode('utf-16-le')) <= 7000 for p in pages))
+        lines = [line for page in pages for line in page.splitlines()[1:]]
+        self.assertEqual(lines, ['🇲🇾 M01'] + [f'🇹🇭 {code}👉6:30pm' for code in codes])
+
     def test_boundaries_late_starts_and_occupied_states(self):
         source = ROSTER.replace('M01🇲🇾 - 1PM', 'M01🇲🇾 - 12AM')
         self.bot.observe_morning(self.post(source))
