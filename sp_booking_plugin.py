@@ -123,6 +123,9 @@ def parse_order(text: str, sent_at: datetime, *, allow_past: bool = False) -> Or
 
 
 # Direct confirmations posted by a human in the assigned worker's own group.
+_WORK_SHIFT_END = re.compile(
+    rf"(?:(?P<code>{_CODE})(?:[ \t]*[:：][ \t]*|[ \t]+|(?=放工)))?"
+    r"(?:我?(?:已经|已)?放工了?|off)[。.!！]*", _FLAGS)
 _WORK_OVN = re.compile(r"OVN\s+([1-9]\d?)\s*H(?:\s*([1-9]\d?)\s*S)?", _FLAGS)
 _RM = r"(\d{1,9}|\d{1,3}(?:,\d{3}){1,2})"
 _WORK_PRICE = re.compile(rf"RM\s*{_RM}(?:\s*\+\s*(?:RM\s*)?{_RM}\s*(车费|車費|交通费|transport)?)?", _FLAGS)
@@ -602,6 +605,10 @@ class Ledger:
                 day TEXT NOT NULL, code TEXT NOT NULL, starts INTEGER NOT NULL,
                 ends INTEGER NOT NULL CHECK(ends > starts), PRIMARY KEY(day, code)
             );
+            CREATE TABLE IF NOT EXISTS duty_shift_ends (
+                day TEXT NOT NULL, code TEXT NOT NULL, ended_at INTEGER NOT NULL,
+                PRIMARY KEY(day, code)
+            );
             CREATE TABLE IF NOT EXISTS duty_overnight (
                 day TEXT NOT NULL, code TEXT NOT NULL, flags TEXT NOT NULL,
                 eligible INTEGER NOT NULL CHECK(eligible IN (0,1)),
@@ -759,6 +766,26 @@ class Ledger:
             return db.execute(
                 "DELETE FROM routes WHERE code=?", (_code(code),)
             ).rowcount == 1
+
+    def end_work_shift(self, chat_id, source_timestamp, code=None) -> str | None:
+        """End the bound worker's duty on the business day of the original post."""
+        day = duty_day(datetime.fromtimestamp(source_timestamp, _LEDGER_MYT)).isoformat()
+        code = _code(code) if code is not None else None
+        with self._write() as db:
+            routes = db.execute(
+                "SELECT code FROM routes WHERE target=? AND (? IS NULL OR code=?) LIMIT 2",
+                (chat_id, code, code),
+            ).fetchall()
+            if len(routes) != 1:
+                return None
+            bound_code = routes[0]["code"]
+            db.execute(
+                "INSERT INTO duty_shift_ends(day,code,ended_at) VALUES (?,?,?) "
+                "ON CONFLICT(day,code) DO UPDATE SET ended_at=excluded.ended_at "
+                "WHERE excluded.ended_at<duty_shift_ends.ended_at",
+                (day, bound_code, source_timestamp),
+            )
+            return bound_code
 
     def set_default(self, minutes, code=None):
         key = "" if code is None else _code(code)
@@ -1179,7 +1206,9 @@ class Ledger:
                     ) AS flags
                     FROM segments JOIN duty_members USING (day)
                     JOIN routes USING (code) LEFT JOIN duty_windows AS w USING (day, code)
+                    LEFT JOIN duty_shift_ends AS s USING (day, code)
                     WHERE (w.code IS NULL OR (w.starts <= segments.starts AND w.ends >= segments.ends))
+                    AND (s.ended_at IS NULL OR segments.ends <= s.ended_at)
                     AND NOT EXISTS (
                         SELECT 1 FROM bookings
                         WHERE bookings.code = duty_members.code AND {OVERLAPS_BOOKING}
@@ -1308,26 +1337,28 @@ class Ledger:
             rows = self._db.execute(
                 f"""WITH roster AS (
                         SELECT m.code, o.flags, o.eligible, max(o.opens,?) AS first,
-                               min(o.closes,?) AS closing
+                               min(o.closes,?) AS closing, s.ended_at
                         FROM duty_members m LEFT JOIN duty_overnight o USING (day,code)
-                        WHERE m.day=?
+                        LEFT JOIN duty_shift_ends s USING (day,code)
+                        WHERE m.day=? AND (s.ended_at IS NULL OR s.ended_at>=?)
                     )
-                    SELECT NULL AS code, NULL AS flags, NULL AS first, NULL AS closing,
+                    SELECT NULL AS code, NULL AS flags, NULL AS first, NULL AS closing, NULL AS ended_at,
                            NULL AS starts, NULL AS ends
                     WHERE NOT EXISTS (SELECT 1 FROM duty_days WHERE day=?)
                        OR EXISTS (SELECT 1 FROM roster WHERE flags IS NULL)
                     UNION ALL
-                    SELECT r.code, r.flags, r.first, r.closing, b.starts, b.ends
+                    SELECT r.code, r.flags, r.first, r.closing, r.ended_at, b.starts, b.ends
                     FROM roster r LEFT JOIN bookings b ON b.code=r.code
                       AND b.state IN {OCCUPIED} AND b.ends>r.first AND b.starts<r.closing+?
                     WHERE r.eligible=1 AND r.first<r.closing
                     ORDER BY code, starts""",
-                (first, _timestamp(hotel_close), day.isoformat(), day.isoformat(), duration),
+                (first, _timestamp(hotel_close), day.isoformat(), first + duration, day.isoformat(), duration),
             ).fetchall()
         if rows and rows[0]["code"] is None:
             return None
         available = []
-        for (code, flags, start, closing), bookings in groupby(rows, itemgetter("code", "flags", "first", "closing")):
+        for (code, flags, start, closing, ended_at), bookings in groupby(
+                rows, itemgetter("code", "flags", "first", "closing", "ended_at")):
             for entry in bookings:
                 if entry["starts"] is None or start + duration <= entry["starts"]:
                     break
@@ -1335,7 +1366,7 @@ class Ledger:
                 start = max(start, (entry["ends"] + 59) // 60 * 60)
                 if start >= closing:
                     break
-            if start < closing:
+            if start < closing and (ended_at is None or start + duration <= ended_at):
                 available.append((code, flags, start))
         return available
 
@@ -2101,6 +2132,9 @@ class BookingBot:
                 self.reply(message, "这笔已登记。编辑消息不会改动预约，如需更改或取消请联系负责人。")
                 return True
             return False
+        shift_end = _WORK_SHIFT_END.fullmatch(text)
+        if shift_end and not message.get("edit_date") and _direct_worker_author(message):
+            return self.db.end_work_shift(chat, message["date"], shift_end["code"]) is not None
         if (("\n" in text or text.lower().startswith("book ")) and _direct_worker_author(message)
                 and self.db.is_destination(chat)):
             try:
