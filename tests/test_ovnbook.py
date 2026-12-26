@@ -67,15 +67,15 @@ class TestOvernightBook(unittest.TestCase):
         self.assertEqual(method, 'sendMessage')
         self.assertEqual(payload['chat_id'], VIEWER)
         text = payload['text']
-        self.assertIn('10/02/2028', text)
         source = 'North, "Night" 🧸'
-        service = "'=Two workers package, \"choice\""
-        display_rows = list(csv.reader(io.StringIO(text), strict=True))
-        self.assertEqual(display_rows[2], ['10/02 23:00', '11/02 07:00', source, 'A2 + A1',
-                                           service, '100', '20', '120'])
-        self.assertIn('共 1 单 · 2 个编号 · 合计 RM120', text)
+        service = '=Two workers package, "choice"'
+        self.assertEqual(text.split('\n\n'), [
+            '10/02 · OVN 已订',
+            f'A2 + A1 · {source}\n23:00 → 次日 07:00\n{service}\nRM100 + RM20 = RM120',
+            '1 单 · 2 个编号 · RM120',
+        ])
         self.assertNotIn('internal note', text)
-        self.assertEqual(payload['entities'], [{'type':'pre', 'offset':0, 'length':len(text.encode('utf-16-le'))//2}])
+        self.assertNotIn('entities', payload)
         self.assertNotIn('parse_mode', payload)
         buttons = [b for row in payload['reply_markup']['inline_keyboard'] for b in row]
         self.assertEqual([b['text'] for b in buttons], ['复制表格'])
@@ -84,14 +84,14 @@ class TestOvernightBook(unittest.TestCase):
         self.assertNotIn('\t', copy + text)
         copy_rows = list(csv.reader(io.StringIO(copy), strict=True))
         self.assertTrue(all(len(row) == 5 for row in copy_rows))
-        self.assertEqual(copy_rows[1], ['23:00→次日07:00', source, 'A2+A1', service, '100+20=120'])
+        self.assertEqual(copy_rows[1], ['23:00→次日07:00', source, 'A2+A1', "'" + service, '100+20=120'])
         self.assertEqual(copy_rows[2], ['合计', '1 单', '2 个编号', '', '120'])
         self.assertLessEqual(len(copy.encode('utf-16-le')) // 2, 256)
         self.assertTrue(self.db.cancel(second))
         self.private(OWNER)
         text = self.wire.call_args.args[1]['text']
         self.assertIn('部分取消', text)
-        self.assertIn('共 1 单 · 1 个编号 · 合计 RM120', text)
+        self.assertIn('1 单 · 1 个编号 · RM120', text)
         self.assertNotIn('A1', text)
         self.assertTrue(self.db.cancel(first))
         self.private(VIEWER)
@@ -117,8 +117,9 @@ class TestOvernightBook(unittest.TestCase):
         self.assertTrue(self.private(VIEWER))
         text = self.wire.call_args.args[1]['text']
         self.assertIn('Night 🐼 desk', text)
+        self.assertIn('次日 01:00 → 09:00\nOVN 8H\nRM125.50', text)
         self.assertNotIn('C1', text)
-        self.assertIn('共 2 单 · 2 个编号 · 合计 RM315.50', text)
+        self.assertIn('2 单 · 2 个编号 · RM315.50', text)
         self.assertEqual(self.db.overnight_orders(DAY + timedelta(days=1)), [])
 
     def test_private_identity_requirement_does_not_expand_admin_access(self):
@@ -134,6 +135,24 @@ class TestOvernightBook(unittest.TestCase):
         self.assertFalse(self.private(VIEWER, '/release 1'))
         self.assertFalse(self.host.dispatch('/ovnbook', chat=DESK, owner=True))
         self.assertFalse(self.host.dispatch('/ovnbook', chat=DESK, topic=3, **{'from':{'id': VIEWER}}))
+        self.wire.assert_not_called()
+
+    def test_private_overnight_availability_requires_exact_authorized_viewer(self):
+        with patch.object(self.db, 'overnight_codes', return_value=[('T1', '🇹🇭')]):
+            for user in (VIEWER, OWNER):
+                self.assertTrue(self.private(user, '/OvN@TestBot'))
+                self.assertEqual(self.wire.call_args.args[1]['text'], 'Ovn list\n🇹🇭 T1')
+                self.assertEqual(self.wire.call_args.args[1]['chat_id'], user)
+            self.assertTrue(self.host.dispatch('/OvN', chat=-99, topic=8))
+            self.assertEqual(self.wire.call_args.args[1]['message_thread_id'], 8)
+        self.wire.reset_mock()
+        for cmd in ('/now', '/agenda T1', '/release 1', '/ovn@OtherBot'):
+            self.assertFalse(self.private(VIEWER, cmd))
+        self.assertFalse(self.private(17, '/OVN'))
+        self.assertFalse(self.private(VIEWER, '/OVN', **{'from': {'id': OWNER}}))
+        self.assertFalse(self.private(VIEWER, '/OVN', sender_chat={'id': DESK}))
+        self.assertFalse(self.private(VIEWER, '/OVN', **{'from': {'id': VIEWER, 'is_bot': True}}))
+        self.assertFalse(self.private(VIEWER, '/OVN', edited=True))
         self.wire.assert_not_called()
 
     def test_bad_viewer_configuration_grants_only_original_owner_access(self):
@@ -154,8 +173,8 @@ class TestOvernightBook(unittest.TestCase):
         self.assertTrue(all(len(p.encode('utf-16-le')) // 2 <= 4096 for p in pages))
         combined='\n'.join(pages)
         for order in orders:
-            self.assertEqual(combined.count(','+order.codes[0]+','), 1)
-        self.assertEqual(combined.count('合计 RM13000'), 1)
+            self.assertEqual(combined.count('\n'+order.codes[0]+' · '), 1)
+        self.assertEqual(combined.count('100 单 · 100 个编号 · RM13,000'), 1)
         messages = list(booking.overnight_report_messages(DAY, orders))
         all_buttons = []
         for _, keyboard in messages:
@@ -178,10 +197,10 @@ class TestOvernightBook(unittest.TestCase):
                 pages = list(booking.overnight_report_pages(DAY, [order]))
                 self.assertGreater(len(pages), 1)
                 self.assertTrue(all(len(p.encode('utf-16-le')) <= 8000 for p in pages))
-                self.assertIn('11/02 00:15', pages[0])
+                self.assertIn('次日 00:15 → 08:15', pages[0])
                 copied = ''.join(pages)
-                self.assertIn(f',{service},7,0,7', copied)
-                self.assertEqual(copied.count('共 1 单'), 1)
+                self.assertIn(f'\n{service}\nRM7', copied)
+                self.assertEqual(copied.count('1 单 · 1 个编号 · RM7'), 1)
                 parts = [b['copy_text']['text'] for _, k in booking.overnight_report_messages(DAY, [order])
                          for row in k['inline_keyboard'] for b in row]
                 self.assertTrue(all(1 <= len(part.encode('utf-16-le')) // 2 <= 256 for part in parts))
