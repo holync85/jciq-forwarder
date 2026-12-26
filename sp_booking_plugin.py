@@ -350,6 +350,10 @@ class Ledger:
         self._db.row_factory = sqlite3.Row
         self._db.executescript("""
             CREATE TABLE IF NOT EXISTS sources (chat INTEGER PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS source_topics (
+                chat INTEGER NOT NULL, topic INTEGER NOT NULL CHECK(topic > 0),
+                PRIMARY KEY(chat, topic)
+            );
             CREATE TABLE IF NOT EXISTS routes (
                 code TEXT PRIMARY KEY, target INTEGER NOT NULL
             );
@@ -419,20 +423,38 @@ class Ledger:
                 self._db.rollback()
                 raise
 
-    def set_source(self, chat_id, enabled=True):
+    def set_source(self, chat_id, enabled=True, *, topic=None):
         with self._write() as db:
+            if topic is not None:
+                if enabled:
+                    db.execute("INSERT OR IGNORE INTO source_topics VALUES (?,?)", (chat_id, topic))
+                    # A topic binding explicitly narrows any legacy whole-forum binding.
+                    db.execute("DELETE FROM sources WHERE chat=?", (chat_id,))
+                    return True
+                return db.execute("DELETE FROM source_topics WHERE chat=? AND topic=?",
+                                  (chat_id, topic)).rowcount > 0
             if enabled:
                 db.execute("INSERT OR IGNORE INTO sources VALUES (?)", (chat_id,))
+                return True
             else:
-                db.execute("DELETE FROM sources WHERE chat=?", (chat_id,))
+                return db.execute("DELETE FROM sources WHERE chat=?", (chat_id,)).rowcount > 0
 
-    def add_source(self, chat_id):
-        self.set_source(chat_id)
+    def add_source(self, chat_id, *, topic=None):
+        self.set_source(chat_id, topic=topic)
 
-    def is_source(self, chat_id):
+    def is_source(self, chat_id, topic=None):
         with self._lock:
             return self._db.execute(
-                "SELECT 1 FROM sources WHERE chat=?", (chat_id,)
+                "SELECT 1 FROM sources WHERE chat=? UNION ALL "
+                "SELECT 1 FROM source_topics WHERE chat=? AND topic=? LIMIT 1",
+                (chat_id, chat_id, topic)
+            ).fetchone() is not None
+
+    def has_source(self, chat_id):
+        with self._lock:
+            return self._db.execute(
+                "SELECT 1 FROM sources WHERE chat=? UNION ALL "
+                "SELECT 1 FROM source_topics WHERE chat=? LIMIT 1", (chat_id, chat_id)
             ).fetchone() is not None
 
     def set_route(self, code, chat_id):
@@ -493,11 +515,11 @@ class Ledger:
                 (source_chat, source_message),
             ).fetchone())
 
-    def reserve(self, source_chat, source_message, code, start, minutes, amount):
+    def reserve(self, source_chat, source_message, code, start, minutes, amount, *, topic=None):
         key = _code(code)
         begin = _timestamp(start)
         with self._write() as db:
-            if not self.is_source(source_chat):
+            if not self.is_source(source_chat, topic):
                 return Result("not_source")
             previous = self.lookup(source_chat, source_message)
             if previous:
@@ -813,12 +835,19 @@ def group(message):
     return message["chat"]["type"] in {"group", "supergroup"}
 
 
+def source_topic(message):
+    if message.get("is_topic_message") and message.get("message_thread_id"):
+        return message["message_thread_id"]
+    # General has topic ID 1. A regular reply can have a thread ID of its own.
+    return 1 if message["chat"].get("is_forum") else None
+
+
 HELP = (
     "在 SP 群发 /now 查当班编号接下来一小时的空档，/now 2小时 查两小时。\n"
     "在早班名单群中回复发单人的一份原名单，发 /rosterfeed 绑定来源。\n"
     "负责人可用 /duty 查看当班名单，用 /duty 编号 编号 更新整份名单。\n"
     "在 SP 群发 MM 5pm 680，默认约 1 小时。两小时单写 MM 5pm 680 2小时 或 2h。查预约用 /agenda MM。\n"
-    "负责人在 SP 群发 /source，在对应的工作群发 /bind MM。\n"
+    "负责人在 SP 群或指定接单话题发 /source，在对应的工作群发 /bind MM。\n"
     "私聊设置默认分钟：/duration 60 或 /duration MM 90。填 0 表示逐单询问。\n"
     "补登记已接订单：在 SP 群发 /record MM 5pm 680 1h。\n"
     "人工核实后，负责人可私聊 /delivered 订单号 确认已送达，或 /release 订单号 释放时段。"
@@ -846,12 +875,12 @@ class BookingBot:
             return
         if text.startswith("/"):
             self.command(message, text)
-        elif self.owner and group(message) and self.db.is_source(message["chat"]["id"]):
+        elif self.owner and group(message) and self.db.is_source(message["chat"]["id"], source_topic(message)):
             self.order(message, text)
 
     def on_edit(self, message):
         self.observe_morning(message)
-        if not self.owner or not group(message) or not self.db.is_source(message["chat"]["id"]):
+        if not self.owner or not group(message) or not self.db.is_source(message["chat"]["id"], source_topic(message)):
             return
         existing = self.db.lookup(message["chat"]["id"], message["message_id"])
         if existing:
@@ -868,6 +897,7 @@ class BookingBot:
             return
         args = parts[1:]
         chat = message["chat"]["id"]
+        topic = source_topic(message)
         private = message["chat"]["type"] == "private"
         sender = message.get("from", {}).get("id")
         owner = bool(self.owner and self.owner == sender and not message.get("sender_chat"))
@@ -879,14 +909,14 @@ class BookingBot:
             self.reply(message, f"你的 Telegram 用户 ID 是 {sender}。" + ("\n" + HELP if owner else ""))
             return
         if command in {"/now", "/duty"}:
-            if not self.owner or not (owner and private or group(message) and self.db.is_source(chat)):
+            if not self.owner or not (owner and private or group(message) and self.db.is_source(chat, topic)):
                 return
             if command == "/now":
                 self.show_now(message, " ".join(args))
             elif owner:
                 self.duty(message, args)
             return
-        if command == "/agenda" and (owner and private or group(message) and self.db.is_source(chat)):
+        if command == "/agenda" and (owner and private or group(message) and self.db.is_source(chat, topic)):
             if len(args) != 1 or not valid_code(args[0]):
                 self.reply(message, "查某个编号的预约，例如 /agenda MM")
                 return
@@ -905,13 +935,16 @@ class BookingBot:
             if self.db.is_destination(chat):
                 self.reply(message, "这个群已经绑定为工作群。请在收订单的 SP 群发送 /source。")
                 return
-            self.db.add_source(chat)
-            self.reply(message, "已绑定为 SP 订单群。")
-        elif command == "/unsource" and group(message) and not args and self.db.is_source(chat):
-            self.db.set_source(chat, False)
-            self.reply(message, "已停止在本群接收新订单。已有预约仍保留。")
+            self.db.add_source(chat, topic=topic)
+            self.reply(message, "已绑定本话题为 SP 接单话题。" if topic else "已绑定为 SP 订单群。")
+        elif command == "/unsource" and group(message) and not args and self.db.is_source(chat, topic):
+            if self.db.set_source(chat, False, topic=topic):
+                location = "本话题" if topic else "本群"
+                self.reply(message, f"已停止在{location}接收新订单。已有预约仍保留。")
+            else:
+                self.reply(message, "现有绑定涵盖整个群。请先在要保留的接单话题发 /source，将绑定范围改为话题。")
         elif command == "/bind" and group(message):
-            if self.db.is_source(chat) or len(args) != 1 or not valid_code(args[0]):
+            if self.db.has_source(chat) or len(args) != 1 or not valid_code(args[0]):
                 self.reply(message, "请在对应的工作群发送 /bind 编号，例如 /bind MM。")
                 return
             code = args[0].upper()
@@ -936,7 +969,7 @@ class BookingBot:
             self.db.set_default(minutes, code)
             rule = f"默认 {minutes} 分钟" if minutes else "未写时长时在 SP 群询问"
             self.reply(message, f"{code or '全局'}时长设置：{rule}。")
-        elif command == "/record" and group(message) and self.db.is_source(chat):
+        elif command == "/record" and group(message) and self.db.is_source(chat, topic):
             self.order(message, " ".join(args), manual=True)
         elif command in {"/delivered", "/release"} and private:
             if len(args) != 1 or not re.fullmatch(r"[0-9]{1,12}", args[0]):
@@ -1078,7 +1111,8 @@ class BookingBot:
         if old is None and order.start < self.now().replace(second=0, microsecond=0) and not manual:
             self.reply(message, f"{order.code} 的开始时间已过，请核对日期和时间后重新下单。")
             return
-        result = self.db.reserve(source, mid, order.code, order.start, order.minutes, order.amount)
+        result = self.db.reserve(source, mid, order.code, order.start, order.minutes, order.amount,
+                                 topic=source_topic(message))
         booking = result.booking
         if result.status == "conflict":
             self.reply(message, f"⛔ {order.code} 撞期。已有预约 #{booking.id}，{interval(booking)}。请换时间，这笔未发到工作群。")
@@ -1168,7 +1202,7 @@ def install(bot, owner_id=None):
         chat = data["chat"]
         private = chat["type"] == "private"
         is_group = chat["type"] in {"group", "supergroup"}
-        source = is_group and db.is_source(chat["id"])
+        source = is_group and db.is_source(chat["id"], source_topic(data))
         is_owner = data.get("from", {}).get("id") == owner and not data.get("sender_chat")
         if edited and source and db.lookup(chat["id"], data["message_id"]):
             return True
