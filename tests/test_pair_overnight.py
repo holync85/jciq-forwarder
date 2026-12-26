@@ -133,10 +133,10 @@ class PairTest(unittest.TestCase):
 
     def test_ordinary_booking_allows_a_query_ending_at_its_start(self):
         self.original('T71 11pm 30', mid=1)
-        for clock, expected in (('9pm', '🇹🇭 T71/T72'), ('9.01pm', '🇹🇭 T72')):
+        for clock, expected in (('9pm', ['🇹🇭 T71/T72']), ('9.01pm', ['🇹🇭 T72', '🇹🇭 T71👉12am'])):
             with self.subTest(clock=clock):
                 self.original('/times ' + clock + ' 2h', chat=work.SOURCE, mid=2)
-                self.assertEqual(self.wire.call_args.args[1]['text'].splitlines()[1:], [expected])
+                self.assertEqual(self.wire.call_args.args[1]['text'].splitlines()[1:], expected)
 
     def test_bad_arithmetic_forwards_and_unbound_routes_never_acquire_one_seat(self):
         self.original(BRIEF,mid=1,forward_origin={'type':'user'})
