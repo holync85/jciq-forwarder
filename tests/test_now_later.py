@@ -99,3 +99,38 @@ class TestNowLater(unittest.TestCase):
         self.book('908', self.at(26), 15, 3)
         self.assertEqual(self.ask('/times 12am 2h', now),
                          'Times 12am · 2h\n🇲🇾 MM\n🇹🇭 222👉12:30am')
+
+    def test_last_hour_shows_current_and_later_starts_until_three(self):
+        self.roster({c: ('🇹🇭', True) for c in ('222', '908', '977')})
+        self.book('908', self.at(24), 60, 1)
+        self.book('977', self.at(26, 30), 10, 2)
+        checked = self.at(26, 4)
+        expected = 'Now\n可用至 3am\n🇹🇭 222/908\n🇹🇭 977👉2:40am'
+        self.assertEqual(self.ask('/Now@TestBot', checked), expected)
+        self.assertTrue(self.host.dispatch('/now', chat=fixture.DESK, topic=7))
+        reply = self.wire.call_args.args[1]
+        self.assertEqual((reply['text'], reply['message_thread_id']), (expected, 7))
+        # The delayed start offers only the remaining 20 minutes, and becomes ready at checkout.
+        self.assertEqual(self.ask('/now', self.at(26, 40)),
+                         'Now\n可用至 3am\n🇹🇭 222/908/977')
+
+    def test_last_hour_respects_shift_end_occupancy_and_overnight_margin(self):
+        self.roster({c: ('🇹🇭', True) for c in ('222', '280', '299', '908', '977')})
+        self.db.end_work_shift(fixture.ROOM, int(self.at(25, 50).timestamp()), '222')
+        self.book('280', self.at(27, 15), 480, 1, overnight=True)
+        self.book('299', self.at(27, 14), 480, 2, overnight=True)
+        self.book('908', self.at(26, 4), 56, 3)
+        cancelled = self.book('977', self.at(26, 4), 56, 4)
+        self.db.cancel(cancelled)
+        self.assertEqual(self.ask('/now', self.at(26, 59)),
+                         'Now\n可用至 3am\n🇹🇭 280/977')
+
+    def test_last_hour_fallback_is_only_for_implicit_now_before_handover(self):
+        self.assertIn('今天的上班名单还没录入', self.ask('/now', self.at(26, 4)))
+        self.roster({'222': ('🇹🇭', True)})
+        self.assertEqual(self.ask('/now', self.at(26)), 'Now\n🇹🇭 222')
+        self.assertEqual(self.ask('/now 30min', self.at(26, 4)), 'Now\n🇹🇭 222')
+        for command in ('/now 1h', '/now 2h', '/times 2.04am'):
+            with self.subTest(command=command):
+                self.assertIn('跨过凌晨 3 点', self.ask(command, self.at(26, 4)))
+        self.assertIn('今天的上班名单还没录入', self.ask('/now', self.at(27)))

@@ -1239,8 +1239,8 @@ class Ledger:
                 return None
             return [(row["code"], row["flags"]) for row in rows]
 
-    def available_starts(self, start, minutes) -> list[tuple[str, str | None, int]] | None:
-        """Return the first full ordinary slot per worker starting this duty day."""
+    def available_starts(self, start, minutes, *, through_close=False) -> list[tuple[str, str | None, int]] | None:
+        """Find the first free slot per worker, optionally ending every slot at shift change."""
         day = duty_day(start)
         begin = _timestamp(start)
         close = _timestamp(datetime.combine(day + timedelta(days=1), time(3), _LEDGER_MYT))
@@ -1269,7 +1269,8 @@ class Ledger:
             )
             for (slot,) in events:
                 candidate = datetime.fromtimestamp(slot, _LEDGER_MYT)
-                available = self.available_code_flags(candidate, minutes)
+                slot_minutes = (close - slot) // 60 if through_close else minutes
+                available = self.available_code_flags(candidate, slot_minutes)
                 if available is None:
                     break  # This and all later intervals require a missing subsequent roster.
                 for code, flags in available:
@@ -2034,7 +2035,12 @@ class BookingBot:
             self.reply(message, str(error))
             return
         start = self.now().astimezone(MYT).replace(second=0, microsecond=0)
-        self.show_available(message, start, minutes, "Now")
+        shift_change = start.replace(hour=3, minute=0)
+        minutes_left = int((shift_change - start).total_seconds()) // 60
+        if not duration and 0 < minutes_left < minutes:
+            self.show_available(message, start, minutes_left, "Now\n可用至 3am", through_close=True)
+        else:
+            self.show_available(message, start, minutes, "Now")
 
     def show_times(self, message, args):
         hint = "请指定本营业日的查询时间，例如 /times 9.30pm。查两小时可发 /times 9.30pm 2h。"
@@ -2064,8 +2070,8 @@ class BookingBot:
             heading += f" · {minutes // 60}h" if minutes % 60 == 0 else f" · {minutes}min"
         self.show_available(message, start, minutes, heading)
 
-    def show_available(self, message, start, minutes, heading):
-        starts = self.db.available_starts(start, minutes)
+    def show_available(self, message, start, minutes, heading, *, through_close=False):
+        starts = self.db.available_starts(start, minutes, through_close=through_close)
         if starts is None:
             self.reply_missing_roster(message, start, minutes)
             return
