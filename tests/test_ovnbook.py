@@ -146,7 +146,7 @@ class TestOvernightBook(unittest.TestCase):
             self.assertTrue(self.host.dispatch('/OvN', chat=-99, topic=8))
             self.assertEqual(self.wire.call_args.args[1]['message_thread_id'], 8)
         self.wire.reset_mock()
-        for cmd in ('/now', '/agenda T1', '/release 1', '/ovn@OtherBot'):
+        for cmd in ('/agenda T1', '/release 1', '/ovn@OtherBot'):
             self.assertFalse(self.private(VIEWER, cmd))
         self.assertFalse(self.private(17, '/OVN'))
         self.assertFalse(self.private(VIEWER, '/OVN', **{'from': {'id': OWNER}}))
@@ -154,6 +154,55 @@ class TestOvernightBook(unittest.TestCase):
         self.assertFalse(self.private(VIEWER, '/OVN', **{'from': {'id': VIEWER, 'is_bot': True}}))
         self.assertFalse(self.private(VIEWER, '/OVN', edited=True))
         self.wire.assert_not_called()
+
+    def test_now_private_and_group_use_same_duty_rows_and_flags(self):
+        codes = ['A2', 'A10', 'B1', 'C1', 'D1']
+        for code in codes:
+            self.db.set_route(code, ROOM)
+        window = (CLOCK - timedelta(hours=1), CLOCK + timedelta(hours=3))
+        flags = {'A2': ('🇹🇭', False), 'A10': ('🇹🇭', True), 'B1': ('🇲🇾', True),
+                 'C1': ('🇲🇾🇹🇭', True), 'D1': ('🇮🇩', True)}
+        self.db.import_duty(DAY, codes, int(CLOCK.timestamp()), 1, int(CLOCK.timestamp()),
+                            windows=dict.fromkeys(codes, window), overnight=flags)
+        # A later compact update can add staff with no recorded nationality.
+        self.db.set_route('X', ROOM)
+        self.db.set_duty(DAY, codes + ['X'])
+        # Bookings touching the one-hour boundary only affect the longer query.
+        self.db.reserve(DESK, 99, 'D1', CLOCK + timedelta(hours=1), 60, '10')
+        text = ('00:15–01:15 有空的上班编号\n🇲🇾 B1\n🇲🇾🇹🇭 C1'
+                '\n🇹🇭 A2/A10\n🇮🇩 D1\n国旗未注明 X')
+        for user in [OWNER, VIEWER]:
+            self.assertTrue(self.private(user, '/NoW@TestBot'))
+            self.assertEqual(self.wire.call_args.args[1]['text'], text)
+        self.assertTrue(self.host.dispatch('/NoW', chat=-555, topic=3))
+        self.assertEqual(self.wire.call_args.args[1]['text'], text)
+        self.assertEqual(self.wire.call_args.args[1]['message_thread_id'], 3)
+        self.assertTrue(self.private(VIEWER, '/now 2h'))
+        self.assertEqual(self.wire.call_args.args[1]['text'], text.replace('01:15', '02:15').replace('\n🇮🇩 D1', ''))
+        self.wire.reset_mock()
+        self.assertFalse(self.private(12, '/now'))
+        self.assertFalse(self.private(VIEWER, '/now', **{'from': {'id': OWNER}}))
+        self.assertFalse(self.private(VIEWER, '/now', sender_chat={'id': DESK}))
+        self.assertFalse(self.private(VIEWER, '/now', **{'from': {'id': VIEWER, 'is_bot': True}}))
+        self.assertFalse(self.private(VIEWER, '/now@OtherBot'))
+        self.assertFalse(self.private(VIEWER, '/now', edited=True))
+        self.wire.assert_not_called()
+
+    def test_now_crossing_shift_boundary_uses_first_duty_day_metadata(self):
+        start = CLOCK.replace(hour=2, minute=45)
+        boundary = CLOCK.replace(hour=3, minute=0)
+        day_after = DAY + timedelta(days=1)
+        def post_roster(day, stamp, window, flags):
+            self.db.import_duty(day, ['A1'], stamp, 1, stamp, windows={'A1':window},
+                                overnight={'A1':(flags, False)})
+        post_roster(DAY, 100, (CLOCK, boundary), '🇲🇾🇹🇭')
+        self.assertIsNone(self.db.available_code_flags(start, 60))
+        self.assertEqual(self.db.available_code_flags(start, 15), [('A1','🇲🇾🇹🇭')])
+        post_roster(day_after, 200, (boundary, boundary + timedelta(hours=3)), '🇮🇩')
+        self.assertEqual(self.db.available_code_flags(start, 60), [('A1','🇲🇾🇹🇭')])
+        self.assertEqual(self.db.available_codes(start, 60), ['A1'])
+        post_roster(day_after, 201, (boundary + timedelta(minutes=1), boundary + timedelta(hours=3)), '🇮🇩')
+        self.assertEqual(self.db.available_code_flags(start, 60), [])
 
     def test_bad_viewer_configuration_grants_only_original_owner_access(self):
         with patch.dict(os.environ, {'OVNBOOK_USER_ID': f'{VIEWER},{OWNER}'}):

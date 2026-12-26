@@ -902,6 +902,11 @@ class Ledger:
 
     def available_codes(self, start, minutes) -> list[str] | None:
         """Return on-duty, routed codes free throughout, or None for missing rosters."""
+        rows = self.available_code_flags(start, minutes)
+        return None if rows is None else [code for code, _ in rows]
+
+    def available_code_flags(self, start, minutes) -> list[tuple[str, str | None]] | None:
+        """Include flags recorded for the duty day on which the requested interval starts."""
         if not _duration(minutes):
             raise ValueError("查询时长必须是正整数分钟")
         begin = _timestamp(start)
@@ -921,9 +926,12 @@ class Ledger:
                     ), segments AS (
                         SELECT day, MAX(?, boundary) AS starts, MIN(?, boundary+86400) AS ends FROM days
                     )
-                    SELECT NULL AS code WHERE (SELECT COUNT(*) FROM days) < ?
+                    SELECT NULL AS code, NULL AS flags WHERE (SELECT COUNT(*) FROM days) < ?
                     UNION ALL
-                    SELECT duty_members.code FROM segments JOIN duty_members USING (day)
+                    SELECT duty_members.code, (
+                        SELECT flags FROM duty_overnight o WHERE o.day=? AND o.code=duty_members.code
+                    ) AS flags
+                    FROM segments JOIN duty_members USING (day)
                     JOIN routes USING (code) LEFT JOIN duty_windows AS w USING (day, code)
                     WHERE (w.code IS NULL OR (w.starts <= segments.starts AND w.ends >= segments.ends))
                     AND NOT EXISTS (
@@ -932,11 +940,11 @@ class Ledger:
                     )
                     GROUP BY duty_members.code HAVING COUNT(*) = ?
                     ORDER BY code""",
-                (*span, begin, finish, days_needed, finish, begin, days_needed),
+                (*span, begin, finish, days_needed, first_day.isoformat(), finish, begin, days_needed),
             ).fetchall()
             if rows and rows[0]["code"] is None:
                 return None
-            return [row["code"] for row in rows]
+            return [(row["code"], row["flags"]) for row in rows]
 
     def upcoming(self, code, since):
         with self._lock:
@@ -1198,7 +1206,7 @@ def source_topic(message):
 HELP = (
     "在有本机器人的群或话题发 /now 查当班编号接下来一小时的空档，/now 2小时 查两小时。\n"
     "发 /ovn 查上午 11 点至次日凌晨 3 点前可以开单、连续有空 8 小时的当班编号。\n"
-    "授权账号也可以私聊发 /ovn 查空档，发 /ovnbook 查看本营业日已订过夜单，点「复制表格」复制。\n"
+    "授权账号也可以私聊发 /now 查当前空档，发 /ovn 查过夜空档，发 /ovnbook 查看本营业日已订过夜单，点「复制表格」复制。\n"
     "在早班名单群中回复一份原名单，发 /rosterfeed。这个群里任何人发布的名单都能更新排班。\n"
     "负责人可用 /duty 查看当班名单，用 /duty 编号 编号 更新整份名单。\n"
     "在 SP 群发 MM 5pm 680，默认约 1 小时。两小时单写 MM 5pm 680 2小时 或 2h。查预约用 /agenda MM。\n"
@@ -1419,16 +1427,14 @@ class BookingBot:
         if command in {"/start", "/id"} and private:
             self.reply(message, f"你的 Telegram 用户 ID 是 {sender}。" + ("\n" + HELP if owner else ""))
             return
-        if command == "/ovn":
+        if command in {"/now", "/ovn"}:
             if self.owner and (group(message) or can_view_overnight_orders(message, self.owner, self.report_user_id)):
-                if args:
+                if command == "/now":
+                    self.show_now(message, " ".join(args))
+                elif args:
                     self.reply(message, "查询今晚的过夜名单请发送 /ovn。")
                 else:
                     self.show_overnight(message)
-            return
-        if command == "/now":
-            if self.owner and (group(message) or (private and owner)):
-                self.show_now(message, " ".join(args))
             return
         if command == "/duty":
             if owner and (private or (group(message) and self.db.is_source(chat, topic))):
@@ -1506,8 +1512,8 @@ class BookingBot:
             return
         start = self.now().astimezone(MYT).replace(second=0, microsecond=0)
         end = start + timedelta(minutes=minutes)
-        codes = self.db.available_codes(start, minutes)
-        if codes is None:
+        rows = self.db.available_code_flags(start, minutes)
+        if rows is None:
             text = "今天的上班名单还没录入，暂时无法确认谁有空。"
             if duty_day(start) != duty_day(end - timedelta(microseconds=1)):
                 text = "查询跨过凌晨 3 点换班，所需的上班名单还没齐。"
@@ -1515,16 +1521,10 @@ class BookingBot:
             return
         finish = end.strftime("%H:%M") if end.date() == start.date() else end.strftime("%d/%m %H:%M")
         heading = f"{start:%H:%M}–{finish} 有空的上班编号"
-        if not codes:
+        if not rows:
             self.reply(message, heading + "：暂无")
             return
-        lines = [heading]
-        for code in codes:
-            if len(lines[-1]) + len(code) >= 3500:
-                lines.append(heading)
-            lines[-1] += ("\n" if lines[-1] == heading else "、") + code
-        for page in lines:
-            self.reply(message, page)
+        self.reply_grouped_codes(message, heading, rows)
 
     def duty(self, message, args):
         day = duty_day(self.now())
@@ -1563,19 +1563,24 @@ class BookingBot:
         if not rows:
             self.reply(message, "Ovn list\n暂无")
             return
+        self.reply_grouped_codes(message, "Ovn list", rows)
+
+    def reply_grouped_codes(self, message, heading, rows):
         groups = {}
         for code, flags in rows:
-            groups.setdefault(flags, []).append(code)
-        ranks = {"🇲🇾": 0, "🇻🇳": 2, "🇹🇭": 3, "🇮🇩": 4, "🇱🇦": 5}
-        pages = ["Ovn list"]
+            groups.setdefault(flags or "", []).append(code)
+        ranks = {"": 6, "🇲🇾": 0, "🇻🇳": 2, "🇹🇭": 3, "🇮🇩": 4, "🇱🇦": 5}
+        pages = [heading]
+        def natural_key(code):
+            return [int(part) if part.isdigit() else part for part in re.split(r"([0-9]+)", code)]
+
         for flags in sorted(groups, key=lambda f: (ranks.get(f[:2], 1), f)):
-            def natural_key(code):
-                return [int(part) if part.isdigit() else part for part in re.split(r"([0-9]+)", code)]
-            separator = f"\n{flags} "
+            group_prefix = "\n" + (flags or "国旗未注明") + " "
+            separator = group_prefix
             for code in sorted(groups[flags], key=natural_key):
-                if len(pages[-1]) + len(separator) + len(code) > 3500:
-                    pages.append("Ovn list")
-                    separator = f"\n{flags} "
+                if len((pages[-1] + separator + code).encode("utf-16-le")) > 7000:
+                    pages.append(heading)
+                    separator = group_prefix
                 pages[-1] += separator + code
                 separator = "/"
         for page in pages:
@@ -1804,10 +1809,8 @@ def install(bot, owner_id=None):
                 return False
             if cmd == "/ovnbook":
                 return can_view_overnight_orders(data, owner, report_user_id)
-            if cmd == "/ovn":
+            if cmd in {"/now", "/ovn"}:
                 return is_group or can_view_overnight_orders(data, owner, report_user_id)
-            if cmd == "/now":
-                return is_group or (private and is_owner)
             if cmd == "/agenda":
                 return source or (private and is_owner)
             if cmd == "/id":
