@@ -1,5 +1,7 @@
 """Booking and availability for the existing JCIQ Telegram bot. Register with install(bot)."""
+import csv
 import http.client
+import io
 import json
 import logging
 import os
@@ -1066,6 +1068,12 @@ def _report_cell(value):
     return "'" + cell if cell.startswith(("=", "+", "-", "@")) else cell
 
 
+def _csv_row(fields):
+    stream = io.StringIO(newline="")
+    csv.writer(stream, lineterminator="\n").writerow(fields)
+    return stream.getvalue().removesuffix("\n")
+
+
 def _split_report_text(text, limit=4000):
     # UTF-16 units; continuations can be concatenated without losing text.
     encoded = text.encode("utf-16-le")
@@ -1081,7 +1089,7 @@ def _split_report_text(text, limit=4000):
 
 def _report_header(day):
     title = f"OVN Book · 营业日 {day:%d/%m/%Y} (MYT)"
-    columns = "开始\t结束\t来源\t编号\t安排\t基本金额(RM)\t附加(RM)\t总额(RM)"
+    columns = "开始,结束,来源,编号,安排,基本金额(RM),附加(RM),总额(RM)"
     return title, columns
 
 
@@ -1101,16 +1109,16 @@ def _report_rows(day, orders):
         source = _report_cell(order.agent or order.origin or "未注明")
         service = _report_cell(service)
         base, supplement, total = (format(n,"f") for n in (order.base, order.supplement, order.total))
-        row = "\t".join((f"{start:%d/%m %H:%M}", f"{end:%d/%m %H:%M}", source,
+        row = _csv_row((f"{start:%d/%m %H:%M}", f"{end:%d/%m %H:%M}", source,
                          _report_cell(" + ".join(order.codes)), service, base, supplement, total))
         amount = f"{base}+{supplement}={total}" if order.supplement else total
-        compact = "\t".join((slot_time(start) + "→" + slot_time(end), source,
+        compact = _csv_row((slot_time(start) + "→" + slot_time(end), source,
                              _report_cell("+".join(order.codes)), service, amount))
         yield row, compact
 
 
 def _copy_parts(text):
-    """Keep complete TSV rows together where possible, preserving every character."""
+    """Keep complete CSV rows together where possible, preserving every character."""
     part = ""
     for row in text.splitlines(keepends=True):
         if part and len((part + row).encode("utf-16-le")) > 512:
@@ -1128,7 +1136,7 @@ def _copy_parts(text):
 def _report_blocks(day, orders):
     title, columns = _report_header(day)
     header = title + "\n" + columns
-    copy_header = f"{day:%d/%m/%Y} MYT 时段\t来源\t编号\t安排\t金额(RM)"
+    copy_header = f"{day:%d/%m/%Y} MYT 时段,来源,编号,安排,金额(RM)"
     page, clipboard = header, copy_header
     # A smaller message than Telegram's text limit keeps its inline keyboard short.
     page_units = 1200
@@ -1153,19 +1161,23 @@ def _report_blocks(day, orders):
             clipboard += ("\n" if clipboard else "") + compact
     if not orders:
         page += "\n暂无已登记过夜订单"
-        clipboard = page
+        clipboard += "\n" + _csv_row(("暂无已登记过夜订单", "", "", "", ""))
     with localcontext() as money:
         largest = max((len(o.total.as_tuple().digits) for o in orders), default=0)
         money.prec = max(money.prec, largest + len(str(len(orders))) + 2)
         total = sum((o.total for o in orders), Decimal(0))
     member_count = sum(len(order.codes) for order in orders)
     summary = f"共 {len(orders)} 单 · {member_count} 个编号 · 合计 RM{total:f}"
+    copy_summary = _csv_row(("合计", f"{len(orders)} 单", f"{member_count} 个编号", "", f"{total:f}"))
     if len((page + "\n" + summary).encode("utf-16-le")) > 2 * page_units:
         yield page, clipboard + "\n"
-        for part in _split_report_text(title + "\n" + summary, page_units):
-            yield part, part
+        chunks = list(_split_report_text(title + "\n" + summary, page_units))
+        for i, part in enumerate(chunks):
+            start = len(copy_summary) * i // len(chunks)
+            stop = len(copy_summary) * (i + 1) // len(chunks)
+            yield part, copy_summary[start:stop]
     else:
-        with_summary = clipboard + "\n" + summary
+        with_summary = clipboard + "\n" + copy_summary
         if len(with_summary.encode("utf-16-le")) <= 512 or not orders:
             clipboard = with_summary
         yield page + "\n" + summary, clipboard
