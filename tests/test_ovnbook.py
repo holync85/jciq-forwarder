@@ -1,3 +1,5 @@
+import csv
+import io
 import os
 import sys
 import tempfile
@@ -45,8 +47,8 @@ class TestOvernightBook(unittest.TestCase):
 
     def grouped_order(self):
         start = CLOCK.replace(hour=23, minute=0) - timedelta(days=1)
-        header = ('sample-pair', DAY.isoformat(), 'North 🧸', 'internal note',
-                  '=Two\tworkers\npackage', 100, 20, 120)
+        header = ('sample-pair', DAY.isoformat(), 'North, "Night" 🧸', 'internal note',
+                  '=Two\tworkers\npackage, "choice"', 100, 20, 120)
         self.db._db.execute('INSERT INTO ovn_orders VALUES (?,?,?,?,?,?,?,?)', header)
         result = []
         for mid, (code, amount) in enumerate([('A2','120'), ('A1','0')], 1):
@@ -66,7 +68,11 @@ class TestOvernightBook(unittest.TestCase):
         self.assertEqual(payload['chat_id'], VIEWER)
         text = payload['text']
         self.assertIn('10/02/2028', text)
-        self.assertIn('10/02 23:00\t11/02 07:00\tNorth 🧸\tA2 + A1\t\'=Two workers package\t100\t20\t120', text)
+        source = 'North, "Night" 🧸'
+        service = "'=Two workers package, \"choice\""
+        display_rows = list(csv.reader(io.StringIO(text), strict=True))
+        self.assertEqual(display_rows[2], ['10/02 23:00', '11/02 07:00', source, 'A2 + A1',
+                                           service, '100', '20', '120'])
         self.assertIn('共 1 单 · 2 个编号 · 合计 RM120', text)
         self.assertNotIn('internal note', text)
         self.assertEqual(payload['entities'], [{'type':'pre', 'offset':0, 'length':len(text.encode('utf-16-le'))//2}])
@@ -75,7 +81,11 @@ class TestOvernightBook(unittest.TestCase):
         self.assertEqual([b['text'] for b in buttons], ['复制表格'])
         copy = buttons[0]['copy_text']['text']
         self.assertIn('10/02/2028', copy)
-        self.assertIn("23:00→次日07:00\tNorth 🧸\tA2+A1\t'=Two workers package\t100+20=120", copy)
+        self.assertNotIn('\t', copy + text)
+        copy_rows = list(csv.reader(io.StringIO(copy), strict=True))
+        self.assertTrue(all(len(row) == 5 for row in copy_rows))
+        self.assertEqual(copy_rows[1], ['23:00→次日07:00', source, 'A2+A1', service, '100+20=120'])
+        self.assertEqual(copy_rows[2], ['合计', '1 单', '2 个编号', '', '120'])
         self.assertLessEqual(len(copy.encode('utf-16-le')) // 2, 256)
         self.assertTrue(self.db.cancel(second))
         self.private(OWNER)
@@ -144,7 +154,7 @@ class TestOvernightBook(unittest.TestCase):
         self.assertTrue(all(len(p.encode('utf-16-le')) // 2 <= 4096 for p in pages))
         combined='\n'.join(pages)
         for order in orders:
-            self.assertEqual(combined.count('\t'+order.codes[0]+'\t'), 1)
+            self.assertEqual(combined.count(','+order.codes[0]+','), 1)
         self.assertEqual(combined.count('合计 RM13000'), 1)
         messages = list(booking.overnight_report_messages(DAY, orders))
         all_buttons = []
@@ -157,7 +167,7 @@ class TestOvernightBook(unittest.TestCase):
         copy = ''.join(b['copy_text']['text'] for b in all_buttons)
         self.assertTrue(all(1 <= len(b['copy_text']['text'].encode('utf-16-le'))//2 <= 256 for b in all_buttons))
         for order in orders:
-            self.assertEqual(copy.count('\t'+order.codes[0]+'\t'), 1)
+            self.assertEqual(copy.count(','+order.codes[0]+','), 1)
 
     def test_long_single_arrangement_has_lossless_unicode_continuations(self):
         for service in ['X' * 4200, '🐼' * 2050]:
@@ -170,9 +180,9 @@ class TestOvernightBook(unittest.TestCase):
                 self.assertTrue(all(len(p.encode('utf-16-le')) <= 8000 for p in pages))
                 self.assertIn('11/02 00:15', pages[0])
                 copied = ''.join(pages)
-                self.assertIn(f'\t{service}\t7\t0\t7', copied)
+                self.assertIn(f',{service},7,0,7', copied)
                 self.assertEqual(copied.count('共 1 单'), 1)
                 parts = [b['copy_text']['text'] for _, k in booking.overnight_report_messages(DAY, [order])
                          for row in k['inline_keyboard'] for b in row]
                 self.assertTrue(all(1 <= len(part.encode('utf-16-le')) // 2 <= 256 for part in parts))
-                self.assertIn(f'\t{service}\t7', ''.join(parts))
+                self.assertIn(f',{service},7', ''.join(parts))
