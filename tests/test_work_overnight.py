@@ -45,6 +45,45 @@ class TestWorkOvernight(unittest.TestCase):
     def count(self):
         return self.db._db.execute('SELECT COUNT(*) FROM bookings').fetchone()[0]
 
+    def test_agent_label_and_compact_time_update_availability_and_keep_original_id(self):
+        self.db.set_route('977', GROUP)
+        posted = NOW.replace(hour=20, minute=55)
+        starts = posted.replace(hour=21, minute=15)
+        ends = starts + timedelta(hours=1)
+        stamp = int(posted.timestamp())
+        self.db.import_duty(posted.date(), ['977'], stamp, 1, stamp)
+        text = 'Mic\n977 915pm 250'
+        with patch('test_source_topics.datetime') as clock:
+            clock.now.return_value = posted
+            self.original(text, mid=20)
+            self.original(text, mid=20)
+        self.original('Now up', mid=21, reply_to_message={'message_id': 20, 'text': text})
+        self.original('In 3 250', mid=22)
+        self.assertEqual(self.count(), 1)
+        row = self.db.lookup(GROUP, 20)
+        self.assertEqual((row.start, row.end, row.amount), (starts, ends, '250'))
+        self.assertEqual(self.db.available_codes(starts + timedelta(minutes=3), 60), [])
+        self.assertEqual(self.db.available_codes(ends, 60), ['977'])
+        self.assertEqual(self.translated[:2], [text, text])
+        self.original('cc', mid=23, reply_to_message={'message_id': 20, 'chat': {'id': GROUP}})
+        self.assertEqual(self.db.available_codes(starts + timedelta(minutes=3), 60), ['977'])
+
+    def test_compact_clock_validates_hour_minutes_and_midnight(self):
+        for clock, day, hour, minute in [('915pm', 0, 21, 15), ('1030PM', 0, 22, 30),
+                                         ('1215am', 1, 0, 15), ('100 am', 1, 1, 0)]:
+            with self.subTest(clock=clock):
+                order = booking.parse_order(f'T71 {clock} 250 2h', NOW)
+                self.assertEqual(order.start, (NOW + timedelta(days=day)).replace(hour=hour, minute=minute))
+                self.assertEqual(order.minutes, 120)
+        for clock in ['960pm', '1330pm', '000am']:
+            with self.subTest(clock=clock), self.assertRaises(booking.OrderError):
+                booking.parse_order(f'T71 {clock} 250', NOW)
+        for msg in ['Mic?\nT71 915pm 250', 'quote\nT71 915pm 250', 'Mic\nT71 915pm 250\nT71 11pm 300',
+                    'Mic\nT71 915 250', 'Mic\nT72 915pm 250']:
+            with self.subTest(msg=msg):
+                self.original(msg)
+                self.assertEqual(self.count(), 0)
+
     def test_direct_booking_updates_both_reports_and_reaches_translation(self):
         begin = datetime.combine(NOW.date(), datetime.min.time(), booking.MYT)
         window = (begin + timedelta(hours=11), begin + timedelta(hours=27))
