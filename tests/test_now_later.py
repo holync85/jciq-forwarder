@@ -105,14 +105,14 @@ class TestNowLater(unittest.TestCase):
         self.book('908', self.at(24), 60, 1)
         self.book('977', self.at(26, 30), 10, 2)
         checked = self.at(26, 4)
-        expected = 'Now\n可用至 3am\n🇹🇭 222/908\n🇹🇭 977👉2:40am'
+        expected = 'Now\n🇹🇭 222/908\n🇹🇭 977👉2:40am'
         self.assertEqual(self.ask('/Now@TestBot', checked), expected)
         self.assertTrue(self.host.dispatch('/now', chat=fixture.DESK, topic=7))
         reply = self.wire.call_args.args[1]
         self.assertEqual((reply['text'], reply['message_thread_id']), (expected, 7))
         # The delayed start offers only the remaining 20 minutes, and becomes ready at checkout.
         self.assertEqual(self.ask('/now', self.at(26, 40)),
-                         'Now\n可用至 3am\n🇹🇭 222/908/977')
+                         'Now\n🇹🇭 222/908/977')
 
     def test_last_hour_respects_shift_end_occupancy_and_overnight_margin(self):
         self.roster({c: ('🇹🇭', True) for c in ('222', '280', '299', '908', '977')})
@@ -123,7 +123,7 @@ class TestNowLater(unittest.TestCase):
         cancelled = self.book('977', self.at(26, 4), 56, 4)
         self.db.cancel(cancelled)
         self.assertEqual(self.ask('/now', self.at(26, 59)),
-                         'Now\n可用至 3am\n🇹🇭 280/977')
+                         'Now\n🇹🇭 280/977')
 
     def test_last_hour_fallback_is_only_for_implicit_now_before_handover(self):
         self.assertIn('今天的上班名单还没录入', self.ask('/now', self.at(26, 4)))
