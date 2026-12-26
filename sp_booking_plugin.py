@@ -146,11 +146,11 @@ class WorkOvernight:
     supplement: int
 
 
-def _direct_worker_author(message):
+def _direct_worker_author(message, *, allow_quote=False):
     sender = message.get("from") or {}
     return (type(sender.get("id")) is int and sender["id"] > 0 and not sender.get("is_bot")
-            and not any(message.get(k) for k in ("sender_chat", "via_bot", "sender_business_bot", "is_automatic_forward", "external_reply", "quote"))
-            and not any(k.startswith("forward_") for k in message))
+            and not any(message.get(k) for k in ("sender_chat", "via_bot", "sender_business_bot", "is_automatic_forward", "external_reply"))
+            and (allow_quote or not message.get("quote")) and not any(k.startswith("forward_") for k in message))
 
 
 def _work_confirmation_lines(message):
@@ -554,6 +554,10 @@ class Ledger:
                 chat INTEGER NOT NULL, message_id INTEGER NOT NULL,
                 booking_id INTEGER REFERENCES bookings(id), PRIMARY KEY(chat, message_id)
             );
+            CREATE TABLE IF NOT EXISTS work_cancel_events (
+                chat INTEGER NOT NULL, message_id INTEGER NOT NULL, PRIMARY KEY(chat, message_id)
+            );
+            CREATE INDEX IF NOT EXISTS work_delivery_message ON bookings(target_chat,target_message) WHERE target_message IS NOT NULL;
             CREATE INDEX IF NOT EXISTS ovn_tags_by_day ON ovn_booking_tags(duty_day);
             CREATE INDEX IF NOT EXISTS appointments_by_code
                 ON bookings(code, starts, ends);
@@ -1089,11 +1093,22 @@ class Ledger:
 
     def mark_sent(self, booking_id, target_message):
         with self._write() as db:
-            return db.execute(
+            changed = db.execute(
                 "UPDATE bookings SET state='sent', target_message=? "
                 "WHERE id=? AND state IN ('sending','uncertain')",
                 (target_message, booking_id),
             ).rowcount == 1
+            if not changed and target_message is not None:
+                # A worker may already have confirmed or cancelled the order while sendMessage was in flight.
+                # Keep the genuine dispatch message anchor; the worker original remains in its own receipt.
+                db.execute(
+                    """UPDATE bookings SET target_message=? WHERE id=? AND source_chat!=target_chat
+                       AND state IN ('sent','cancelled') AND (target_message IS NULL OR EXISTS (
+                           SELECT 1 FROM work_ovn_receipts r WHERE r.chat=bookings.target_chat
+                           AND r.message_id=bookings.target_message AND r.booking_id=bookings.id))""",
+                    (target_message, booking_id),
+                )
+            return changed
 
     def mark_uncertain(self, booking_id):
         with self._write() as db:
@@ -1108,6 +1123,41 @@ class Ledger:
                 "UPDATE bookings SET state='rejected' WHERE id=? AND state='sending'",
                 (booking_id,),
             ).rowcount == 1
+
+    def cancel_work_reply(self, chat, command_mid, original_mid):
+        """Cancel exactly one currently routed member, based only on native message provenance."""
+        if (type(command_mid) is not int or command_mid <= 0 or type(original_mid) is not int
+                or original_mid <= 0 or command_mid == original_mid):
+            return Result("unmatched")
+        with self._write() as db:
+            if not self.is_destination(chat):
+                return Result("wrong_group")
+            if not db.execute("INSERT OR IGNORE INTO work_cancel_events(chat,message_id) VALUES(?,?)",
+                              (chat, command_mid)).rowcount:
+                return Result("duplicate")
+            anchors = db.execute(
+                """SELECT * FROM bookings WHERE id IN (
+                    SELECT id FROM bookings WHERE target_chat=? AND target_message=?
+                    UNION SELECT id FROM bookings WHERE source_chat=? AND source_message=? AND target_chat=source_chat
+                    UNION SELECT booking_id FROM work_ovn_receipts WHERE chat=? AND message_id=?
+                ) LIMIT 2""", (chat, original_mid, chat, original_mid, chat, original_mid),
+            ).fetchall()
+            if len(anchors) != 1:
+                return Result("unmatched")
+            booking = _booking(anchors[0])
+            if booking.target_chat != chat or self.get_route(booking.code) != chat:
+                return Result("unmatched")
+            changed = db.execute(f"UPDATE bookings SET state='cancelled' WHERE id=? AND state IN {OCCUPIED}",
+                                 (booking.id,)).rowcount
+            if not changed:
+                return Result("inactive", booking)
+            others = db.execute(
+                f"""SELECT 1 FROM ovn_order_members m JOIN ovn_order_members other USING(order_key)
+                    JOIN bookings b ON b.id=other.booking_id
+                    WHERE m.booking_id=? AND b.id!=? AND b.state IN {OCCUPIED} LIMIT 1""",
+                (booking.id, booking.id),
+            ).fetchone()
+            return Result("partial" if others else "cancelled", self.get(booking.id))
 
     def cancel(self, booking_id):
         with self._write() as db:
@@ -1247,6 +1297,7 @@ HELP = (
     "在有本机器人的群或话题发 /now 查当班编号接下来一小时的空档，/now 2小时 查两小时。\n"
     "发 /ovn 查上午 11 点至次日凌晨 3 点前可以开单、连续有空 8 小时的当班编号。\n"
     "授权账号也可以私聊发 /now 查当前空档，发 /ovn 查过夜空档，发 /ovnbook 查看本营业日已订过夜单，点「复制表格」复制。\n"
+    "在工作编号群直接回复原预约「取消」或「cc」，即可释放该编号的时段。\n"
     "在早班名单群中回复一份原名单，发 /rosterfeed。这个群里任何人发布的名单都能更新排班。\n"
     "负责人可用 /duty 查看当班名单，用 /duty 编号 编号 更新整份名单。\n"
     "在 SP 群发 MM 5pm 680，默认约 1 小时。两小时单写 MM 5pm 680 2小时 或 2h。查预约用 /agenda MM。\n"
@@ -1666,16 +1717,44 @@ class BookingBot:
                   if codes is not None else "可在有本机器人的群里用 /now 查看当天名单是否已就绪。")
         self.reply(message, "已绑定本群为早班名单群，群里任何人发布的名单都会识别。" + suffix)
 
+    def cancel_work_order(self, message):
+        target = message.get("reply_to_message")
+        if not target or not _direct_worker_author(message, allow_quote=True):
+            return
+        chat = message["chat"]["id"]
+        mid = target.get("message_id")
+        if not self.db.is_destination(chat):
+            return
+        unknown = "没有核实到本群的这条原预约，未释放时段。请直接回复原订单。刚发出的派单可稍后重试。"
+        if (target.get("chat", {}).get("id") != chat or type(mid) is not int or mid <= 0
+                or mid == message["message_id"] or target.get("is_automatic_forward")
+                or any(key.startswith("forward_") for key in target)):
+            self.reply(message, unknown)
+            return
+        result = self.db.cancel_work_reply(chat, message["message_id"], mid)
+        if result.status == "unmatched":
+            self.reply(message, unknown)
+        elif result.status == "inactive":
+            self.reply(message, f"{result.booking.code} 的预约 #{result.booking.id} 已不占用时段。")
+        elif result.status in ("cancelled", "partial"):
+            booking = result.booking
+            note = "同单其他编号仍保留。" if result.status == "partial" else ""
+            self.reply(message, f"已取消 {booking.code} 的预约 #{booking.id}，已释放 {interval(booking)}。{note}")
+
     def observe_work_order(self, message, *, edited=False):
         if not self.owner or not group(message):
             return False
         chat, mid = message["chat"]["id"], message["message_id"]
+        text = (message.get("text") or "").strip()
+        if text.lower() in ("cc", "取消"):
+            if not edited and not message.get("edit_date"):
+                self.cancel_work_order(message)
+            return True
         if edited:
             if self.db.has_work_confirmation(chat, mid):
                 self.reply(message, "这笔已登记。编辑消息不会改动预约，如需更改或取消请联系负责人。")
                 return True
             return False
-        text = (message.get("text") or "").strip()
         if "\n" in text:
             self.observe_work_overnight(message)
             return False
@@ -1820,7 +1899,8 @@ class BookingBot:
                     return
                 self.reply(message, f"⚠️ #{booking.id} 送达情况待核对，{interval(booking)} 已保留。请负责人先检查 {booking.code} 工作群。")
             else:
-                self.db.mark_sent(booking.id, target_message)
+                if not self.db.mark_sent(booking.id, target_message) and self.db.get(booking.id).state != "sent":
+                    return
                 self.reply(message, f"✅ 已发到 {booking.code} 工作群 · #{booking.id}\n{interval(booking)} · RM{booking.amount}")
 
 
@@ -1884,6 +1964,8 @@ def install(bot, owner_id=None):
         text = (data.get("text") or "").strip()
         if not text or data.get("from", {}).get("is_bot") and not data.get("sender_chat"):
             return False
+        if text.lower() in ("cc", "取消"):
+            return False  # The work observer handles replies; let the translator see the message.
         chat = data["chat"]
         private = chat["type"] == "private"
         is_group = chat["type"] in {"group", "supergroup"}
