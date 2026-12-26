@@ -121,6 +121,94 @@ def parse_order(text: str, sent_at: datetime, *, allow_past: bool = False) -> Or
                  bool(body["ovn_prefix"] or body["ovn_suffix"]))
 
 
+# Direct confirmations posted by a human in the assigned worker's own group.
+_WORK_OVN = re.compile(r"OVN\s+([1-9]\d?)\s*H(?:\s*([1-9]\d?)\s*S)?", _FLAGS)
+_RM = r"(\d{1,9}|\d{1,3}(?:,\d{3}){1,2})"
+_WORK_PRICE = re.compile(rf"RM\s*{_RM}(?:\s*\+\s*(?:RM\s*)?{_RM}\s*(车费|車費|交通费|transport)?)?", _FLAGS)
+_WORK_SLOT = re.compile(
+    r"(?P<period>凌晨|早上|上午|中午|下午|傍晚|晚上)?\s*(?P<hour>\d{1,2})"
+    r"(?:(?:点|點|时)(?:(?P<half>半)|(?P<zh_minute>\d{1,2})分?)?|:(?P<minute>\d{2}))?"
+    r"\s*(?P<ampm>am|pm)?\s*(?P<service>送到\s*\S.*|客人自接|进场|外出\s*\S.*)", _FLAGS)
+_NONBOOKING = re.compile(
+    r"[?？]|取消|撤销|改期|改到|改成|询价|问价|报价|多少钱|请问|能否|可否|是否|有空|暂定|待定|待确认|未确认|不确定|如果|假设|示例|不要|不订|没订|不送|吗|"
+    r"\b(?:quote|cancel\w*|reschedule\w*|tentative|pending|maybe|if|example|available)\b", _FLAGS)
+_WORK_HINT = "这条工作群过夜单尚未登记。请核对编号、时段、金额和安排，按完整格式重发。"
+
+
+@dataclass(frozen=True)
+class WorkOvernight:
+    code: str
+    agent: str
+    start: datetime
+    minutes: int
+    service: str
+    base: int
+    supplement: int
+
+
+def _work_confirmation_lines(message):
+    if not group(message):
+        return None
+    sender = message.get("from") or {}
+    if (type(sender.get("id")) is not int or sender["id"] <= 0 or sender.get("is_bot")
+            or message.get("sender_chat") or message.get("via_bot") or message.get("is_automatic_forward")
+            or message.get("external_reply") or message.get("quote") or any(k.startswith("forward_") for k in message)):
+        return None
+    text = message.get("text") or ""
+    if "\n" not in text or "ovn" not in text.lower() or _NONBOOKING.search(text):
+        return None
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if (len(lines) < 4 or len(lines[0]) > 64 or not valid_code(lines[1])
+            or not re.match(r"OVN\b", lines[2], _FLAGS) or not lines[3].upper().startswith("RM")):
+        return None
+    return lines
+
+
+def parse_work_overnight(lines, sent_at):
+    if len(lines) != 5:
+        raise OrderError(_WORK_HINT)
+    agent, code, package, price, movement = lines
+    term = _WORK_OVN.fullmatch(package)
+    amount = _WORK_PRICE.fullmatch(price)
+    slot = _WORK_SLOT.fullmatch(movement)
+    if not term or int(term[1]) > 24 or not amount or not slot:
+        raise OrderError(_WORK_HINT)
+    if not re.search(r"(?:点|點|时|:|[ap]m)", movement[:slot.start("service")], _FLAGS):
+        raise OrderError(_WORK_HINT)
+    hour = int(slot["hour"])
+    minute = 30 if slot["half"] else int(slot["minute"] or slot["zh_minute"] or 0)
+    period = slot["period"]
+    ampm = slot["ampm"]
+    if hour > 23 or minute > 59 or (period and ampm) or ((period or ampm) and not 1 <= hour <= 12):
+        raise OrderError(_WORK_HINT)
+    if period or ampm:
+        pm = period in ("下午", "傍晚", "晚上") or (ampm or "").lower() == "pm"
+        if period == "中午" and hour != 12:
+            raise OrderError("「中午」的时段需要核对，请用 24 小时时间重发，例如 13:00。")
+        if hour == 12 and period in ("早上", "上午", "下午", "傍晚"):
+            raise OrderError("这条过夜单尚未登记。请用 00:00 或 12:00 明确午夜或中午。")
+        hours = [0 if period == "晚上" and hour == 12 else hour % 12 + 12 * (pm or period == "中午")]
+    elif 1 <= hour <= 12 and slot["minute"] is None:
+        hours = [hour % 12, hour % 12 + 12]
+    else:
+        hours = [hour]
+    now = sent_at.astimezone(MYT).replace(second=0, microsecond=0)
+    day = duty_day(now)
+    choices = [datetime.combine(day + timedelta(days=h < 3), time(h, minute), MYT)
+               for h in hours if h >= 11 or h < 3]
+    starts = [start for start in choices if start >= now]
+    if len(starts) != 1:
+        raise OrderError("这条过夜单尚未登记。开始时间不明确或不在剩余营业时段，请核对后用 24 小时时间重发。")
+    base = int(amount[1].replace(",", ""))
+    supplement = int((amount[2] or "0").replace(",", ""))
+    if base == 0:
+        raise OrderError(_WORK_HINT)
+    service = f"OVN {term[1]}H" + (f" {term[2]}S" if term[2] else "") + "；" + slot["service"]
+    if amount[3]:
+        service += "；附加为车费"
+    return WorkOvernight(code.upper(), agent, starts[0], int(term[1]) * 60, service, base, supplement)
+
+
 # Read a morning duty message from the configured group.
 
 _MORNING_HEADER = re.compile(
@@ -460,6 +548,10 @@ class Ledger:
                 duty_day TEXT NOT NULL,
                 origin TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS work_ovn_receipts (
+                chat INTEGER NOT NULL, message_id INTEGER NOT NULL,
+                booking_id INTEGER REFERENCES bookings(id), PRIMARY KEY(chat, message_id)
+            );
             CREATE INDEX IF NOT EXISTS ovn_tags_by_day ON ovn_booking_tags(duty_day);
             CREATE INDEX IF NOT EXISTS appointments_by_code
                 ON bookings(code, starts, ends);
@@ -612,6 +704,70 @@ class Ledger:
                 db.execute("INSERT INTO ovn_booking_tags (booking_id,duty_day,origin) VALUES (?,?,?)",
                            (inserted.lastrowid, duty_day(start).isoformat(), origin))
             return Result("new", self.get(inserted.lastrowid))
+
+    def record_work_overnight(self, chat, mid, order):
+        """Accept an already-arranged job at its destination; never dispatch it again."""
+        start = _timestamp(order.start)
+        end = start + order.minutes * 60
+        total = order.base + order.supplement
+        order_key = f"work:{chat}:{mid}"
+        with self._write() as db:
+            if self.get_route(order.code) != chat:
+                return "wrong_group"
+            # Remember the original decision even if a later cancellation frees the same slot.
+            if not db.execute("INSERT OR IGNORE INTO work_ovn_receipts(chat,message_id) VALUES(?,?)",
+                              (chat, mid)).rowcount:
+                return "duplicate"
+            previous = self.lookup(chat, mid)
+            if previous:
+                db.execute("UPDATE work_ovn_receipts SET booking_id=? WHERE chat=? AND message_id=?",
+                           (previous.id, chat, mid))
+                return "duplicate"
+            existing = db.execute(
+                f"SELECT * FROM bookings WHERE code=? AND {OVERLAPS_BOOKING} ORDER BY starts,id",
+                (order.code, end, start),
+            ).fetchall()
+            if existing:
+                booking = existing[0]
+                if len(existing) != 1 or (booking["starts"], booking["ends"]) != (start, end):
+                    return "conflict"
+                bid = booking["id"]
+                header = db.execute(
+                    "SELECT o.* FROM ovn_orders o JOIN ovn_order_members m USING(order_key) WHERE m.booking_id=?",
+                    (bid,),
+                ).fetchone()
+                if header:
+                    identical = (header["agent"].casefold() == order.agent.casefold()
+                                 and header["base_rm"] == order.base and header["supplement_rm"] == order.supplement
+                                 and "".join(header["service"].split()).casefold() == "".join(order.service.split()).casefold())
+                    if identical:
+                        db.execute("UPDATE work_ovn_receipts SET booking_id=? WHERE chat=? AND message_id=?",
+                                   (bid, chat, mid))
+                    return "duplicate" if identical else "conflict"
+                # An explicit SP overnight reservation can gain its commercial
+                # detail at the destination. Its delivery state stays with SP.
+                if (Decimal(booking["amount"]) != total or not db.execute(
+                        "SELECT 1 FROM ovn_booking_tags WHERE booking_id=?", (bid,)).fetchone()):
+                    return "conflict"
+            else:
+                bid = db.execute(
+                    "INSERT INTO bookings(source_chat,source_message,code,starts,ends,amount,target_chat,target_message,state) "
+                    "VALUES(?,?,?,?,?,?,?,?,'sent')", (chat, mid, order.code, start, end, str(total), chat, mid),
+                ).lastrowid
+            db.execute(
+                "INSERT INTO ovn_orders(order_key,duty_day,agent,origin,service,base_rm,supplement_rm,total_rm) "
+                "VALUES(?,?,?,?,?,?,?,?)", (order_key, duty_day(order.start).isoformat(), order.agent,
+                                            "worker group", order.service, order.base, order.supplement, total),
+            )
+            db.execute("INSERT INTO ovn_order_members(booking_id,order_key) VALUES(?,?)", (bid, order_key))
+            db.execute("UPDATE work_ovn_receipts SET booking_id=? WHERE chat=? AND message_id=?", (bid, chat, mid))
+            return "recorded"
+
+    def has_work_confirmation(self, chat, mid):
+        with self._lock:
+            return self._db.execute(
+                "SELECT 1 FROM work_ovn_receipts WHERE chat=? AND message_id=? AND booking_id IS NOT NULL", (chat, mid),
+            ).fetchone() is not None
 
     def set_roster_feed(self, chat_id, sender_id, sender_is_chat):
         with self._write() as db:
@@ -1216,6 +1372,7 @@ class BookingBot:
 
     def handle(self, message):
         self.observe_morning(message)
+        self.observe_work_overnight(message)
         text = (message.get("text") or "").strip()
         if not text or message.get("from", {}).get("is_bot") and not message.get("sender_chat"):
             return
@@ -1226,6 +1383,7 @@ class BookingBot:
 
     def on_edit(self, message):
         self.observe_morning(message)
+        self.observe_work_overnight(message, edited=True)
         if not self.owner or not group(message) or not self.db.is_source(message["chat"]["id"], source_topic(message)):
             return
         existing = self.db.lookup(message["chat"]["id"], message["message_id"])
@@ -1446,6 +1604,31 @@ class BookingBot:
                   if codes is not None else "可在有本机器人的群里用 /now 查看当天名单是否已就绪。")
         self.reply(message, "已绑定本群为早班名单群，群里任何人发布的名单都会识别。" + suffix)
 
+    def observe_work_overnight(self, message, *, edited=False):
+        if not self.owner or not group(message):
+            return
+        chat = message["chat"]["id"]
+        mid = message["message_id"]
+        if edited:
+            if self.db.has_work_confirmation(chat, mid):
+                self.reply(message, "这笔已登记。编辑消息不会改动预约，如需更改或取消请联系负责人。")
+            return
+        lines = _work_confirmation_lines(message)
+        if lines is None:
+            return
+        if self.db.get_route(lines[1]) != chat:
+            if self.db.is_destination(chat):
+                self.reply(message, "这条过夜单的编号与本工作群绑定不符，未登记。请核对编号或工作群。")
+            return
+        try:
+            order = parse_work_overnight(lines, datetime.fromtimestamp(message["date"], MYT))
+            result = self.db.record_work_overnight(chat, mid, order)
+        except OrderError as error:
+            self.reply(message, str(error))
+            return
+        if result == "conflict":
+            self.reply(message, f"{order.code} 的这个时段已有预约，本条未新增。请负责人核对原单。")
+
     def observe_morning(self, message):
         text = message.get("text") or message.get("caption")
         if not self.owner or not group(message):
@@ -1649,16 +1832,18 @@ def install(bot, owner_id=None):
 
     roster_content = ["text", "photo", "video", "animation", "document"]
 
-    def observe_roster(message):
+    def observe_group_message(message, edited=False):
         try:
-            handler_for(message).observe_morning(message.json)
+            handler = handler_for(message)
+            handler.observe_morning(message.json)
+            handler.observe_work_overnight(message.json, edited=edited)
         except Exception as error:
-            log.error("名单同步失败（%s），请核对当班名单。", type(error).__name__)
+            log.exception("群内登记同步失败（%s）。", type(error).__name__)
         # A roster may contain photos also needed by the existing forwarder.
         return ContinueHandling()
 
-    bot.message_handler(content_types=roster_content, func=lambda m: True)(observe_roster)
-    bot.edited_message_handler(content_types=roster_content, func=lambda m: True)(observe_roster)
+    bot.message_handler(content_types=roster_content, func=lambda m: True)(observe_group_message)
+    bot.edited_message_handler(content_types=roster_content, func=lambda m: True)(lambda m: observe_group_message(m, edited=True))
 
     @bot.message_handler(content_types=["text"], func=match)
     def booking_text(message):
