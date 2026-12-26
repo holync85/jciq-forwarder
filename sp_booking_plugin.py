@@ -25,12 +25,12 @@ _LOOKS_LIKE_ORDER = re.compile(
     r"(?:\d{4}[-/]\d|\d{1,2}(?:[:.]\d|[ \t]*[ap]m?\b)|\d{1,2}[ \t]+(?:RM[ \t]*)?\d)",
     _FLAGS,
 )
-_DURATION = r"(?P<duration>\d{1,6}(?:\.\d{1,2})?)[ \t]*(?P<unit>hours?|hrs?|h|小时|minutes?|mins?|m|分钟)"
+_DURATION = r"(?P<duration>\d{1,6}(?:\.\d{1,2})?)[ \t]*(?P<unit>hours?|hrs?|h|jam|小时|minutes?|mins?|m|分钟)"
 _BODY = re.compile(
     r"(?:(?P<date>\d{4}-\d{2}-\d{2})[ \t]+)?"
     r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?(?:[ \t]*(?P<ampm>am|pm))?"
     r"[ \t]+(?:RM[ \t]*)?(?P<amount>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)"
-    rf"(?:[ \t]+{_DURATION})?",
+    rf"(?:[ \t]+OVN)?(?:[ \t]+{_DURATION})?(?:[ \t]+OVN)?",
     _FLAGS,
 )
 _FORMAT_HINT = "请按「编号 时间 金额」写一笔预约，例如 MM 5pm 680 1h。指定日期时，请在编号和时间之间加上 YYYY-MM-DD。"
@@ -54,7 +54,8 @@ def valid_code(code: str) -> bool:
 
 def duration_minutes(match) -> int:
     quantity = Decimal(match["duration"])
-    if match["unit"].lower().startswith("h") or match["unit"] == "小时":
+    unit = match["unit"].lower()
+    if unit.startswith("h") or unit in {"jam", "小时"}:
         quantity *= 60
     if not 1 <= quantity <= 1440 or quantity != quantity.to_integral_value():
         raise OrderError("预约时长应为 1 至 1440 的整数分钟，例如 1.5h 或 90min。")
@@ -162,6 +163,7 @@ def parse_morning(text, known_code) -> list[str] | None:
 class HotelRoster:
     day: date
     windows: dict[str, tuple[datetime, datetime]]
+    overnight: dict[str, tuple[str, bool]] | None = None
 
 
 _HOTEL = re.compile(r"(?:🏩\s*)?GRAND\s+JADE\s+CIQ\s+HOTEL", re.I)
@@ -170,10 +172,11 @@ _DIVIDER = re.compile(r"={3,}")
 _MAIN_HEADING = re.compile(r"⭐(?:\s*⭐){2,}")
 _LATE_HEADING = re.compile(r"(?:🕰\s*)?LATE\s+START\s+WORK(?:\s*🕰)?", re.I)
 _ROW = re.compile(
-    r"(?P<code>[A-Z0-9][A-Z0-9_-]{0,31})\s*(?:[🇦-🇿]{2}\s*)+"
+    r"(?P<code>[A-Z0-9][A-Z0-9_-]{0,31})\s*(?P<flags>(?:[🇦-🇿]{2}\s*)+)"
     r"(?:-|➖|–|—)\s*(?P<details>.+)", re.ASCII | re.I,
 )
 _AWAY = re.compile(r"❌|📴|🈵|(?<![A-Z])(?:OFF(?:\s*DAY)?|FULL)(?![A-Z])", re.I)
+_NO_OVERNIGHT = re.compile(r"😪|(?<![A-Z])NO\s+(?:OVN|OVERNIGHT)(?=\s*(?:$|[/,;|，；、⭐]|RM\s*\d))", re.I)
 _CLOCK = re.compile(r"(\d{1,2})(?:[.:](\d{2}))?\s*([ap]m)?", re.ASCII | re.I)
 
 
@@ -238,6 +241,7 @@ def parse_hotel(text: str) -> HotelRoster | None:
     if main_end is None or main_end == main_start:
         raise MorningFormatError("主名单为空或缺少结尾分隔线。", day)
     windows = {}
+    overnight = {}
     excluded = set()
     for line in lines[main_start:main_end]:
         row = _ROW.fullmatch(line)
@@ -247,6 +251,7 @@ def parse_hotel(text: str) -> HotelRoster | None:
         if code in windows:
             raise MorningFormatError(f"主名单编号 {code} 重复，请核对。", day)
         windows[code] = (opens, closes)
+        overnight[code] = ("".join(row["flags"].split()), not _NO_OVERNIGHT.search(row["details"]))
         if _AWAY.search(row["details"]):
             excluded.add(code)
 
@@ -275,7 +280,10 @@ def parse_hotel(text: str) -> HotelRoster | None:
                 raise MorningFormatError(f"{code} 的开工时间不在营业时段内。", day)
             windows[code] = (starts, closes)
 
-    return HotelRoster(day, {code: window for code, window in windows.items() if code not in excluded})
+    for code in excluded:
+        del windows[code]
+        del overnight[code]
+    return HotelRoster(day, windows, overnight)
 
 
 # SQLite appointment ledger. All intervals use absolute, half-open timestamps.
@@ -374,6 +382,12 @@ class Ledger:
                 day TEXT NOT NULL, code TEXT NOT NULL, starts INTEGER NOT NULL,
                 ends INTEGER NOT NULL CHECK(ends > starts), PRIMARY KEY(day, code)
             );
+            CREATE TABLE IF NOT EXISTS duty_overnight (
+                day TEXT NOT NULL, code TEXT NOT NULL, flags TEXT NOT NULL,
+                eligible INTEGER NOT NULL CHECK(eligible IN (0,1)),
+                opens INTEGER NOT NULL, closes INTEGER NOT NULL CHECK(closes > opens),
+                PRIMARY KEY(day, code)
+            );
             CREATE TABLE IF NOT EXISTS roster_feed (
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 chat INTEGER NOT NULL, sender INTEGER NOT NULL,
@@ -406,6 +420,20 @@ class Ledger:
                     state IN ('held','sending','sent','uncertain','cancelled','rejected')
                 ),
                 UNIQUE(source_chat, source_message)
+            );
+            CREATE TABLE IF NOT EXISTS ovn_orders (
+                order_key TEXT PRIMARY KEY,
+                duty_day TEXT NOT NULL,
+                agent TEXT NOT NULL,
+                origin TEXT NOT NULL,
+                service TEXT NOT NULL,
+                base_rm INTEGER NOT NULL,
+                supplement_rm INTEGER NOT NULL DEFAULT 0,
+                total_rm INTEGER NOT NULL CHECK (total_rm = base_rm + supplement_rm)
+            );
+            CREATE TABLE IF NOT EXISTS ovn_order_members (
+                booking_id INTEGER PRIMARY KEY REFERENCES bookings(id),
+                order_key TEXT NOT NULL REFERENCES ovn_orders(order_key)
             );
             CREATE INDEX IF NOT EXISTS appointments_by_code
                 ON bookings(code, starts, ends);
@@ -570,11 +598,12 @@ class Ledger:
             ).fetchone() is not None
 
     @staticmethod
-    def _replace_duty(db, day_key, codes, windows=None):
+    def _replace_duty(db, day_key, codes, windows=None, overnight=None):
         db.execute("DELETE FROM duty_windows WHERE day=?", (day_key,))
         db.execute("DELETE FROM duty_members WHERE day=?", (day_key,))
         if codes is None:
             db.execute("DELETE FROM duty_days WHERE day=?", (day_key,))
+            db.execute("DELETE FROM duty_overnight WHERE day=?", (day_key,))
             return
         roster = {_code(code) for code in codes}
         db.execute("INSERT OR IGNORE INTO duty_days VALUES (?)", (day_key,))
@@ -586,6 +615,22 @@ class Ledger:
             rows = [(day_key, _code(code), _timestamp(start), _timestamp(end))
                     for code, (start, end) in windows.items()]
             db.executemany("INSERT INTO duty_windows (day,code,starts,ends) VALUES (?,?,?,?)", rows)
+        if overnight is not None:
+            Ledger._store_overnight(db, day_key, roster, windows, overnight)
+        else:
+            # Compact updates include only codes. Keep same-day flags and hours of
+            # retained workers, and don't infer them for anyone newly added.
+            db.execute("DELETE FROM duty_overnight WHERE day=? AND code NOT IN "
+                       "(SELECT code FROM duty_members WHERE day=?)", (day_key, day_key))
+
+    @staticmethod
+    def _store_overnight(db, day_key, roster, windows, overnight):
+        if windows is None or set(overnight) != roster or set(windows) != roster:
+            raise ValueError("过夜名单需要每个当班编号的国旗和开工时间。")
+        rows = [(day_key, code, flags, eligible, _timestamp(windows[code][0]), _timestamp(windows[code][1]))
+                for code, (flags, eligible) in overnight.items()]
+        db.execute("DELETE FROM duty_overnight WHERE day=?", (day_key,))
+        db.executemany("INSERT INTO duty_overnight VALUES (?,?,?,?,?,?)", rows)
 
     def set_duty(self, day: date, codes: list[str]):
         with self._write() as db:
@@ -603,7 +648,7 @@ class Ledger:
 
     def import_duty(self, day: date, codes: list[str] | None, sent_at: int,
                     message_id: int, revision: int, *, windows=None, source_chat=None,
-                    check_feed=False) -> bool:
+                    check_feed=False, overnight=None) -> bool:
         key = day.isoformat()
         stamp = (sent_at, message_id, revision)
         with self._write() as db:
@@ -616,6 +661,10 @@ class Ledger:
                     "SELECT day,revision FROM duty_posts WHERE chat=? AND sent_at=? AND message_id=?", post
                 ).fetchone()
                 if last and last["revision"] >= revision:
+                    # An unchanged current bulletin can supply flags after the upgrade.
+                    if (last["day"] == key and last["revision"] == revision and check_feed
+                            and overnight and windows is not None):
+                        return self._backfill_overnight(db, key, post, revision, windows, overnight)
                     return False
                 if last and last["day"] != key:
                     # Moving this post only retracts the old day if it still owns that day.
@@ -632,11 +681,27 @@ class Ledger:
             ).fetchone()
             if previous is not None and stamp <= tuple(previous):
                 return False
-            self._replace_duty(db, key, codes, windows)
+            self._replace_duty(db, key, codes, windows, overnight)
             db.execute("INSERT OR REPLACE INTO duty_update_cursor "
                        "(day,sent_at,message_id,revision,source_chat) VALUES (?,?,?,?,?)",
                        (key, *stamp, source_chat))
             return True
+
+    def _backfill_overnight(self, db, key, post, revision, windows, overnight):
+        if db.execute("SELECT 1 FROM duty_overnight WHERE day=? LIMIT 1", (key,)).fetchone():
+            return False
+        owner = db.execute("SELECT 1 FROM duty_update_cursor WHERE day=? AND source_chat=? "
+                           "AND sent_at=? AND message_id=? AND revision=?", (key, *post, revision)).fetchone()
+        if not owner:
+            return False
+        recorded = {tuple(row) for row in db.execute(
+            "SELECT code,starts,ends FROM duty_windows WHERE day=?", (key,)
+        )}
+        expected = {(code, _timestamp(start), _timestamp(end)) for code, (start, end) in windows.items()}
+        if recorded != expected:
+            return False
+        self._store_overnight(db, key, set(windows), windows, overnight)
+        return True
 
     def read_duty(self, day: date) -> list[str] | None:
         with self._lock:
@@ -695,6 +760,40 @@ class Ledger:
                 (_code(code), _timestamp(since)),
             ).fetchall()
             return [_booking(row) for row in rows]
+
+    def overnight_codes(self, instant: datetime) -> list[tuple[str, str]] | None:
+        """Find staff able to take either eight-hour slot for this MYT duty day."""
+        day = duty_day(instant)
+        current = _timestamp(instant.replace(second=0, microsecond=0))
+        eleven = _timestamp(datetime.combine(day, time(23), _LEDGER_MYT))
+        midnight = eleven + 3600
+        with self._lock:
+            rows = self._db.execute(
+                f"""WITH slots(start) AS (VALUES (?), (?)),
+                    roster AS (
+                        SELECT m.code, o.flags, o.eligible, o.opens, o.closes
+                        FROM duty_members m LEFT JOIN duty_overnight o USING (day,code)
+                        WHERE m.day=?
+                    )
+                    SELECT NULL AS code, NULL AS flags
+                    WHERE NOT EXISTS (SELECT 1 FROM duty_days WHERE day=?)
+                       OR EXISTS (SELECT 1 FROM roster WHERE flags IS NULL)
+                    UNION ALL
+                    SELECT code, flags FROM roster AS r
+                    WHERE eligible=1 AND EXISTS (
+                        SELECT 1 FROM slots AS s
+                        WHERE s.start>=? AND r.opens<=s.start AND s.start<r.closes
+                          AND NOT EXISTS (
+                            SELECT 1 FROM bookings AS b WHERE b.code=r.code
+                              AND b.state IN {OCCUPIED}
+                              AND b.starts<s.start+28800 AND b.ends>s.start
+                        )
+                    ) ORDER BY code""",
+                (eleven, midnight, day.isoformat(), day.isoformat(), current),
+            ).fetchall()
+        if rows and rows[0]["code"] is None:
+            return None
+        return [(row["code"], row["flags"]) for row in rows]
 
     def claim(self, booking_id):
         # Commit before the network request. Redelivery must never send again
@@ -857,6 +956,7 @@ def source_topic(message):
 
 HELP = (
     "在有本机器人的群或话题发 /now 查当班编号接下来一小时的空档，/now 2小时 查两小时。\n"
+    "发 /ovn 查今晚 11pm 或 12am 开始能接满 8 小时的当班编号。\n"
     "在早班名单群中回复一份原名单，发 /rosterfeed。这个群里任何人发布的名单都能更新排班。\n"
     "负责人可用 /duty 查看当班名单，用 /duty 编号 编号 更新整份名单。\n"
     "在 SP 群发 MM 5pm 680，默认约 1 小时。两小时单写 MM 5pm 680 2小时 或 2h。查预约用 /agenda MM。\n"
@@ -921,9 +1021,14 @@ class BookingBot:
         if command in {"/start", "/id"} and private:
             self.reply(message, f"你的 Telegram 用户 ID 是 {sender}。" + ("\n" + HELP if owner else ""))
             return
-        if command == "/now":
+        if command in {"/now", "/ovn"}:
             if self.owner and (group(message) or (private and owner)):
-                self.show_now(message, " ".join(args))
+                if command == "/now":
+                    self.show_now(message, " ".join(args))
+                elif args:
+                    self.reply(message, "查询今晚的过夜名单请发送 /ovn。")
+                else:
+                    self.show_overnight(message)
             return
         if command == "/duty":
             if owner and (private or (group(message) and self.db.is_source(chat, topic))):
@@ -1039,6 +1144,32 @@ class BookingBot:
         roster = "尚未录入" if codes is None else "、".join(codes) or "无人上班"
         self.reply(message, f"{day:%d/%m} 上班名单：{roster}")
 
+    def show_overnight(self, message):
+        rows = self.db.overnight_codes(self.now())
+        if rows is None:
+            self.reply(message, "今晚的完整上班名单或过夜资料尚未录入。")
+            return
+        if not rows:
+            self.reply(message, "Ovn list\n暂无")
+            return
+        groups = {}
+        for code, flags in rows:
+            groups.setdefault(flags, []).append(code)
+        ranks = {"🇲🇾": 0, "🇻🇳": 2, "🇹🇭": 3, "🇮🇩": 4, "🇱🇦": 5}
+        pages = ["Ovn list"]
+        for flags in sorted(groups, key=lambda f: (ranks.get(f[:2], 1), f)):
+            def natural_key(code):
+                return [int(part) if part.isdigit() else part for part in re.split(r"([0-9]+)", code)]
+            separator = f"\n{flags} "
+            for code in sorted(groups[flags], key=natural_key):
+                if len(pages[-1]) + len(separator) + len(code) > 3500:
+                    pages.append("Ovn list")
+                    separator = f"\n{flags} "
+                pages[-1] += separator + code
+                separator = "/"
+        for page in pages:
+            self.reply(message, page)
+
     @staticmethod
     def author(message):
         sender_chat = message.get("sender_chat")
@@ -1078,7 +1209,8 @@ class BookingBot:
             hotel = parse_hotel(text or "")
             if hotel is not None:
                 return self.db.import_duty(hotel.day, list(hotel.windows), sent, mid, revision,
-                                           source_chat=chat, windows=hotel.windows, check_feed=True)
+                                           source_chat=chat, windows=hotel.windows, check_feed=True,
+                                           overnight=hotel.overnight)
             posted_day = duty_day(datetime.fromtimestamp(sent, MYT))
             if posted_day == duty_day(self.now()):
                 day = posted_day
@@ -1226,7 +1358,7 @@ def install(bot, owner_id=None):
             cmd, _, recipient = text.split(None, 1)[0].lower().partition("@")
             if recipient and recipient != username:
                 return False
-            if cmd == "/now":
+            if cmd in {"/now", "/ovn"}:
                 return is_group or (private and is_owner)
             if cmd == "/agenda":
                 return source or (private and is_owner)
