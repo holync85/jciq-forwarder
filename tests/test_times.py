@@ -34,15 +34,17 @@ class TestTimes(unittest.TestCase):
         self.db.reserve(fixture.DESK, 3, 'B1', evening + timedelta(minutes=60), 30, '8')
         self.db.reserve(fixture.DESK, 4, 'A2', self.close.replace(hour=0), 60, '8')
         changes = self.db._db.total_changes
-        expected = 'Times 9.30pm\n🇹🇭 A2/B1\n国旗未注明 Z1'
+        later = '\n🇲🇾🇹🇭 C1👉10pm\n🇲🇾 A1👉10:30pm'
+        expected = 'Times 9.30pm\n🇹🇭 A2/B1\n国旗未注明 Z1' + later
         for command in ['/Times 9.30pm', '/times@TestBot 9:30PM', '/TIMES 21:30', '/times 9:30 pm']:
             self.assertEqual(self.result(command), expected)
-        self.assertEqual(self.result('/Times 9.30pm 2小时'), 'Times 9.30pm · 2h\n🇹🇭 A2\n国旗未注明 Z1')
-        self.assertEqual(self.result('/Times 9.30pm 90min'), 'Times 9.30pm · 90min\n🇹🇭 A2\n国旗未注明 Z1')
+        longer = '\n🇹🇭 A2\n国旗未注明 Z1' + later + '\n🇹🇭 B1👉11pm'
+        self.assertEqual(self.result('/Times 9.30pm 2小时'), 'Times 9.30pm · 2h' + longer)
+        self.assertEqual(self.result('/Times 9.30pm 90min'), 'Times 9.30pm · 90min' + longer)
         self.assertIn('🇲🇾 A1', self.result('/times 12am'))
-        self.assertNotIn('A2', self.result('/times 12am'))
+        self.assertIn('🇹🇭 A2👉1am', self.result('/times 12am').splitlines())
         self.assertIn('🇹🇭 A2/B1', self.result('/times 12pm'))
-        self.assertNotIn('C1', self.result('/times 9pm'))
+        self.assertIn('🇲🇾🇹🇭 C1👉10pm', self.result('/times 9pm').splitlines())
         self.assertIn('C1', self.result('/times 11pm'))
         self.assertEqual(self.db._db.total_changes, changes)
 
