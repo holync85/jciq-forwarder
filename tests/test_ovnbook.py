@@ -1,0 +1,156 @@
+import os
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import sp_booking_plugin as booking
+from test_source_topics import ContinueHandling, Host
+
+
+CLOCK = datetime(2028, 2, 11, 0, 15, tzinfo=booking.MYT)
+DAY = booking.duty_day(CLOCK)
+OWNER = 81
+VIEWER = 79
+DESK = -13
+ROOM = -14
+
+
+class TestOvernightBook(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(patch.stopall)
+        patch.dict(os.environ, {'BOOKING_DB': str(Path(tmp.name) / 'test.db'),
+                                'OVNBOOK_USER_ID': str(VIEWER)}).start()
+        patch.dict(sys.modules, {'telebot.handler_backends':
+                                 SimpleNamespace(ContinueHandling=ContinueHandling)}).start()
+        self.wire = patch.object(booking.Telegram, '_call', return_value={'message_id': 123}).start()
+        patch.object(booking, 'datetime', wraps=datetime).start().now.return_value = CLOCK
+        patch('test_source_topics.datetime', wraps=datetime).start().now.return_value = CLOCK
+        self.host = Host()
+        self.db = booking.install(self.host, OWNER)
+        self.addCleanup(self.db.close)
+        self.db.add_source(DESK)
+        for code in ['A1','A2','B1','C1']:
+            self.db.set_route(code, ROOM)
+
+    def private(self, uid, text='/Ovnbook@TestBot', **fields):
+        return self.host.dispatch(text, chat=uid, chat_type='private', forum=False,
+                                  **{'from': {'id': uid}, **fields})
+
+    def grouped_order(self):
+        start = CLOCK.replace(hour=23, minute=0) - timedelta(days=1)
+        header = ('sample-pair', DAY.isoformat(), 'North 🧸', 'internal note',
+                  '=Two\tworkers\npackage', 100, 20, 120)
+        self.db._db.execute('INSERT INTO ovn_orders VALUES (?,?,?,?,?,?,?,?)', header)
+        result = []
+        for mid, (code, amount) in enumerate([('A2','120'), ('A1','0')], 1):
+            reserved = self.db.reserve(DESK, mid, code, start, 480, amount, overnight=True, origin='Desk group')
+            bid = reserved.booking.id
+            self.db.claim(bid)
+            self.db.mark_sent(bid, 90+bid)
+            self.db._db.execute('INSERT INTO ovn_order_members VALUES (?,?)', (bid, header[0]))
+            result.append(bid)
+        return result
+
+    def test_pair_is_one_order_and_amount_once_even_with_an_explicit_tag(self):
+        first, second = self.grouped_order()
+        self.assertTrue(self.private(VIEWER))
+        method, payload = self.wire.call_args.args
+        self.assertEqual(method, 'sendMessage')
+        self.assertEqual(payload['chat_id'], VIEWER)
+        text = payload['text']
+        self.assertIn('10/02/2028', text)
+        self.assertIn('10/02 23:00\t11/02 07:00\tNorth 🧸\tA2 + A1\t\'=Two workers package\t100\t20\t120', text)
+        self.assertIn('共 1 单 · 2 个编号 · 合计 RM120', text)
+        self.assertNotIn('internal note', text)
+        self.assertEqual(payload['entities'], [{'type':'pre', 'offset':0, 'length':len(text.encode('utf-16-le'))//2}])
+        self.assertNotIn('parse_mode', payload)
+        self.assertTrue(self.db.cancel(second))
+        self.private(OWNER)
+        text = self.wire.call_args.args[1]['text']
+        self.assertIn('部分取消', text)
+        self.assertIn('共 1 单 · 1 个编号 · 合计 RM120', text)
+        self.assertNotIn('A1', text)
+        self.assertTrue(self.db.cancel(first))
+        self.private(VIEWER)
+        self.assertIn('暂无已登记过夜订单', self.wire.call_args.args[1]['text'])
+
+    def test_both_canonical_and_record_track_only_explicit_overnight_orders(self):
+        sent = int(CLOCK.timestamp())
+        def send_order(mid, text, who=77):
+            data = {'chat':{'id':DESK, 'type':'supergroup', 'title':'Night 🐼 desk'},
+                    'from':{'id':who}, 'date':sent, 'message_id':mid,'text':text}
+            for predicate, handler in self.host.handlers:
+                obj = SimpleNamespace(json=data)
+                if predicate(obj) and not isinstance(handler(obj), ContinueHandling):
+                    break
+        send_order(19, 'A1 1am 125.50 8h OVN')
+        send_order(19, 'A1 1am 125.50 8h OVN')
+        send_order(21, '/record B1 2028-02-10 11pm 190 OVN 8jam', OWNER)
+        send_order(22, 'C1 1am 888 8h')  # a long ordinary booking
+        result = self.db.overnight_orders(DAY)
+        self.assertEqual([r.codes for r in result], [('B1',), ('A1',)])
+        self.assertEqual([r.total for r in result], [Decimal('190'), Decimal('125.50')])
+        self.assertEqual([r.origin for r in result], ['Night 🐼 desk', 'Night 🐼 desk'])
+        self.assertTrue(self.private(VIEWER))
+        text = self.wire.call_args.args[1]['text']
+        self.assertIn('Night 🐼 desk', text)
+        self.assertNotIn('C1', text)
+        self.assertIn('共 2 单 · 2 个编号 · 合计 RM315.50', text)
+        self.assertEqual(self.db.overnight_orders(DAY + timedelta(days=1)), [])
+
+    def test_private_identity_requirement_does_not_expand_admin_access(self):
+        for user in [OWNER, VIEWER]:
+            self.assertTrue(self.private(user))
+        self.wire.reset_mock()
+        self.assertFalse(self.private(15))
+        self.assertFalse(self.private(VIEWER, **{'from': {'id': OWNER}}))
+        self.assertFalse(self.private(VIEWER, sender_chat={'id': DESK}))
+        self.assertFalse(self.private(VIEWER, **{'from': {'id': VIEWER, 'is_bot': True}}))
+        self.assertFalse(self.private(VIEWER, '/ovnbook@OtherBot'))
+        self.assertFalse(self.private(VIEWER, edited=True))
+        self.assertFalse(self.private(VIEWER, '/release 1'))
+        self.assertFalse(self.host.dispatch('/ovnbook', chat=DESK, owner=True))
+        self.assertFalse(self.host.dispatch('/ovnbook', chat=DESK, topic=3, **{'from':{'id': VIEWER}}))
+        self.wire.assert_not_called()
+
+    def test_bad_viewer_configuration_grants_only_original_owner_access(self):
+        with patch.dict(os.environ, {'OVNBOOK_USER_ID': f'{VIEWER},{OWNER}'}):
+            host = Host()
+            other = booking.install(host, OWNER)
+            self.addCleanup(other.close)
+            self.assertFalse(host.dispatch('/ovnbook', chat=VIEWER, chat_type='private', **{'from':{'id':VIEWER}}))
+            self.assertTrue(host.dispatch('/ovnbook', chat=OWNER, chat_type='private', owner=True))
+
+    def test_reports_paginate_with_complete_rows_and_one_grand_total(self):
+        template = dict(start=int(CLOCK.timestamp()),end=int(CLOCK.timestamp())+28800,agent='🐼'*40,
+                        origin='',service='package',base=Decimal(120),supplement=Decimal(10),
+                        total=Decimal(130),status='')
+        orders = [booking.OvernightOrder(codes=(f'T{i}',), **template) for i in range(100)]
+        pages = list(booking.overnight_report_pages(DAY, orders))
+        self.assertGreater(len(pages), 1)
+        self.assertTrue(all(len(p.encode('utf-16-le')) // 2 <= 4096 for p in pages))
+        combined='\n'.join(pages)
+        for order in orders:
+            self.assertEqual(combined.count('\t'+order.codes[0]+'\t'), 1)
+        self.assertEqual(combined.count('合计 RM13000'), 1)
+
+    def test_long_single_arrangement_has_lossless_unicode_continuations(self):
+        for service in ['X' * 4200, '🐼' * 2050]:
+            with self.subTest(first_character=service[0]):
+                order = booking.OvernightOrder(int(CLOCK.timestamp()), int(CLOCK.timestamp())+28800,
+                                              'North', '', ('A2',), service, Decimal(7),
+                                              Decimal(0), Decimal(7), '')
+                pages = list(booking.overnight_report_pages(DAY, [order]))
+                self.assertGreater(len(pages), 1)
+                self.assertTrue(all(len(p.encode('utf-16-le')) <= 8000 for p in pages))
+                self.assertIn('11/02 00:15', pages[0])
+                copied = ''.join(pages)
+                self.assertIn(f'\t{service}\t7\t0\t7', copied)
+                self.assertEqual(copied.count('共 1 单'), 1)
