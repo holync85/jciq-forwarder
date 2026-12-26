@@ -1042,7 +1042,7 @@ def source_topic(message):
 HELP = (
     "在有本机器人的群或话题发 /now 查当班编号接下来一小时的空档，/now 2小时 查两小时。\n"
     "发 /ovn 查上午 11 点至次日凌晨 3 点前可以开单、连续有空 8 小时的当班编号。\n"
-    "在授权账号与机器人的私聊里发 /ovnbook，可复制本营业日已登记的过夜订单。\n"
+    "授权账号也可以私聊发 /ovn 查空档，发 /ovnbook 查看本营业日已订过夜单，点「复制表格」复制。\n"
     "在早班名单群中回复一份原名单，发 /rosterfeed。这个群里任何人发布的名单都能更新排班。\n"
     "负责人可用 /duty 查看当班名单，用 /duty 编号 编号 更新整份名单。\n"
     "在 SP 群发 MM 5pm 680，默认约 1 小时。两小时单写 MM 5pm 680 2小时 或 2h。查预约用 /agenda MM。\n"
@@ -1087,12 +1087,6 @@ def _split_report_text(text, limit=4000):
     yield encoded[start:].decode("utf-16-le")
 
 
-def _report_header(day):
-    title = f"OVN Book · 营业日 {day:%d/%m/%Y} (MYT)"
-    columns = "开始,结束,来源,编号,安排,基本金额(RM),附加(RM),总额(RM)"
-    return title, columns
-
-
 def _report_rows(day, orders):
     def slot_time(value):
         days = (value.date() - day).days
@@ -1106,14 +1100,19 @@ def _report_rows(day, orders):
         start = datetime.fromtimestamp(order.start, MYT)
         end = datetime.fromtimestamp(order.end, MYT)
         service = order.service + (f"（{order.status}）" if order.status else "")
-        source = _report_cell(order.agent or order.origin or "未注明")
-        service = _report_cell(service)
-        base, supplement, total = (format(n,"f") for n in (order.base, order.supplement, order.total))
-        row = _csv_row((f"{start:%d/%m %H:%M}", f"{end:%d/%m %H:%M}", source,
-                         _report_cell(" + ".join(order.codes)), service, base, supplement, total))
+        source = " ".join((order.agent or order.origin or "未注明").split())
+        service = " ".join(service.split())
+        start_label = slot_time(start).replace("次日", "次日 ")
+        end_label = end.strftime("%H:%M") if start.date() == end.date() else slot_time(end).replace("次日", "次日 ")
+        price = f"RM{order.total:,f}"
+        if order.supplement:
+            price = f"RM{order.base:,f} + RM{order.supplement:,f} = {price}"
+        row = "\n".join((" + ".join(order.codes) + " · " + source,
+                         start_label + " → " + end_label, service, price))
+        base, supplement, total = (format(n, "f") for n in (order.base, order.supplement, order.total))
         amount = f"{base}+{supplement}={total}" if order.supplement else total
-        compact = _csv_row((slot_time(start) + "→" + slot_time(end), source,
-                             _report_cell("+".join(order.codes)), service, amount))
+        compact = _csv_row((slot_time(start) + "→" + slot_time(end), _report_cell(source),
+                            _report_cell("+".join(order.codes)), _report_cell(service), amount))
         yield row, compact
 
 
@@ -1134,20 +1133,19 @@ def _copy_parts(text):
 
 
 def _report_blocks(day, orders):
-    title, columns = _report_header(day)
-    header = title + "\n" + columns
+    header = f"{day:%d/%m} · OVN 已订"
     copy_header = f"{day:%d/%m/%Y} MYT 时段,来源,编号,安排,金额(RM)"
     page, clipboard = header, copy_header
     # A smaller message than Telegram's text limit keeps its inline keyboard short.
     page_units = 1200
     for row, compact in _report_rows(day, orders):
-        if page != header and len((page + "\n" + row).encode("utf-16-le")) > 2 * page_units:
+        if page != header and len((page + "\n\n" + row).encode("utf-16-le")) > 2 * page_units:
             yield page, clipboard + "\n"
             page, clipboard = header, ""
-        if len((header + "\n" + row).encode("utf-16-le")) > 2 * page_units:
+        if len((header + "\n\n" + row).encode("utf-16-le")) > 2 * page_units:
             # A single cell can span several messages. Keep the clipboard schema
             # consistent and divide its complete row between those same messages.
-            chunks = list(_split_report_text(header + "\n" + row, page_units))
+            chunks = list(_split_report_text(header + "\n\n" + row, page_units))
             copy_row = clipboard + ("\n" if clipboard else "") + compact
             for i, chunk in enumerate(chunks):
                 page = chunk
@@ -1157,21 +1155,21 @@ def _report_blocks(day, orders):
                 if i + 1 < len(chunks):
                     yield page, clipboard
         else:
-            page += "\n" + row
+            page += "\n\n" + row
             clipboard += ("\n" if clipboard else "") + compact
     if not orders:
-        page += "\n暂无已登记过夜订单"
+        page += "\n\n暂无已登记过夜订单"
         clipboard += "\n" + _csv_row(("暂无已登记过夜订单", "", "", "", ""))
     with localcontext() as money:
         largest = max((len(o.total.as_tuple().digits) for o in orders), default=0)
         money.prec = max(money.prec, largest + len(str(len(orders))) + 2)
         total = sum((o.total for o in orders), Decimal(0))
     member_count = sum(len(order.codes) for order in orders)
-    summary = f"共 {len(orders)} 单 · {member_count} 个编号 · 合计 RM{total:f}"
+    summary = f"{len(orders)} 单 · {member_count} 个编号 · RM{total:,f}"
     copy_summary = _csv_row(("合计", f"{len(orders)} 单", f"{member_count} 个编号", "", f"{total:f}"))
-    if len((page + "\n" + summary).encode("utf-16-le")) > 2 * page_units:
+    if len((page + "\n\n" + summary).encode("utf-16-le")) > 2 * page_units:
         yield page, clipboard + "\n"
-        chunks = list(_split_report_text(title + "\n" + summary, page_units))
+        chunks = list(_split_report_text(header + "\n\n" + summary, page_units))
         for i, part in enumerate(chunks):
             start = len(copy_summary) * i // len(chunks)
             stop = len(copy_summary) * (i + 1) // len(chunks)
@@ -1180,7 +1178,7 @@ def _report_blocks(day, orders):
         with_summary = clipboard + "\n" + copy_summary
         if len(with_summary.encode("utf-16-le")) <= 512 or not orders:
             clipboard = with_summary
-        yield page + "\n" + summary, clipboard
+        yield page + "\n\n" + summary, clipboard
 
 
 def overnight_report_pages(day, orders):
@@ -1263,14 +1261,16 @@ class BookingBot:
         if command in {"/start", "/id"} and private:
             self.reply(message, f"你的 Telegram 用户 ID 是 {sender}。" + ("\n" + HELP if owner else ""))
             return
-        if command in {"/now", "/ovn"}:
-            if self.owner and (group(message) or (private and owner)):
-                if command == "/now":
-                    self.show_now(message, " ".join(args))
-                elif args:
+        if command == "/ovn":
+            if self.owner and (group(message) or can_view_overnight_orders(message, self.owner, self.report_user_id)):
+                if args:
                     self.reply(message, "查询今晚的过夜名单请发送 /ovn。")
                 else:
                     self.show_overnight(message)
+            return
+        if command == "/now":
+            if self.owner and (group(message) or (private and owner)):
+                self.show_now(message, " ".join(args))
             return
         if command == "/duty":
             if owner and (private or (group(message) and self.db.is_source(chat, topic))):
@@ -1392,7 +1392,7 @@ class BookingBot:
         for page, keyboard in overnight_report_messages(day, orders):
             try:
                 self.tg.send(message["chat"]["id"], page, reply_to=message["message_id"],
-                             preformatted=True, reply_markup=keyboard)
+                             reply_markup=keyboard)
             except (SendRejected, SendUncertain):
                 log.warning("过夜订单表发送未确认。")
                 return
@@ -1561,11 +1561,14 @@ class _MessageSender:
         self.topic = message.get("message_thread_id") if message.get("is_topic_message") else None
 
     def send(self, chat_id, text, reply_to=None, *, preformatted=False, reply_markup=None):
+        options = {}
         if preformatted:
-            return self.client.send(chat_id, text, reply_to=reply_to, preformatted=True, reply_markup=reply_markup)
+            options["preformatted"] = True
+        if reply_markup is not None:
+            options["reply_markup"] = reply_markup
         if self.topic and chat_id == self.chat and reply_to is not None:
-            return self.client.send(chat_id, text, reply_to=reply_to, message_thread_id=self.topic)
-        return self.client.send(chat_id, text, reply_to=reply_to)
+            options["message_thread_id"] = self.topic
+        return self.client.send(chat_id, text, reply_to=reply_to, **options)
 
 
 def install(bot, owner_id=None):
@@ -1618,7 +1621,9 @@ def install(bot, owner_id=None):
                 return False
             if cmd == "/ovnbook":
                 return can_view_overnight_orders(data, owner, report_user_id)
-            if cmd in {"/now", "/ovn"}:
+            if cmd == "/ovn":
+                return is_group or can_view_overnight_orders(data, owner, report_user_id)
+            if cmd == "/now":
                 return is_group or (private and is_owner)
             if cmd == "/agenda":
                 return source or (private and is_owner)
