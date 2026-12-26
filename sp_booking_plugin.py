@@ -856,7 +856,7 @@ def source_topic(message):
 
 
 HELP = (
-    "在 SP 群发 /now 查当班编号接下来一小时的空档，/now 2小时 查两小时。\n"
+    "在有本机器人的群或话题发 /now 查当班编号接下来一小时的空档，/now 2小时 查两小时。\n"
     "在早班名单群中回复一份原名单，发 /rosterfeed。这个群里任何人发布的名单都能更新排班。\n"
     "负责人可用 /duty 查看当班名单，用 /duty 编号 编号 更新整份名单。\n"
     "在 SP 群发 MM 5pm 680，默认约 1 小时。两小时单写 MM 5pm 680 2小时 或 2h。查预约用 /agenda MM。\n"
@@ -921,12 +921,12 @@ class BookingBot:
         if command in {"/start", "/id"} and private:
             self.reply(message, f"你的 Telegram 用户 ID 是 {sender}。" + ("\n" + HELP if owner else ""))
             return
-        if command in {"/now", "/duty"}:
-            if not self.owner or not (owner and private or group(message) and self.db.is_source(chat, topic)):
-                return
-            if command == "/now":
+        if command == "/now":
+            if self.owner and (group(message) or (private and owner)):
                 self.show_now(message, " ".join(args))
-            elif owner:
+            return
+        if command == "/duty":
+            if owner and (private or (group(message) and self.db.is_source(chat, topic))):
                 self.duty(message, args)
             return
         if command == "/agenda" and (owner and private or group(message) and self.db.is_source(chat, topic)):
@@ -1059,7 +1059,7 @@ class BookingBot:
         day = self.db.roster_post_day(chat, post["date"], post["message_id"])
         codes = self.db.read_duty(day) if day else None
         suffix = (f"{day:%d/%m} 名单已登记，共 {len(codes)} 个当班编号。"
-                  if codes is not None else "可在 SP 群用 /now 查看当天名单是否已就绪。")
+                  if codes is not None else "可在有本机器人的群里用 /now 查看当天名单是否已就绪。")
         self.reply(message, "已绑定本群为早班名单群，群里任何人发布的名单都会识别。" + suffix)
 
     def observe_morning(self, message):
@@ -1165,7 +1165,6 @@ class BookingBot:
 log = logging.getLogger(__name__)
 OWNER_GROUP = {"/source", "/unsource", "/bind", "/unbind", "/rosterfeed"}
 OWNER_PRIVATE = {"/duration", "/release", "/delivered"}
-QUERIES = {"/now", "/agenda"}
 
 
 class _MessageSender:
@@ -1227,7 +1226,9 @@ def install(bot, owner_id=None):
             cmd, _, recipient = text.split(None, 1)[0].lower().partition("@")
             if recipient and recipient != username:
                 return False
-            if cmd in QUERIES:
+            if cmd == "/now":
+                return is_group or (private and is_owner)
+            if cmd == "/agenda":
                 return source or (private and is_owner)
             if cmd == "/id":
                 return private

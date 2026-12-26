@@ -31,10 +31,11 @@ class Host:
     def edited_message_handler(self, **filters):
         return lambda fn: self.edits.append((filters["func"], fn))
 
-    def dispatch(self, text, chat=-10, topic=None, owner=False, edited=False, mid=1, forum=True, **kwargs):
+    def dispatch(self, text, chat=-10, topic=None, owner=False, edited=False, mid=1,
+                 forum=True, chat_type="supergroup", **kwargs):
         body = dict(text=text, date=int(datetime.now(booking.MYT).timestamp()), message_id=mid,
-                    chat={"id":chat, "type":"supergroup", "is_forum":forum}, **kwargs)
-        body["from"] = {"id": 81 if owner else 9}
+                    chat={"id":chat, "type":chat_type, "is_forum":forum}, **kwargs)
+        body.setdefault("from", {"id": 81 if owner else 9})
         if topic is not None:
             body.update(is_topic_message=True, message_thread_id=topic)
         msg = SimpleNamespace(json=body)
@@ -84,7 +85,7 @@ class SourceTopicsTest(unittest.TestCase):
             self.assertTrue(host.dispatch('/source@TestBot', topic=34, owner=True))
             self.assertEqual(client.send.call_args.kwargs['message_thread_id'], 34)
             self.assertTrue(host.dispatch('/bind MM', chat=-20, owner=True, forum=False))
-            for command in ('/now', '/agenda MM', '/duty', '/record MM 5pm 900'):
+            for command in ('/agenda MM', '/duty', '/record MM 5pm 900'):
                 self.assertFalse(host.dispatch(command, topic=35, owner=True))
                 self.assertFalse(host.dispatch(command, owner=True))
             self.assertTrue(host.dispatch('/now', topic=34))
@@ -102,11 +103,59 @@ class SourceTopicsTest(unittest.TestCase):
             self.assertEqual(db.reserve(-10, 7, 'MM', datetime.now(booking.MYT), 60,
                                         '680', topic=35).status, 'not_source')
             self.assertTrue(host.dispatch('/unsource', topic=34, owner=True))
-            self.assertFalse(host.dispatch('/now', topic=34))
+            self.assertTrue(host.dispatch('/now', topic=34))
+            self.assertFalse(host.dispatch('/agenda MM', topic=34))
             self.assertIsNotNone(db.lookup(-10, 6))
             self.assertTrue(host.dispatch('/source', owner=True))
             self.assertTrue(host.dispatch('/now', message_thread_id=19))
-            self.assertFalse(host.dispatch('/now', topic=34))
+            self.assertTrue(host.dispatch('/now', topic=34))
+            self.assertFalse(host.dispatch('/agenda MM', topic=34))
+
+    def test_now_in_unbound_groups_shares_availability_and_keeps_detailed_commands_scoped(self):
+        host = Host()
+        now = datetime(2026, 12, 26, 17, tzinfo=booking.MYT)
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            'BOOKING_DB': str(Path(tmp) / 'test.db')
+        }), patch.dict(sys.modules, {
+            'telebot.handler_backends': SimpleNamespace(ContinueHandling=ContinueHandling)
+        }), patch.object(booking, 'Telegram', autospec=True) as telegram, patch.object(
+            booking, 'datetime', wraps=datetime
+        ) as clock:
+            clock.now.return_value = now
+            db = booking.install(host, owner_id=81)
+            self.addCleanup(db.close)
+            client = telegram.return_value
+            db.add_source(-10, topic=3)
+            db.set_route('MM', -20)
+            db.set_route('908', -21)
+            db.set_route('222', -22)
+            db.set_duty(now.date(), ['MM', '908', '222'])
+            db.reserve(-10, 66, 'MM', now, 60, '100', topic=3)
+            db.reserve(-10, 67, '222', now + timedelta(minutes=90), 60, '100', topic=3)
+
+            self.assertTrue(host.dispatch('/now', chat=-80, chat_type='group', forum=False, mid=71))
+            call = client.send.call_args
+            self.assertEqual(call.args, (-80, '17:00–18:00 有空的上班编号\n222、908'))
+            self.assertEqual(call.kwargs, {'reply_to': 71})
+            for chat, topic in [(-10, 4), (-81, 3)]:
+                self.assertTrue(host.dispatch('/now@TestBot 2h', chat=chat, topic=topic, mid=72))
+                self.assertEqual(client.send.call_args.args, (chat, '17:00–19:00 有空的上班编号\n908'))
+                self.assertEqual(client.send.call_args.kwargs, {'reply_to': 72, 'message_thread_id': topic})
+                for txt in ['/agenda MM', '/duty', '/record MM 5pm 400', 'MM 5pm 400']:
+                    self.assertFalse(host.dispatch(txt, chat=chat, topic=topic, owner=True))
+                self.assertFalse(db.is_source(chat, topic))
+
+            self.assertTrue(host.dispatch('/now', chat=-81, topic=3, sender_chat={'id': -81},
+                                          **{'from': {'id': 999, 'is_bot': True}}))
+            client.send.reset_mock()
+            self.assertFalse(host.dispatch('/now@OtherBot', chat=-81, topic=3))
+            self.assertFalse(host.dispatch('/now', chat=-81, **{'from': {'id': 99, 'is_bot': True}}))
+            self.assertFalse(host.dispatch('/now', chat=-81, edited=True))
+            self.assertFalse(host.dispatch('/now', chat=-81, chat_type='channel'))
+            self.assertFalse(host.dispatch('/now', chat=9, chat_type='private', forum=False))
+            client.send.assert_not_called()
+            self.assertTrue(host.dispatch('/now', chat=81, chat_type='private', forum=False, owner=True))
+            self.assertTrue(host.dispatch('/agenda MM', chat=-10, topic=3))
 
 
 if __name__ == '__main__':
