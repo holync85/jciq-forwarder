@@ -169,7 +169,7 @@ class TestOvernightBook(unittest.TestCase):
         self.db.set_duty(DAY, codes + ['X'])
         # Bookings touching the one-hour boundary only affect the longer query.
         self.db.reserve(DESK, 99, 'D1', CLOCK + timedelta(hours=1), 60, '10')
-        text = ('00:15–01:15 有空的上班编号\n🇲🇾 B1\n🇲🇾🇹🇭 C1'
+        text = ('Now\n🇲🇾 B1\n🇲🇾🇹🇭 C1'
                 '\n🇹🇭 A2/A10\n🇮🇩 D1\n国旗未注明 X')
         for user in [OWNER, VIEWER]:
             self.assertTrue(self.private(user, '/NoW@TestBot'))
@@ -178,7 +178,10 @@ class TestOvernightBook(unittest.TestCase):
         self.assertEqual(self.wire.call_args.args[1]['text'], text)
         self.assertEqual(self.wire.call_args.args[1]['message_thread_id'], 3)
         self.assertTrue(self.private(VIEWER, '/now 2h'))
-        self.assertEqual(self.wire.call_args.args[1]['text'], text.replace('01:15', '02:15').replace('\n🇮🇩 D1', ''))
+        self.assertEqual(self.wire.call_args.args[1]['text'], text.replace('\n🇮🇩 D1', ''))
+        self.db.set_duty(DAY, [])
+        self.assertTrue(self.private(VIEWER, '/Now'))
+        self.assertEqual(self.wire.call_args.args[1]['text'], 'Now\n暂无')
         self.wire.reset_mock()
         self.assertFalse(self.private(12, '/now'))
         self.assertFalse(self.private(VIEWER, '/now', **{'from': {'id': OWNER}}))
