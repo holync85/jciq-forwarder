@@ -1383,4 +1383,4 @@ def text_handler(message):
 
 print("Bot running... APP_FIXED_GOOGLE_V3")
 
-bot.infinity_polling(skip_pending=True)
+bot.infinity_polling(skip_pending=False)

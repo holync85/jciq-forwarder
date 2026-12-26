@@ -211,6 +211,93 @@ def parse_work_overnight(lines, sent_at):
     return WorkOvernight(code.upper(), agent, starts[0], int(term[1]) * 60, service, base, supplement)
 
 
+_PAIR_CODES = re.compile(rf"({_CODE})\s*[&＆+]\s*({_CODE})", _FLAGS)
+_PAIR_BRIEF = re.compile(
+    rf"Book\s+({_CODE})\s+(?:[&+]\s*)?({_CODE})\s+(?:OVN|overnight)\s+([1-9]\d?)\s*(?:h|hrs?|hours?)\s+(.+)", _FLAGS)
+_PAIR_SERVICE = re.compile(r"(Outcall|Incall)\s+(?:overnight|OVN)\s+([1-9]\d?)\s*(?:h|hrs?|hours?)\s*([1-9]\d?)\s*S", _FLAGS)
+_PAIR_MONEY = re.compile(rf"(?:RM\s*)?{_RM}\s*\+\s*(?:RM\s*)?{_RM}\s*\+\s*(?:RM\s*)?{_RM}\s*=\s*(?:RM\s*)?{_RM}", _FLAGS)
+_PAIR_HINT = "这条双编号过夜单尚未登记。请核对两个编号、开始时间、时长及金额明细。"
+
+
+@dataclass(frozen=True)
+class WorkPair:
+    codes: tuple[str, str]
+    agent: str
+    start: datetime
+    minutes: int
+    service: str
+    amounts: tuple[int, int, int, int] | None
+
+
+def parse_work_pair(message):
+    text = (message.get("text") or "").strip()
+    if not text or _NONBOOKING.search(text):
+        return None
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    head = _PAIR_CODES.fullmatch(lines[0])
+    brief_lines = lines[:-1] if lines[-1].lower() == "hold" else lines
+    statement = brief_lines[-1] if len(brief_lines) in (1, 2) else ""
+    brief = _PAIR_BRIEF.fullmatch(statement)
+    if not brief and (not head or len(lines) < 2 or not re.search(r"\b(?:OVN|overnight)\b", lines[1], _FLAGS)):
+        if any(re.match(rf"Book\s+{_CODE}\s+(?:[&+]\s*)?{_CODE}\s+(?:OVN|overnight)\b", line, _FLAGS)
+               for line in lines[:2]):
+            raise OrderError(_PAIR_HINT)
+        return None
+    amounts = None
+    service = ""
+    agent = ""
+    if brief:
+        first, second, hours, clock = brief.groups()
+        if len(brief_lines) == 2:
+            if len(lines[0]) > 64 or lines[0].startswith(("@", "/")):
+                raise OrderError(_PAIR_HINT)
+            agent = lines[0]
+    else:
+        first, second = head.groups()
+        term = _PAIR_SERVICE.fullmatch(lines[1])
+        movement = re.fullmatch(r"(.+?)\s+send", lines[2], _FLAGS) if len(lines) >= 5 else None
+        price = _PAIR_MONEY.fullmatch(lines[4]) if len(lines) >= 5 else None
+        if not term or not movement or not price:
+            raise OrderError(_PAIR_HINT)
+        if len(lines[3]) > 240:
+            raise OrderError(_PAIR_HINT)
+        if len(lines) > 5 and not _pair_mentions_only(message):
+            raise OrderError(_PAIR_HINT)
+        mode, hours, sessions = term.groups()
+        clock = movement[1]
+        amounts = tuple(int(field.replace(",", "")) for field in price.groups())
+        if not amounts[0] or not amounts[1] or sum(amounts[:3]) != amounts[3]:
+            raise OrderError("双编号过夜单的分项金额与合计需要核对。原有预约未变动。")
+        service = f"{mode.capitalize()} OVN {hours}H{sessions}S；送到{lines[3]}"
+    codes = (first.upper(), second.upper())
+    if codes[0] == codes[1] or int(hours) > 24:
+        raise OrderError(_PAIR_HINT)
+    posted = datetime.fromtimestamp(message["date"], MYT)
+    try:
+        start = _hotel_clock(clock, duty_day(posted))
+    except MorningFormatError as error:
+        raise OrderError(_PAIR_HINT) from error
+    if 3 <= start.hour < 11:
+        raise OrderError("双编号过夜单的开单时间须在 11:00 至次日 03:00 前。")
+    if start.hour < 3:
+        start += timedelta(days=1)
+    if start + timedelta(hours=int(hours)) <= posted:
+        raise OrderError("这个过夜时段已结束。请核对营业日与时间。")
+    return WorkPair(codes, agent, start, int(hours) * 60, service, amounts)
+
+
+def _pair_mentions_only(message):
+    # Telegram offsets are UTF-16 code units. Accept display names only where Telegram
+    # actually marked a mention, never as an agent, guest or a booking instruction.
+    raw = message["text"].encode("utf-16-le")
+    for entity in sorted(message.get("entities", []), key=lambda e: e["offset"], reverse=True):
+        if entity.get("type") in ("mention", "text_mention"):
+            a, b = entity["offset"] * 2, (entity["offset"] + entity["length"]) * 2
+            raw = raw[:a] + "@mention".encode("utf-16-le") + raw[b:]
+    lines = [s.strip() for s in raw.decode("utf-16-le").splitlines() if s.strip()]
+    return len(lines) >= 5 and all(re.fullmatch(r"(?:@[A-Za-z0-9_]+[\s,，]*)+", s) for s in lines[5:])
+
+
 # Read a morning duty message from the configured group.
 
 _MORNING_HEADER = re.compile(
@@ -424,9 +511,9 @@ class OvernightOrder:
     origin: str
     codes: tuple[str, ...]
     service: str
-    base: Decimal
-    supplement: Decimal
-    total: Decimal
+    base: Decimal | None
+    supplement: Decimal | None
+    total: Decimal | None
     status: str
 
 
@@ -554,6 +641,11 @@ class Ledger:
                 chat INTEGER NOT NULL, message_id INTEGER NOT NULL,
                 booking_id INTEGER REFERENCES bookings(id), PRIMARY KEY(chat, message_id)
             );
+            CREATE TABLE IF NOT EXISTS pending_ovn_pair_members (
+                booking_id INTEGER PRIMARY KEY REFERENCES bookings(id), order_key TEXT NOT NULL,
+                duty_day TEXT NOT NULL, agent TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS pending_ovn_pair_key ON pending_ovn_pair_members(order_key);
             CREATE TABLE IF NOT EXISTS work_cancel_events (
                 chat INTEGER NOT NULL, message_id INTEGER NOT NULL, PRIMARY KEY(chat, message_id)
             );
@@ -717,7 +809,7 @@ class Ledger:
                     ).fetchone() is not None
                 if work_confirmed or (worker_origin and not overnight):
                     matches = (len(occupied) == 1 and (occupied[0]["starts"], occupied[0]["ends"]) == (begin, finish)
-                               and Decimal(existing.amount) == Decimal(str(amount))
+                               and bool(existing.amount) and Decimal(existing.amount) == Decimal(str(amount))
                                and not db.execute("SELECT 1 FROM ovn_booking_tags WHERE booking_id=? UNION ALL "
                                                   "SELECT 1 FROM ovn_order_members WHERE booking_id=?",
                                                   (existing.id, existing.id)).fetchone())
@@ -785,7 +877,7 @@ class Ledger:
                     return "duplicate" if identical else "conflict"
                 # An explicit SP overnight reservation can gain its commercial
                 # detail at the destination. Its delivery state stays with SP.
-                if (Decimal(booking["amount"]) != total or not db.execute(
+                if (not booking["amount"] or Decimal(booking["amount"]) != total or not db.execute(
                         "SELECT 1 FROM ovn_booking_tags WHERE booking_id=?", (bid,)).fetchone()):
                     return "conflict"
             else:
@@ -800,6 +892,97 @@ class Ledger:
             )
             db.execute("INSERT INTO ovn_order_members(booking_id,order_key) VALUES(?,?)", (bid, order_key))
             db.execute("UPDATE work_ovn_receipts SET booking_id=? WHERE chat=? AND message_id=?", (bid, chat, mid))
+            return "recorded"
+
+    def record_work_pair(self, chat, mid, pair):
+        """Commit both workers together; one native receipt identifies only the local worker."""
+        start = _timestamp(pair.start)
+        end = start + pair.minutes * 60
+        day = duty_day(pair.start).isoformat()
+        with self._write() as db:
+            routes = {code: self.get_route(code) for code in pair.codes}
+            if None in routes.values() or chat not in routes.values():
+                return "wrong_group"
+            if db.execute("SELECT 1 FROM work_ovn_receipts WHERE chat=? AND message_id=?", (chat, mid)).fetchone():
+                return "duplicate"
+            db.execute("INSERT INTO work_ovn_receipts(chat,message_id) VALUES(?,?)", (chat, mid))
+            overlaps = db.execute(
+                f"""SELECT b.*, COALESCE(m.order_key,p.order_key) AS group_key FROM bookings b
+                    LEFT JOIN ovn_order_members m ON m.booking_id=b.id
+                    LEFT JOIN pending_ovn_pair_members p ON p.booking_id=b.id
+                    WHERE b.code IN (?,?) AND {OVERLAPS_BOOKING}""", (*pair.codes, end, start),
+            ).fetchall()
+            if overlaps:
+                key = overlaps[0]["group_key"]
+                if not key or any(r["group_key"] != key or r["starts"] != start or r["ends"] != end for r in overlaps):
+                    return "conflict"
+                # Include cancelled members to identify the original pair without rebooking them.
+                members = db.execute(
+                    """SELECT b.* FROM bookings b WHERE id IN (
+                       SELECT booking_id FROM ovn_order_members WHERE order_key=?
+                       UNION SELECT booking_id FROM pending_ovn_pair_members WHERE order_key=?) ORDER BY id""", (key,key),
+                ).fetchall()
+                if len(members) != 2 or {r["code"] for r in members} != set(pair.codes) or any(
+                        r["starts"] != start or r["ends"] != end or routes[r["code"]] != r["target_chat"] for r in members):
+                    return "conflict"
+                ids = {r["code"]:r["id"] for r in members}
+            else:
+                if pair.amounts and db.execute(
+                        """WITH members AS (
+                               SELECT * FROM ovn_order_members UNION ALL
+                               SELECT booking_id,order_key FROM pending_ovn_pair_members
+                           ) SELECT 1 FROM members m JOIN bookings b ON b.id=m.booking_id
+                           WHERE b.code IN (?,?) AND b.starts=? AND b.ends=? AND b.state IN ('cancelled','rejected')
+                           GROUP BY m.order_key HAVING COUNT(DISTINCT b.code)=2 LIMIT 1""",
+                        (*pair.codes,start,end)).fetchone():
+                    return "inactive"
+                key = f"work-pair:{chat}:{mid}"
+                ids = {}
+                for code in pair.codes:
+                    # The local message is an anchor only for its own group. Source zero with a
+                    # unique internal number records the sibling without inventing a Telegram post.
+                    bid = db.execute(
+                        """INSERT INTO bookings(source_chat,source_message,code,starts,ends,amount,target_chat,state)
+                           VALUES(0,(SELECT MIN(COALESCE(MIN(source_message),0),0)-1 FROM bookings WHERE source_chat=0),
+                                  ?,?,?,'',?,'sent')""", (code,start,end,routes[code]),
+                    ).lastrowid
+                    ids[code] = bid
+                    db.execute("INSERT INTO pending_ovn_pair_members VALUES(?,?,?,?)", (bid,key,day,pair.agent))
+            header = db.execute("SELECT * FROM ovn_orders WHERE order_key=?", (key,)).fetchone()
+            pending = db.execute("SELECT agent FROM pending_ovn_pair_members WHERE order_key=? LIMIT 1", (key,)).fetchone()
+            old_agent = header["agent"] if header else pending["agent"]
+            agent_known = bool(old_agent and old_agent != "未注明")
+            if pair.agent and agent_known and old_agent.casefold() != pair.agent.casefold():
+                return "conflict"
+            agent = old_agent if agent_known else pair.agent
+            if pair.amounts:
+                a, b, fee, total = pair.amounts
+                if header:
+                    if (header["base_rm"], header["supplement_rm"], header["total_rm"]) != (a+b, fee, total):
+                        return "conflict"
+                    if header["origin"] == "working group pair":
+                        shares = dict(zip(pair.codes, (a,b)))
+                        if ("".join(header["service"].split()).casefold() != "".join(pair.service.split()).casefold()
+                                or any(r["amount"] != str(shares[r["code"]]) for r in members)):
+                            return "conflict"
+                else:
+                    db.execute("INSERT INTO ovn_orders VALUES(?,?,?,?,?,?,?,?)",
+                               (key, day, agent, "working group pair", pair.service, a+b, fee, total))
+                    db.execute("INSERT INTO ovn_order_members SELECT booking_id,order_key FROM pending_ovn_pair_members "
+                               "WHERE order_key=?", (key,))
+                    db.execute("DELETE FROM pending_ovn_pair_members WHERE order_key=?", (key,))
+                    for code, price in zip(pair.codes, pair.amounts[:2]):
+                        db.execute("UPDATE bookings SET amount=? WHERE id=?", (str(price), ids[code]))
+            if pair.agent and not agent_known:
+                if header:
+                    db.execute("UPDATE ovn_orders SET agent=? WHERE order_key=?", (pair.agent,key))
+                else:
+                    db.execute("UPDATE pending_ovn_pair_members SET agent=? WHERE order_key=?", (pair.agent,key))
+            local = [ids[code] for code in pair.codes if routes[code] == chat]
+            if len(local) == 1:
+                db.execute("UPDATE work_ovn_receipts SET booking_id=? WHERE chat=? AND message_id=?", (local[0],chat,mid))
+            if not header and pair.amounts is None:
+                return "pending"
             return "recorded"
 
     def has_work_confirmation(self, chat, mid):
@@ -977,9 +1160,17 @@ class Ledger:
                         SELECT 1 FROM bookings
                         WHERE bookings.code = duty_members.code AND {OVERLAPS_BOOKING}
                     )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM bookings b WHERE b.code=duty_members.code AND b.state IN {OCCUPIED}
+                        AND b.starts > ? AND b.starts < ? AND (
+                            EXISTS (SELECT 1 FROM ovn_booking_tags t WHERE t.booking_id=b.id)
+                            OR EXISTS (SELECT 1 FROM ovn_order_members m WHERE m.booking_id=b.id)
+                            OR EXISTS (SELECT 1 FROM pending_ovn_pair_members p WHERE p.booking_id=b.id)
+                        )
+                    )
                     GROUP BY duty_members.code HAVING COUNT(*) = ?
                     ORDER BY code""",
-                (*span, begin, finish, days_needed, first_day.isoformat(), finish, begin, days_needed),
+                (*span, begin, finish, days_needed, first_day.isoformat(), finish, begin, begin, begin + 75 * 60, days_needed),
             ).fetchall()
             if rows and rows[0]["code"] is None:
                 return None
@@ -1010,7 +1201,12 @@ class Ledger:
                    FROM ovn_booking_tags t JOIN bookings b ON b.id=t.booking_id
                    WHERE t.duty_day=? AND NOT EXISTS (
                        SELECT 1 FROM ovn_order_members m WHERE m.booking_id=b.id
-                   ) ORDER BY kind,key,id""", (day.isoformat(), day.isoformat())
+                   )
+                   UNION ALL
+                   SELECT 2, p.order_key, p.agent, '', 'OVN', NULL, NULL, NULL,
+                          b.id, b.code, b.starts, b.ends, b.state
+                   FROM pending_ovn_pair_members p JOIN bookings b ON b.id=p.booking_id
+                   WHERE p.duty_day=? ORDER BY kind,key,id""", (day.isoformat(),) * 3
             ).fetchall()
         ordered = []
         for _, members in groupby(rows, itemgetter("kind", "key")):
@@ -1025,13 +1221,13 @@ class Ledger:
             if any(r["state"] != "sent" for r in active):
                 notes.append("待核对送达")
             service = first["service"]
-            if first["kind"] == 1:
+            if first["kind"] in (1, 2):
                 minutes = (first["ends"] - first["starts"]) // 60
                 service = f"OVN {minutes // 60}H" if minutes % 60 == 0 else f"OVN {minutes}min"
             order = OvernightOrder(min(r["starts"] for r in active), max(r["ends"] for r in active),
                                    first["agent"], first["origin"], tuple(r["code"] for r in active),
-                                   service, Decimal(str(first["base"])), Decimal(str(first["supplement"])),
-                                   Decimal(str(first["total"])), "、".join(notes))
+                                   service, *(Decimal(str(first[k])) if first[k] is not None else None
+                                              for k in ("base", "supplement", "total")), "、".join(notes))
             ordered.append((order.start, first["id"], order))
         return [order for _, _, order in sorted(ordered, key=itemgetter(0, 1))]
 
@@ -1152,7 +1348,10 @@ class Ledger:
             if not changed:
                 return Result("inactive", booking)
             others = db.execute(
-                f"""SELECT 1 FROM ovn_order_members m JOIN ovn_order_members other USING(order_key)
+                f"""WITH members AS (
+                    SELECT booking_id,order_key FROM ovn_order_members
+                    UNION ALL SELECT booking_id,order_key FROM pending_ovn_pair_members
+                    ) SELECT 1 FROM members m JOIN members other USING(order_key)
                     JOIN bookings b ON b.id=other.booking_id
                     WHERE m.booking_id=? AND b.id!=? AND b.state IN {OCCUPIED} LIMIT 1""",
                 (booking.id, booking.id),
@@ -1360,13 +1559,15 @@ def _report_rows(day, orders):
         service = " ".join(service.split())
         start_label = slot_time(start).replace("次日", "次日 ")
         end_label = end.strftime("%H:%M") if start.date() == end.date() else slot_time(end).replace("次日", "次日 ")
-        price = f"RM{order.total:,f}"
-        if order.supplement:
-            price = f"RM{order.base:,f} + RM{order.supplement:,f} = {price}"
+        if order.total is None:
+            price = amount = "金额待补"
+        else:
+            price, amount = f"RM{order.total:,f}", f"{order.total:f}"
+            if order.supplement:
+                price = f"RM{order.base:,f} + RM{order.supplement:,f} = {price}"
+                amount = f"{order.base:f}+{order.supplement:f}={order.total:f}"
         row = "\n".join((" + ".join(order.codes) + " · " + source,
                          start_label + " → " + end_label, service, price))
-        base, supplement, total = (format(n, "f") for n in (order.base, order.supplement, order.total))
-        amount = f"{base}+{supplement}={total}" if order.supplement else total
         compact = _csv_row((slot_time(start) + "→" + slot_time(end), _report_cell(source),
                             _report_cell("+".join(order.codes)), _report_cell(service), amount))
         yield row, compact
@@ -1416,13 +1617,22 @@ def _report_blocks(day, orders):
     if not orders:
         page += "\n\n暂无已登记过夜订单"
         clipboard += "\n" + _csv_row(("暂无已登记过夜订单", "", "", "", ""))
+    priced = [o.total for o in orders if o.total is not None]
+    pending_count = len(orders) - len(priced)
     with localcontext() as money:
-        largest = max((len(o.total.as_tuple().digits) for o in orders), default=0)
+        largest = max((len(amount.as_tuple().digits) for amount in priced), default=0)
         money.prec = max(money.prec, largest + len(str(len(orders))) + 2)
-        total = sum((o.total for o in orders), Decimal(0))
+        total = sum(priced, Decimal(0))
     member_count = sum(len(order.codes) for order in orders)
     summary = f"{len(orders)} 单 · {member_count} 个编号 · RM{total:,f}"
-    copy_summary = _csv_row(("合计", f"{len(orders)} 单", f"{member_count} 个编号", "", f"{total:f}"))
+    note = ""
+    if pending_count:
+        note = f"{pending_count} 单金额待补"
+        summary = f"{len(orders)} 单 · {member_count} 个编号 · {note}"
+        if priced:
+            summary += f" · 已知 RM{total:,f}"
+    copy_summary = _csv_row(("合计", f"{len(orders)} 单", f"{member_count} 个编号", note,
+                             f"{total:f}" if priced or not pending_count else "金额待补"))
     if len((page + "\n\n" + summary).encode("utf-16-le")) > 2 * page_units:
         yield page, clipboard + "\n"
         chunks = list(_split_report_text(header + "\n\n" + summary, page_units))
@@ -1470,22 +1680,24 @@ class BookingBot:
         except (SendRejected, SendUncertain):
             print("群内回执发送失败，请核对机器人的发言权限或使用 /agenda 查询。", file=sys.stderr)
 
-    def handle(self, message):
-        self.observe_morning(message)
-        if self.observe_work_order(message):
-            return
+    def handle(self, message, *, observed=False, defer_delivery=False):
+        if not observed:
+            self.observe_morning(message)
+            if self.observe_work_order(message):
+                return
         text = (message.get("text") or "").strip()
         if not text or message.get("from", {}).get("is_bot") and not message.get("sender_chat"):
             return
         if text.startswith("/"):
             self.command(message, text)
         elif self.owner and group(message) and self.db.is_source(message["chat"]["id"], source_topic(message)):
-            self.order(message, text)
+            return self.order(message, text, defer_delivery=defer_delivery)
 
-    def on_edit(self, message):
-        self.observe_morning(message)
-        if self.observe_work_order(message, edited=True):
-            return
+    def on_edit(self, message, *, observed=False, defer_delivery=False):
+        if not observed:
+            self.observe_morning(message)
+            if self.observe_work_order(message, edited=True):
+                return
         if not self.owner or not group(message) or not self.db.is_source(message["chat"]["id"], source_topic(message)):
             return
         existing = self.db.lookup(message["chat"]["id"], message["message_id"])
@@ -1494,7 +1706,7 @@ class BookingBot:
             return
         text = (message.get("text") or "").strip()
         if text and not text.startswith("/"):
-            self.order(message, text)
+            return self.order(message, text, defer_delivery=defer_delivery)
 
     def command(self, message, text):
         parts = text.split()
@@ -1789,6 +2001,25 @@ class BookingBot:
                 self.reply(message, "这笔已登记。编辑消息不会改动预约，如需更改或取消请联系负责人。")
                 return True
             return False
+        if (("\n" in text or text.lower().startswith("book ")) and _direct_worker_author(message)
+                and self.db.is_destination(chat)):
+            try:
+                pair = parse_work_pair(message)
+                if pair:
+                    result = self.db.record_work_pair(chat, mid, pair)
+                    codes = " + ".join(pair.codes)
+                    if result == "conflict":
+                        self.reply(message, f"{codes} 的原预约或详情不一致，未新增或改动时段。请核对原单。")
+                    elif result == "inactive":
+                        self.reply(message, f"{codes} 原双人预约已释放，本条详单未重新占位。如需重订请发新的 Book 确认。")
+                    elif result == "wrong_group":
+                        self.reply(message, "这条双编号单未登记。请核对两个编号都已绑定，并在其中一人的工作群确认。")
+                    elif result == "pending":
+                        self.reply(message, f"{codes} 两人的时段已登记，金额待补。")
+                    return True
+            except OrderError as error:
+                self.reply(message, str(error))
+                return True
         if "\n" in text:
             self.observe_work_overnight(message)
             return False
@@ -1877,7 +2108,7 @@ class BookingBot:
                 print("名单待核对，未能向负责人送达提醒。", file=sys.stderr)
             return False
 
-    def order(self, message, text, manual=False):
+    def order(self, message, text, manual=False, *, defer_delivery=False):
         source = message["chat"]["id"]
         mid = message["message_id"]
         old = self.db.lookup(source, mid)
@@ -1915,6 +2146,8 @@ class BookingBot:
                 self.db.cancel(booking.id)
                 self.reply(message, f"#{booking.id} 开始时间已过，已释放时段，请核对后重新下单。")
                 return
+            if defer_delivery and not manual:
+                return True  # Keep the durable hold. Dispatch later through the original worker path.
             if not self.db.claim(booking.id):
                 return
             if manual:
@@ -1963,6 +2196,26 @@ class _MessageSender:
         return self.client.send(chat_id, text, reply_to=reply_to, **options)
 
 
+class _PreparedBookingUpdate:
+    """Per-update outbound replies and dispatch decision, attached to the same TeleBot Message."""
+    def __init__(self):
+        self.consume = False
+        self.dispatch = False
+        self.replies = []
+
+    def send(self, chat_id, text, **options):
+        self.replies.append((chat_id, text, options))
+
+    def flush(self, sender):
+        replies, self.replies = self.replies, []
+        for chat_id, text, options in replies:
+            try:
+                sender.send(chat_id, text, **options)
+            except (SendRejected, SendUncertain):
+                log.warning("预约回执未确认。")
+                break
+
+
 def install(bot, owner_id=None):
     """Register on the host bot using its existing owner ID and Telegram receiver."""
     db_path = os.environ.get("BOOKING_DB", "").strip()
@@ -1994,6 +2247,9 @@ def install(bot, owner_id=None):
         return None
 
     def match(message, edited=False):
+        prepared = getattr(message, "_prepared_booking", None)
+        if prepared is not None:
+            return prepared.consume
         data = message.json
         text = (data.get("text") or "").strip()
         if not text or data.get("from", {}).get("is_bot") and not data.get("sender_chat"):
@@ -2048,8 +2304,12 @@ def install(bot, owner_id=None):
     def observe_group_message(message, edited=False):
         try:
             handler = handler_for(message)
-            handler.observe_morning(message.json)
-            handler.observe_work_order(message.json, edited=edited)
+            prepared = getattr(message, "_prepared_booking", None)
+            if prepared is None:
+                handler.observe_morning(message.json)
+                handler.observe_work_order(message.json, edited=edited)
+            else:
+                prepared.flush(handler.tg)
         except Exception as error:
             log.exception("群内登记同步失败（%s）。", type(error).__name__)
         # A roster may contain photos also needed by the existing forwarder.
@@ -2058,13 +2318,54 @@ def install(bot, owner_id=None):
     bot.message_handler(content_types=roster_content, func=lambda m: True)(observe_group_message)
     bot.edited_message_handler(content_types=roster_content, func=lambda m: True)(lambda m: observe_group_message(m, edited=True))
 
-    @bot.message_handler(content_types=["text"], func=match)
-    def booking_text(message):
-        handler_for(message).handle(message.json)
+    def dispatch_booking(message, edited=False):
+        handler = handler_for(message)
+        prepared = getattr(message, "_prepared_booking", None)
+        if prepared is None:
+            action = handler.on_edit if edited else handler.handle
+            action(message.json)
+        elif prepared.dispatch:
+            handler.order(message.json, message.json["text"].strip())
 
-    @bot.edited_message_handler(content_types=["text"], func=lambda m: match(m, edited=True))
-    def booking_edit(message):
-        handler_for(message).on_edit(message.json)
+    bot.message_handler(content_types=["text"], func=match)(dispatch_booking)
+    bot.edited_message_handler(content_types=["text"], func=lambda m: match(m, edited=True))(
+        lambda m: dispatch_booking(m, edited=True))
+
+    # TeleBot hands message handlers to its worker pool. Bookings and query snapshots
+    # must observe Telegram's update order before translations or network sends begin.
+    process_updates = getattr(bot, "process_new_updates", None)
+    if callable(process_updates):
+        def ordered_updates(updates):
+            for update in sorted(updates, key=lambda u: u.update_id):
+                message = getattr(update, "message", None)
+                edited = message is None
+                if edited:
+                    message = getattr(update, "edited_message", None)
+                if message is None or getattr(message, "content_type", "text") not in roster_content:
+                    continue
+                data = message.json
+                prepared = _PreparedBookingUpdate()
+                try:
+                    read_cmd = (data.get("text") or "").lower().split("@", 1)[0].split()
+                    query_clock = None
+                    if read_cmd and read_cmd[0] in ("/now", "/ovn", "/times", "/ovnbook"):
+                        posted = datetime.fromtimestamp(data["date"], MYT)
+                        query_clock = lambda when=posted: when
+                    handler = BookingBot(db, prepared, owner, username, clock=query_clock, report_user_id=report_user_id)
+                    handler.observe_morning(data)
+                    observed = handler.observe_work_order(data, edited=edited)
+                    prepared.consume = match(message, edited=edited)
+                    if prepared.consume and not observed:
+                        action = handler.on_edit if edited else handler.handle
+                        prepared.dispatch = action(data, observed=True, defer_delivery=True)
+                except Exception:
+                    log.exception("按消息顺序处理预约失败。")
+                    if data.get("text") and group(data) and db.is_destination(data["chat"]["id"]):
+                        prepared.send(data["chat"]["id"], "这条消息未能核实，请负责人检查预约记录。",
+                                      reply_to=data["message_id"])
+                message._prepared_booking = prepared
+            return process_updates(updates)
+        bot.process_new_updates = ordered_updates
 
     print("预约模块已启用 /now", flush=True)
     return db
