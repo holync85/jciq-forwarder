@@ -10,7 +10,7 @@ import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from itertools import groupby
 from operator import itemgetter
 from pathlib import Path
@@ -32,7 +32,7 @@ _BODY = re.compile(
     r"(?:(?P<date>\d{4}-\d{2}-\d{2})[ \t]+)?"
     r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?(?:[ \t]*(?P<ampm>am|pm))?"
     r"[ \t]+(?:RM[ \t]*)?(?P<amount>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)"
-    rf"(?:[ \t]+OVN)?(?:[ \t]+{_DURATION})?(?:[ \t]+OVN)?",
+    rf"(?:[ \t]+(?P<ovn_prefix>OVN))?(?:[ \t]+{_DURATION})?(?:[ \t]+(?P<ovn_suffix>OVN))?",
     _FLAGS,
 )
 _FORMAT_HINT = "请按「编号 时间 金额」写一笔预约，例如 MM 5pm 680 1h。指定日期时，请在编号和时间之间加上 YYYY-MM-DD。"
@@ -48,6 +48,7 @@ class Order:
     start: datetime
     amount: str
     minutes: int | None
+    overnight: bool = False
 
 
 def valid_code(code: str) -> bool:
@@ -114,7 +115,8 @@ def parse_order(text: str, sent_at: datetime, *, allow_past: bool = False) -> Or
         start + timedelta(minutes=minutes or 1440)
     except OverflowError as exc:
         raise OrderError("预约结束日期超出范围，请检查时间和时长。") from exc
-    return Order(header["code"].upper(), start, body["amount"].replace(",", ""), minutes)
+    return Order(header["code"].upper(), start, body["amount"].replace(",", ""), minutes,
+                 bool(body["ovn_prefix"] or body["ovn_suffix"]))
 
 
 # Read a morning duty message from the configured group.
@@ -322,6 +324,20 @@ class Result:
     booking: Booking | None = None
 
 
+@dataclass(frozen=True)
+class OvernightOrder:
+    start: int
+    end: int
+    agent: str
+    origin: str
+    codes: tuple[str, ...]
+    service: str
+    base: Decimal
+    supplement: Decimal
+    total: Decimal
+    status: str
+
+
 def _code(value):
     value = value.strip().upper()
     if not value:
@@ -437,6 +453,12 @@ class Ledger:
                 booking_id INTEGER PRIMARY KEY REFERENCES bookings(id),
                 order_key TEXT NOT NULL REFERENCES ovn_orders(order_key)
             );
+            CREATE TABLE IF NOT EXISTS ovn_booking_tags (
+                booking_id INTEGER PRIMARY KEY REFERENCES bookings(id),
+                duty_day TEXT NOT NULL,
+                origin TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS ovn_tags_by_day ON ovn_booking_tags(duty_day);
             CREATE INDEX IF NOT EXISTS appointments_by_code
                 ON bookings(code, starts, ends);
         """)
@@ -554,7 +576,8 @@ class Ledger:
                 (source_chat, source_message),
             ).fetchone())
 
-    def reserve(self, source_chat, source_message, code, start, minutes, amount, *, topic=None):
+    def reserve(self, source_chat, source_message, code, start, minutes, amount, *, topic=None,
+                overnight=False, origin=""):
         key = _code(code)
         begin = _timestamp(start)
         with self._write() as db:
@@ -583,6 +606,9 @@ class Ledger:
                 "VALUES (?,?,?,?,?,?,?,'held')",
                 (source_chat, source_message, key, begin, finish, str(amount), target),
             )
+            if overnight:
+                db.execute("INSERT INTO ovn_booking_tags (booking_id,duty_day,origin) VALUES (?,?,?)",
+                           (inserted.lastrowid, duty_day(start).isoformat(), origin))
             return Result("new", self.get(inserted.lastrowid))
 
     def set_roster_feed(self, chat_id, sender_id, sender_is_chat):
@@ -763,6 +789,47 @@ class Ledger:
             ).fetchall()
             return [_booking(row) for row in rows]
 
+    def overnight_orders(self, day: date) -> list[OvernightOrder]:
+        # Read headers and members in one snapshot. A member can have both an
+        # explicit Telegram tag and a later commercial header. The header wins.
+        with self._lock:
+            rows = self._db.execute(
+                """SELECT 0 AS kind, o.order_key AS key, o.agent, '' AS origin, o.service,
+                          o.base_rm AS base, o.supplement_rm AS supplement, o.total_rm AS total,
+                          b.id, b.code, b.starts, b.ends, b.state
+                   FROM ovn_orders o JOIN ovn_order_members m USING(order_key)
+                   JOIN bookings b ON b.id=m.booking_id WHERE o.duty_day=?
+                   UNION ALL
+                   SELECT 1, CAST(b.id AS TEXT), '', t.origin, 'OVN', b.amount, 0, b.amount,
+                          b.id, b.code, b.starts, b.ends, b.state
+                   FROM ovn_booking_tags t JOIN bookings b ON b.id=t.booking_id
+                   WHERE t.duty_day=? AND NOT EXISTS (
+                       SELECT 1 FROM ovn_order_members m WHERE m.booking_id=b.id
+                   ) ORDER BY kind,key,id""", (day.isoformat(), day.isoformat())
+            ).fetchall()
+        ordered = []
+        for _, members in groupby(rows, itemgetter("kind", "key")):
+            group_rows = list(members)
+            active = [r for r in group_rows if r["state"] not in {"cancelled", "rejected"}]
+            if not active:
+                continue
+            first = active[0]
+            notes = []
+            if len(active) != len(group_rows):
+                notes.append("部分取消")
+            if any(r["state"] != "sent" for r in active):
+                notes.append("待核对送达")
+            service = first["service"]
+            if first["kind"] == 1:
+                minutes = (first["ends"] - first["starts"]) // 60
+                service = f"OVN {minutes // 60}H" if minutes % 60 == 0 else f"OVN {minutes}min"
+            order = OvernightOrder(min(r["starts"] for r in active), max(r["ends"] for r in active),
+                                   first["agent"], first["origin"], tuple(r["code"] for r in active),
+                                   service, Decimal(str(first["base"])), Decimal(str(first["supplement"])),
+                                   Decimal(str(first["total"])), "、".join(notes))
+            ordered.append((order.start, first["id"], order))
+        return [order for _, _, order in sorted(ordered, key=itemgetter(0, 1))]
+
     def overnight_codes(self, instant: datetime) -> list[tuple[str, str]] | None:
         """Find staff with an eight-hour gap starting before their shift closes."""
         day = duty_day(instant)
@@ -931,8 +998,11 @@ class Telegram:
             raise SendUncertain("getUpdates 返回格式无效")
         return updates
 
-    def send(self, chat_id, text, reply_to=None, *, message_thread_id=None):
+    def send(self, chat_id, text, reply_to=None, *, message_thread_id=None, preformatted=False):
         payload = {"chat_id": chat_id, "text": text}
+        if preformatted:
+            # Bot API entity offsets use UTF-16 code units, including non-BMP emoji.
+            payload["entities"] = [{"type": "pre", "offset": 0, "length": len(text.encode("utf-16-le")) // 2}]
         if message_thread_id is not None:
             payload["message_thread_id"] = message_thread_id
         if reply_to is not None:
@@ -967,6 +1037,7 @@ def source_topic(message):
 HELP = (
     "在有本机器人的群或话题发 /now 查当班编号接下来一小时的空档，/now 2小时 查两小时。\n"
     "发 /ovn 查上午 11 点至次日凌晨 3 点前可以开单、连续有空 8 小时的当班编号。\n"
+    "在授权账号与机器人的私聊里发 /ovnbook，可复制本营业日已登记的过夜订单。\n"
     "在早班名单群中回复一份原名单，发 /rosterfeed。这个群里任何人发布的名单都能更新排班。\n"
     "负责人可用 /duty 查看当班名单，用 /duty 编号 编号 更新整份名单。\n"
     "在 SP 群发 MM 5pm 680，默认约 1 小时。两小时单写 MM 5pm 680 2小时 或 2h。查预约用 /agenda MM。\n"
@@ -977,11 +1048,77 @@ HELP = (
 )
 
 
+def can_view_overnight_orders(message, owner, report_user_id):
+    sender = message.get("from") or {}
+    chat = message.get("chat") or {}
+    uid = sender.get("id")
+    return (chat.get("type") == "private" and type(uid) is int and uid > 0
+            and chat.get("id") == uid and not sender.get("is_bot") and not message.get("sender_chat")
+            and uid in (owner, report_user_id))
+
+
+def _report_cell(value):
+    cell = " ".join(str(value).split())
+    # Preserve a single text cell when pasted into a spreadsheet.
+    return "'" + cell if cell.startswith(("=", "+", "-", "@")) else cell
+
+
+def _split_report_text(text):
+    # Keep each Telegram pre entity within 4,000 UTF-16 units and never split
+    # a non-BMP character. Continuations can be concatenated without losing text.
+    encoded = text.encode("utf-16-le")
+    start = 0
+    while len(encoded) - start > 8000:
+        stop = start + 8000
+        if 0xD8 <= encoded[stop - 1] <= 0xDB:
+            stop -= 2
+        yield encoded[start:stop].decode("utf-16-le")
+        start = stop
+    yield encoded[start:].decode("utf-16-le")
+
+
+def overnight_report_pages(day, orders):
+    title = f"OVN Book · 营业日 {day:%d/%m/%Y} (MYT)"
+    columns = "开始\t结束\t来源\t编号\t安排\t基本金额(RM)\t附加(RM)\t总额(RM)"
+    header = title + "\n" + columns
+    page = header
+    with localcontext() as money:
+        largest = max((len(o.total.as_tuple().digits) for o in orders), default=0)
+        money.prec = max(money.prec, largest + len(str(len(orders))) + 2)
+        total = sum((o.total for o in orders), Decimal(0))
+    member_count = 0
+    for order in orders:
+        start = datetime.fromtimestamp(order.start, MYT)
+        end = datetime.fromtimestamp(order.end, MYT)
+        service = order.service + (f"（{order.status}）" if order.status else "")
+        row = "\t".join((f"{start:%d/%m %H:%M}", f"{end:%d/%m %H:%M}",
+                         _report_cell(order.agent or order.origin or "未注明"),
+                         _report_cell(" + ".join(order.codes)), _report_cell(service),
+                         format(order.base, "f"), format(order.supplement, "f"), format(order.total, "f")))
+        if page != header and len((page + "\n" + row).encode("utf-16-le")) > 8000:
+            yield page
+            page = header
+        chunks = iter(_split_report_text(page + "\n" + row))
+        page = next(chunks)
+        for continuation in chunks:
+            yield page
+            page = continuation
+        member_count += len(order.codes)
+    if not orders:
+        page += "\n暂无已登记过夜订单"
+    summary = f"共 {len(orders)} 单 · {member_count} 个编号 · 合计 RM{total:f}"
+    if len((page + "\n" + summary).encode("utf-16-le")) > 8000:
+        yield page
+        page = title
+    yield from _split_report_text(page + "\n" + summary)
+
+
 class BookingBot:
-    def __init__(self, ledger, telegram, owner_id, username, clock=None):
+    def __init__(self, ledger, telegram, owner_id, username, clock=None, *, report_user_id=None):
         self.db = ledger
         self.tg = telegram
         self.owner = owner_id
+        self.report_user_id = report_user_id
         self.username = username.lower().lstrip("@")
         self.now = clock or (lambda: datetime.now(MYT))
 
@@ -1024,6 +1161,13 @@ class BookingBot:
         private = message["chat"]["type"] == "private"
         sender = message.get("from", {}).get("id")
         owner = bool(self.owner and self.owner == sender and not message.get("sender_chat"))
+        if command == "/ovnbook":
+            if can_view_overnight_orders(message, self.owner, self.report_user_id):
+                if args:
+                    self.reply(message, "查看本营业日的过夜订单请发送 /ovnbook。")
+                else:
+                    self.show_overnight_orders(message)
+            return
         if command == "/rosterfeed":
             if owner and group(message):
                 self.bind_morning(message)
@@ -1154,6 +1298,16 @@ class BookingBot:
         roster = "尚未录入" if codes is None else "、".join(codes) or "无人上班"
         self.reply(message, f"{day:%d/%m} 上班名单：{roster}")
 
+    def show_overnight_orders(self, message):
+        day = duty_day(self.now())
+        orders = self.db.overnight_orders(day)
+        for page in overnight_report_pages(day, orders):
+            try:
+                self.tg.send(message["chat"]["id"], page, reply_to=message["message_id"], preformatted=True)
+            except (SendRejected, SendUncertain):
+                log.warning("过夜订单表发送未确认。")
+                return
+
     def show_overnight(self, message):
         rows = self.db.overnight_codes(self.now())
         if rows is None:
@@ -1269,7 +1423,8 @@ class BookingBot:
             self.reply(message, f"{order.code} 的开始时间已过，请核对日期和时间后重新下单。")
             return
         result = self.db.reserve(source, mid, order.code, order.start, order.minutes, order.amount,
-                                 topic=source_topic(message))
+                                 topic=source_topic(message), overnight=order.overnight,
+                                 origin=message["chat"].get("title") or "")
         booking = result.booking
         if result.status == "conflict":
             self.reply(message, f"⛔ {order.code} 撞期。已有预约 #{booking.id}，{interval(booking)}。请换时间，这笔未发到工作群。")
@@ -1316,7 +1471,9 @@ class _MessageSender:
         self.chat = message["chat"]["id"]
         self.topic = message.get("message_thread_id") if message.get("is_topic_message") else None
 
-    def send(self, chat_id, text, reply_to=None):
+    def send(self, chat_id, text, reply_to=None, *, preformatted=False):
+        if preformatted:
+            return self.client.send(chat_id, text, reply_to=reply_to, preformatted=True)
         if self.topic and chat_id == self.chat and reply_to is not None:
             return self.client.send(chat_id, text, reply_to=reply_to, message_thread_id=self.topic)
         return self.client.send(chat_id, text, reply_to=reply_to)
@@ -1333,6 +1490,8 @@ def install(bot, owner_id=None):
         log.warning("预约未启用，请检查传入的 OWNER_ID 是否为负责人的 Telegram 数字 ID。")
         return None
     owner = int(owner_text)
+    viewer = os.environ.get("OVNBOOK_USER_ID", "").strip()
+    report_user_id = int(viewer) if re.fullmatch(r"[1-9][0-9]{0,15}", viewer) else None
     try:
         from telebot.handler_backends import ContinueHandling
     except ImportError:
@@ -1368,6 +1527,8 @@ def install(bot, owner_id=None):
             cmd, _, recipient = text.split(None, 1)[0].lower().partition("@")
             if recipient and recipient != username:
                 return False
+            if cmd == "/ovnbook":
+                return can_view_overnight_orders(data, owner, report_user_id)
             if cmd in {"/now", "/ovn"}:
                 return is_group or (private and is_owner)
             if cmd == "/agenda":
@@ -1389,7 +1550,8 @@ def install(bot, owner_id=None):
             return db.get_route(text.split(None, 1)[0]) is not None
 
     def handler_for(message):
-        return BookingBot(db, _MessageSender(client, message.json), owner, username)
+        return BookingBot(db, _MessageSender(client, message.json), owner, username,
+                          report_user_id=report_user_id)
 
     roster_content = ["text", "photo", "video", "animation", "document"]
 
