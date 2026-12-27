@@ -324,7 +324,10 @@ def _can_record_work_reply(message, owner):
 def _work_confirmation_lines(message):
     if not group(message) or not _direct_worker_author(message):
         return None
-    text = message.get("text") or ""
+    return _work_overnight_lines(message.get("text") or "")
+
+
+def _work_overnight_lines(text):
     if "\n" not in text or "ovn" not in text.lower() or _NONBOOKING.search(text):
         return None
     lines = [line.strip() for line in text.splitlines() if line.strip()]
@@ -798,6 +801,42 @@ def _schedule_occupied(bookings, pauses, trips=()):
             active_from, kind = stamp, next_kind
 
 
+def _overnight_match_fields(order):
+    """Original booking fields only; a work-group time correction does not change its source."""
+    codes = order.codes if isinstance(order, WorkPair) else (order.code,)
+    price_split = None
+    if isinstance(order, Order):
+        if not order.overnight or not order.minutes:
+            return None
+        total, service = order.amount, ""
+    elif isinstance(order, WorkOvernight):
+        total, service = order.base + order.supplement, order.service
+        if order.supplement:
+            price_split = f"{order.base}+{order.supplement}"
+    else:
+        total, service = order.amounts[-1] if order.amounts else None, order.service
+        if order.amounts:
+            shares = sorted(zip(order.codes, order.amounts[:2], strict=True))
+            price_split = "+".join(str(price) for _, price in shares) + f"+{order.amounts[2]}"
+    package, _, detail = service.partition("；")
+    sessions = re.search(r"([0-9]+)s\b", package, _FLAGS)
+    mode = None
+    if "incall" in package.lower() or detail.startswith("进场"):
+        mode = "in"
+    elif "outcall" in package.lower() or detail.startswith(("送到", "外出", "客人自接")):
+        mode = "out"
+    venue = detail.split("；", 1)[0].removeprefix("送到").removeprefix("外出").strip()
+    if venue in ("进场", "客人自接"):
+        venue = ""
+    # Match rendered names without case/spacing differences. Missing detail is unknown.
+    venue = " ".join(venue.casefold().split()) or None
+    amount = format(Decimal(str(total)), "f") if total is not None else None
+    if amount and "." in amount:
+        amount = amount.rstrip("0").rstrip(".")
+    return (duty_day(order.start).isoformat(), ",".join(sorted(codes)), _timestamp(order.start),
+            order.minutes, amount, mode, venue, sessions[1] if sessions else None, price_split)
+
+
 class Ledger:
     def __init__(self, path):
         self._lock = threading.RLock()
@@ -939,6 +978,21 @@ class Ledger:
             CREATE TABLE IF NOT EXISTS work_cancel_events (
                 chat INTEGER NOT NULL, message_id INTEGER NOT NULL, PRIMARY KEY(chat, message_id)
             );
+            CREATE TABLE IF NOT EXISTS ovn_source_topics (
+                chat INTEGER NOT NULL, topic INTEGER NOT NULL CHECK(topic>0), PRIMARY KEY(chat,topic)
+            );
+            CREATE TABLE IF NOT EXISTS sp_ovn_evidence (
+                chat INTEGER NOT NULL, mid INTEGER NOT NULL, topic INTEGER,
+                version INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0,
+                title TEXT NOT NULL, day TEXT, codes TEXT, starts INTEGER, minutes INTEGER,
+                total TEXT, mode TEXT, venue TEXT, sessions TEXT, price_split TEXT, PRIMARY KEY (chat,mid)
+            );
+            CREATE INDEX IF NOT EXISTS sp_ovn_signature ON sp_ovn_evidence(day,codes,starts,minutes);
+            CREATE TABLE IF NOT EXISTS work_ovn_originals (
+                order_key TEXT PRIMARY KEY, day TEXT NOT NULL, codes TEXT NOT NULL, starts INTEGER NOT NULL,
+                minutes INTEGER NOT NULL, total TEXT, mode TEXT, venue TEXT, sessions TEXT, price_split TEXT
+            );
+            CREATE INDEX IF NOT EXISTS work_ovn_signature ON work_ovn_originals(day,codes,starts,minutes);
             CREATE TABLE IF NOT EXISTS work_retime_events (
                 chat INTEGER NOT NULL, message_id INTEGER NOT NULL, posted INTEGER NOT NULL,
                 booking_id INTEGER NOT NULL REFERENCES bookings(id), applied INTEGER NOT NULL DEFAULT 0,
@@ -1005,6 +1059,68 @@ class Ledger:
                 "SELECT 1 FROM sources WHERE chat=? UNION ALL "
                 "SELECT 1 FROM source_topics WHERE chat=? LIMIT 1", (chat_id, chat_id)
             ).fetchone() is not None
+
+    def is_ovn_source(self, chat, topic=None):
+        """A passive OVN topic provides evidence without authorizing order dispatch."""
+        with self._lock:
+            return self.is_source(chat, topic) or self._db.execute(
+                "SELECT 1 FROM ovn_source_topics WHERE chat=? AND topic=?", (chat,topic)
+            ).fetchone() is not None
+
+    def revoke_sp_overnight(self, chat, topic, original_mid, *, verified_original=False):
+        """A direct cancellation withdraws source evidence only, even across redelivery."""
+        if type(original_mid) is not int or original_mid <= 0:
+            return
+        with self._write() as db:
+            if not self.is_ovn_source(chat, topic) or self.is_destination(chat):
+                return
+            if verified_original:
+                # The reply can arrive first. Remember it only if the quoted original
+                # is itself a recognized order; ordinary cancelled chat is not indexed.
+                db.execute("""INSERT INTO sp_ovn_evidence(chat,mid,topic,version,revoked,title)
+                              VALUES(?,?,?,0,1,'') ON CONFLICT(chat,mid) DO NOTHING""",
+                           (chat,original_mid,topic))
+            db.execute("UPDATE sp_ovn_evidence SET revoked=1,day=NULL "
+                       "WHERE chat=? AND mid=? AND topic IS ?", (chat,original_mid,topic))
+
+    def observe_sp_overnight(self, chat, mid, topic, revision, title, order, *, edited=False):
+        """Index a scoped SP original, never reserve, forward or write a booking here."""
+        if type(mid) is not int or mid <= 0 or type(revision) is not int or revision <= 0:
+            return
+        fields = _overnight_match_fields(order) if order is not None else None
+        title = " ".join((title or "").split())
+        if not title or not fields:
+            if not edited:
+                return
+            fields = (None,) * 9  # A retracted or unrecognizable edit supersedes the old original.
+        version = revision * 2 + int(edited)
+        with self._write() as db:
+            if not self.is_ovn_source(chat, topic) or self.is_destination(chat):
+                return
+            prior = db.execute("SELECT version,revoked,topic,day,codes,starts,minutes,total,mode,venue,sessions,price_split "
+                               "FROM sp_ovn_evidence WHERE chat=? AND mid=?", (chat,mid)).fetchone()
+            if prior and (prior["revoked"] or prior["topic"] != topic):
+                return
+            if prior and prior["version"] >= version:
+                if prior["version"] == version and edited and tuple(prior)[3:] != fields:
+                    # Telegram edit timestamps have second precision. Unordered contradictory
+                    # edits from the same second cannot establish an origin.
+                    db.execute("UPDATE sp_ovn_evidence SET day=NULL WHERE chat=? AND mid=?", (chat,mid))
+                return
+            db.execute("INSERT OR REPLACE INTO sp_ovn_evidence VALUES(?,?,?,?,0,?,?,?,?,?,?,?,?,?,?)",
+                       (chat, mid, topic, version, title, *fields))
+
+    def _remember_work_original(self, db, key, order):
+        # A pair can be held before its amount and venue are known. Later confirmation
+        # fills those blanks, while preserving the originally booked date and time.
+        db.execute("""INSERT INTO work_ovn_originals VALUES(?,?,?,?,?,?,?,?,?,?)
+                      ON CONFLICT(order_key) DO UPDATE SET
+                        total=COALESCE(work_ovn_originals.total,excluded.total),
+                        mode=COALESCE(work_ovn_originals.mode,excluded.mode),
+                        venue=COALESCE(work_ovn_originals.venue,excluded.venue),
+                        sessions=COALESCE(work_ovn_originals.sessions,excluded.sessions),
+                        price_split=COALESCE(work_ovn_originals.price_split,excluded.price_split)""",
+                   (key, *_overnight_match_fields(order)))
 
     def set_route(self, code, chat_id):
         with self._write() as db:
@@ -1433,6 +1549,7 @@ class Ledger:
                                             "worker group", order.service, order.base, order.supplement, total),
             )
             db.execute("INSERT INTO ovn_order_members(booking_id,order_key) VALUES(?,?)", (bid, order_key))
+            self._remember_work_original(db, order_key, order)
             db.execute("UPDATE work_ovn_receipts SET booking_id=? WHERE chat=? AND message_id=?", (bid, chat, mid))
             return "recorded"
 
@@ -1523,6 +1640,7 @@ class Ledger:
             local = [ids[code] for code in pair.codes if routes[code] == chat]
             if len(local) == 1:
                 db.execute("UPDATE work_ovn_receipts SET booking_id=? WHERE chat=? AND message_id=?", (local[0],chat,mid))
+            self._remember_work_original(db, key, pair)
             if not header and pair.amounts is None:
                 return "pending"
             return "recorded"
@@ -1854,12 +1972,31 @@ class Ledger:
         # explicit Telegram tag and a later commercial header. The header wins.
         with self._lock:
             rows = self._db.execute(
-                """WITH members AS (
-                   SELECT 0 AS kind, o.order_key AS key, o.agent, '' AS origin, o.service,
+                """WITH candidates AS (
+                       SELECT w.order_key, s.chat, s.title, s.version, s.mid,
+                              count(*) OVER (PARTITION BY s.chat,s.mid) AS work_count
+                       FROM work_ovn_originals w JOIN sp_ovn_evidence s USING(day,codes,starts,minutes)
+                       WHERE w.day=:day
+                       AND (s.total IS NULL OR w.total IS NULL OR s.total=w.total)
+                       AND (s.mode IS NULL OR w.mode IS NULL OR s.mode=w.mode)
+                       AND (s.venue IS NULL OR w.venue IS NULL OR s.venue=w.venue)
+                       AND (s.sessions IS NULL OR w.sessions IS NULL OR s.sessions=w.sessions)
+                       AND (s.price_split IS NULL OR w.price_split IS NULL OR s.price_split=w.price_split)
+                   ), ranked AS (
+                       SELECT *, row_number() OVER
+                           (PARTITION BY order_key ORDER BY version DESC,mid DESC) AS rank
+                       FROM candidates
+                   ), matched AS (
+                       SELECT order_key, max(CASE WHEN rank=1 THEN title END) AS title
+                       FROM ranked GROUP BY order_key
+                       HAVING count(DISTINCT chat)=1 AND max(work_count)=1
+                   ), members AS (
+                   SELECT 0 AS kind, o.order_key AS key, o.agent, t.origin AS origin, o.service,
                           o.base_rm AS base, o.supplement_rm AS supplement, o.total_rm AS total,
                           b.id, b.code, b.starts, b.ends, b.state
                    FROM ovn_orders o JOIN ovn_order_members m USING(order_key)
-                   JOIN bookings b ON b.id=m.booking_id WHERE o.duty_day=:day
+                   JOIN bookings b ON b.id=m.booking_id
+                   LEFT JOIN ovn_booking_tags t ON t.booking_id=b.id WHERE o.duty_day=:day
                    UNION ALL
                    SELECT 1, CAST(b.id AS TEXT), '', t.origin, 'OVN', b.amount, 0, b.amount,
                           b.id, b.code, b.starts, b.ends, b.state
@@ -1873,7 +2010,8 @@ class Ledger:
                    FROM pending_ovn_pair_members p JOIN bookings b ON b.id=p.booking_id
                    WHERE p.duty_day=:day
                    )
-                   SELECT m.*, r.flags FROM members m
+                   SELECT m.*, r.flags, s.title AS matched_title FROM members m
+                   LEFT JOIN matched s ON s.order_key=m.key
                    LEFT JOIN duty_overnight r ON r.day=:day AND r.code=m.code
                    ORDER BY m.kind,m.key,m.id""", {"day": day.isoformat()}
             ).fetchall()
@@ -1893,8 +2031,11 @@ class Ledger:
             if first["kind"] in (1, 2):
                 minutes = (first["ends"] - first["starts"]) // 60
                 service = f"OVN {minutes // 60}H" if minutes % 60 == 0 else f"OVN {minutes}min"
+            agent = first["agent"]
+            if first["kind"] != 1 and (not agent or agent == "未注明"):
+                agent = first["origin"] or first["matched_title"] or agent
             order = OvernightOrder(min(r["starts"] for r in active), max(r["ends"] for r in active),
-                                   first["agent"], first["origin"], tuple(r["code"] for r in active),
+                                   agent, first["origin"] or "", tuple(r["code"] for r in active),
                                    service, *(Decimal(str(first[k])) if first[k] is not None else None
                                               for k in ("base", "supplement", "total")), "、".join(notes),
                                    code_flags=tuple(r["flags"] for r in active))
@@ -2236,6 +2377,53 @@ def source_topic(message):
         return message["message_thread_id"]
     # General has topic ID 1. A regular reply can have a thread ID of its own.
     return 1 if message["chat"].get("is_forum") else None
+
+
+def _sp_source_title(title):
+    title = " ".join(title.split())
+    label = title.strip(" 🌈\ufe0f") or title
+    return "PG（Party Girls）" if label.casefold() == "party girls" else label
+
+
+def _sp_original(message):
+    if not message.get("sender_chat"):
+        return _direct_worker_author(message, allow_quote=True)
+    # Telegram's anonymous group admins post as the group itself. A linked
+    # channel posting into the group is a different source.
+    return (message["sender_chat"].get("id") == message["chat"]["id"]
+            and not any(message.get(k) for k in ("via_bot", "sender_business_bot", "is_automatic_forward", "external_reply"))
+            and not any(k.startswith("forward_") for k in message))
+
+
+def _sp_overnight_order(message, text):
+    if not text or text.startswith("/") or _NONBOOKING.search(text):
+        return None
+    if message.get("caption") and not message.get("text"):
+        # The pair parser verifies mention offsets against the caption.
+        message = dict(message, text=message["caption"], entities=message.get("caption_entities") or [])
+    posted = datetime.fromtimestamp(message["date"], MYT)
+    try:
+        compact = parse_compact_overnight(text, posted)
+        if compact:
+            return compact
+        lines = _work_overnight_lines(text)
+        if lines:
+            return parse_work_overnight(lines, posted)
+        pair = parse_work_pair(message)
+        if pair:
+            return pair
+        canonical = parse_order(text, posted, allow_past=True)
+        if canonical and canonical.overnight and canonical.minutes:
+            return canonical
+    except OrderError:
+        # The normal SP dispatcher owns booking validation and feedback.
+        return None
+
+
+def _passive_sp_order(message, text):
+    # These valid SP originals are matched to work-group orders, while the
+    # existing translator/forwarder still receives them in its normal handler.
+    return _sp_original(message) and isinstance(_sp_overnight_order(message, text), (WorkOvernight, WorkPair))
 
 
 HELP = (
@@ -2915,9 +3103,37 @@ class BookingBot:
             self.reply(message, f"{booking.code} 续时已登记 · {interval(booking)}。{note}")
         return True
 
+    def observe_sp_overnight(self, message, *, edited=False):
+        if not self.owner or not group(message) or not _sp_original(message):
+            return
+        text = (message.get("text") or message.get("caption") or "").strip()
+        edited = edited or bool(message.get("edit_date"))
+        cancelled = not edited and text.lower() in ("cc", "取消") and bool(message.get("reply_to_message"))
+        if not edited and not cancelled and not re.search(r"\b(?:ovn|overnight|oc|outcall)\b", text, _FLAGS):
+            return
+        chat = message["chat"]
+        topic = source_topic(message)
+        if not self.db.is_ovn_source(chat["id"], topic) or not message.get("date"):
+            return
+        if cancelled:
+            original = message["reply_to_message"]
+            mid = original.get("message_id")
+            if (original.get("chat", {}).get("id") == chat["id"] and source_topic(original) == topic
+                    and type(mid) is int and 0 < mid < message["message_id"] and _sp_original(original)):
+                body = (original.get("text") or original.get("caption") or "").strip()
+                verified = bool(original.get("date") and _sp_overnight_order(original, body))
+                self.db.revoke_sp_overnight(chat["id"], topic, mid, verified_original=verified)
+            return
+        order = _sp_overnight_order(message, text)
+        if order or edited:
+            self.db.observe_sp_overnight(chat["id"], message["message_id"], topic,
+                                         message.get("edit_date") or message["date"],
+                                         _sp_source_title(chat.get("title") or ""), order, edited=edited)
+
     def observe_work_order(self, message, *, edited=False):
         if not self.owner or not group(message):
             return False
+        self.observe_sp_overnight(message, edited=edited)
         chat, mid = message["chat"]["id"], message["message_id"]
         text = (message.get("text") or "").strip()
         if text.lower() in ("cc", "取消"):
@@ -3097,6 +3313,8 @@ class BookingBot:
         try:
             order = parse_order(text, sent, allow_past=manual)
         except OrderError as error:
+            if not manual and _passive_sp_order(message, text):
+                return
             self.reply(message, str(error))
             return
         if order is None:
@@ -3108,7 +3326,7 @@ class BookingBot:
             return
         result = self.db.reserve(source, mid, order.code, order.start, order.minutes, order.amount,
                                  topic=source_topic(message), overnight=order.overnight,
-                                 origin=message["chat"].get("title") or "")
+                                 origin=_sp_source_title(message["chat"].get("title") or ""))
         booking = result.booking
         if result.status == "matched":
             self.reply(message, f"这笔预约已登记 #{booking.id} · {booking.code} · {interval(booking)}。")
@@ -3274,6 +3492,8 @@ def install(bot, owner_id=None):
         except OrderError:
             # Ordinary chat like "meet 5pm tomorrow" belongs to the translator.
             # A malformed order headed by a registered code can be corrected in SP.
+            if _passive_sp_order(data, text):
+                return False
             target = db.get_route(text.split(None, 1)[0])
             return target is not None and target != chat["id"]
 
