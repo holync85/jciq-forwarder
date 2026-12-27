@@ -27,8 +27,8 @@ class TestWorkerList(unittest.TestCase):
         text = self.query()
         self.assertEqual(text.splitlines(), [
             '🇹🇭 222',
-            '次日 00:15–01:00  booking',
-            '次日 01:00–03:00  free',
+            '次日 12.15am–1am  booking',
+            '次日 1am–3am  free',
         ])
         self.assertTrue(self.host.dispatch('/LIST 222', chat=fixture.DESK, topic=8))
         sent = self.wire.call_args.args[1]
@@ -60,17 +60,17 @@ class TestWorkerList(unittest.TestCase):
         text = self.query()
         self.assertEqual(text.splitlines(), [
             '🇹🇭 222',
-            '21:10–22:35  free',
-            '22:35–22:54  booking',
-            '22:54–23:00  Ovn standby',
-            '23:00–次日 07:00  booking (OVN)',
+            '9.10pm–10.35pm  free',
+            '10.35pm–10.54pm  booking',
+            '10.54pm–11pm  Ovn standby',
+            '11pm–次日 7am  booking (OVN)',
         ])
         for value in ['9876', 'PRIVATE-SOURCE', 'RM']:
             self.assertNotIn(value, text)
         self.db.cancel(edge)
         self.db.cancel(result.booking.id)
         self.assertEqual([kind for kind, *_ in self.schedule().slots], ['overnight', 'free'])
-        self.assertIn('21:10–次日 03:00  free', self.query())
+        self.assertIn('9.10pm–次日 3am  free', self.query())
 
     def test_signed_off_worker_retains_actual_reservations(self):
         self.roster({'222': ('🇹🇭', True)}, starts={'222': self.at(14)})
@@ -82,7 +82,7 @@ class TestWorkerList(unittest.TestCase):
         self.assertEqual(report.slots[0][2], report.ended_at)
         text = self.query()
         self.assertEqual(text.splitlines(), [
-            '🇹🇭 222', '已放工', '次日 00:15–01:00  booking',
+            '🇹🇭 222', '已放工', '次日 12.15am–1am  booking',
         ])
 
     def test_screenshot_remaining_slots_at_message_time_and_exact_boundaries(self):
@@ -92,23 +92,36 @@ class TestWorkerList(unittest.TestCase):
         # The processing clock is 00:15 the next morning. Use the original command time.
         telegram.datetime.now.return_value = self.at(21, 10, 59)
         self.assertEqual(self.query().splitlines(), [
-            '🇹🇭 222', '21:10–22:45  free', '22:45–23:00  Ovn standby',
-            '23:00–次日 07:00  booking (OVN)',
+            '🇹🇭 222', '9.10pm–10.45pm  free', '10.45pm–11pm  Ovn standby',
+            '11pm–次日 7am  booking (OVN)',
         ])
         telegram.datetime.now.return_value = self.at(22, 45)
         self.assertEqual(self.query().splitlines()[1:], [
-            '22:45–23:00  Ovn standby', '23:00–次日 07:00  booking (OVN)',
+            '10.45pm–11pm  Ovn standby', '11pm–次日 7am  booking (OVN)',
         ])
         telegram.datetime.now.return_value = self.at(23)
-        self.assertEqual(self.query().splitlines()[1:], ['23:00–次日 07:00  booking (OVN)'])
+        self.assertEqual(self.query().splitlines()[1:], ['11pm–次日 7am  booking (OVN)'])
 
     def test_roster_flags_header_and_future_shift(self):
         self.roster({'222': ('🇲🇾🇹🇭', True)}, starts={'222': self.at(14)})
         telegram.datetime.now.return_value = self.at(13)
-        self.assertEqual(self.query().splitlines(), ['🇲🇾🇹🇭 222', '14:00–次日 03:00  free'])
+        self.assertEqual(self.query().splitlines(), ['🇲🇾🇹🇭 222', '2pm–次日 3am  free'])
         self.db.set_duty(fixture.DAY, ['X1'])
         self.db.set_route('X1', fixture.ROOM)
         self.assertEqual(self.query('/list X1').splitlines()[0], 'X1')
+
+    def test_noon_midnight_and_precise_times(self):
+        self.roster({'222': ('🇹🇭', True)})
+        self.book('222', self.at(12), 720, 1)
+        self.book('222', self.at(24, 5, 7), 30, 2)
+        telegram.datetime.now.return_value = self.at(11, 5)
+        self.assertEqual(self.query().splitlines()[1:], [
+            '11.05am–12pm  free',
+            '12pm–次日 12am  booking',
+            '次日 12am–12.05.07am  free',
+            '次日 12.05.07am–12.35.07am  booking',
+            '次日 12.35.07am–3am  free',
+        ])
 
     def test_lookup_states_and_usage(self):
         self.assertIn('/list 222', self.query('/list'))
