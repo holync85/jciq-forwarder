@@ -599,18 +599,20 @@ def _booking(row):
     )
 
 
-def _schedule_bookings(rows):
-    """Show overlapping reservations once, preserving OVN labels and distinct adjacent jobs."""
+def _schedule_occupied(bookings, pauses):
+    """Prioritize actual appointments over pauses, keeping adjacent jobs distinct."""
     events = []
-    for row in rows:
-        for stamp, change in ((row["starts"], 1), (row["ends"], -1)):
-            events.append((stamp, change, row["overnight"]))
-    active = overnight = 0
+    for row in bookings:
+        kind = "overnight" if row["overnight"] else "booked"
+        events.extend(((row["starts"], 1, kind), (row["ends"], -1, kind)))
+    for start, end in pauses:
+        if start < end:
+            events.extend(((start, 1, "pause"), (end, -1, "pause")))
+    counts = dict.fromkeys(("overnight", "booked", "pause"), 0)
     active_from = kind = None
-    for stamp, change, is_overnight in sorted(events):
-        active += change
-        overnight += change * is_overnight
-        next_kind = "overnight" if overnight else "booked" if active else None
+    for stamp, change, label in sorted(events):
+        counts[label] += change
+        next_kind = next((name for name, count in counts.items() if count), None)
         if next_kind != kind:
             if kind and active_from < stamp:
                 yield kind, active_from, stamp
@@ -640,6 +642,10 @@ class Ledger:
             CREATE TABLE IF NOT EXISTS duty_windows (
                 day TEXT NOT NULL, code TEXT NOT NULL, starts INTEGER NOT NULL,
                 ends INTEGER NOT NULL CHECK(ends > starts), PRIMARY KEY(day, code)
+            );
+            CREATE TABLE IF NOT EXISTS staff_pauses (
+                code TEXT NOT NULL, starts INTEGER NOT NULL, ends INTEGER NOT NULL CHECK(ends > starts),
+                PRIMARY KEY(code,starts)
             );
             CREATE TABLE IF NOT EXISTS duty_shift_ends (
                 day TEXT NOT NULL, code TEXT NOT NULL, ended_at INTEGER NOT NULL,
@@ -811,6 +817,19 @@ class Ledger:
             return db.execute(
                 "DELETE FROM routes WHERE code=?", (_code(code),)
             ).rowcount == 1
+
+    def set_staff_pause(self, code, start, end):
+        """Set a one-off pause for an existing worker, independent of daily roster imports."""
+        code, begin, finish = _code(code), _timestamp(start), _timestamp(end)
+        if finish <= begin:
+            raise ValueError("恢复接单时间须晚于暂停时间")
+        with self._write() as db:
+            if self.get_route(code) is None:
+                raise ValueError("未绑定的工作编号")
+            db.execute(
+                "INSERT INTO staff_pauses(code,starts,ends) VALUES (?,?,?) "
+                "ON CONFLICT(code,starts) DO UPDATE SET ends=excluded.ends", (code, begin, finish),
+            )
 
     def end_work_shift(self, chat_id, source_timestamp, code=None) -> str | None:
         """End the bound worker's duty on the business day of the original post."""
@@ -1319,6 +1338,10 @@ class Ledger:
                     WHERE (w.code IS NULL OR (w.starts <= segments.starts AND w.ends >= segments.ends))
                     AND (s.ended_at IS NULL OR segments.ends <= s.ended_at)
                     AND NOT EXISTS (
+                        SELECT 1 FROM staff_pauses p WHERE p.code=duty_members.code
+                          AND p.starts<segments.ends AND p.ends>segments.starts
+                    )
+                    AND NOT EXISTS (
                         SELECT 1 FROM bookings
                         WHERE bookings.code = duty_members.code AND {OVERLAPS_BOOKING}
                     )
@@ -1354,6 +1377,9 @@ class Ledger:
                     ), events(stamp) AS (
                         SELECT w.starts FROM duty_windows w JOIN staff USING (code)
                         WHERE w.day=:day AND w.starts>:now AND w.starts<:close
+                        UNION ALL
+                        SELECT p.ends FROM staff_pauses p JOIN staff USING (code)
+                        WHERE p.ends>:now AND p.ends<:close
                         UNION ALL
                         SELECT b.ends FROM bookings b JOIN staff USING (code)
                         WHERE b.state IN {OCCUPIED} AND b.ends>:now AND b.ends<:close
@@ -1398,6 +1424,10 @@ class Ledger:
                     AND b.ends>? AND b.starts<? ORDER BY b.starts,b.id""",
                 (key, opening, closing + OVERNIGHT_LEAD_SECONDS),
             ).fetchall()
+            pauses = self._db.execute(
+                "SELECT starts,ends FROM staff_pauses WHERE code=? AND ends>? AND starts<?",
+                (key, opening, closing),
+            ).fetchall()
 
         status = "ok"
         if shift["roster"] is None:
@@ -1425,7 +1455,8 @@ class Ledger:
             if free_end < end:
                 slots.append(("buffer", free_end, end))
 
-        for kind, starts, ends in _schedule_bookings(bookings):
+        visible_pauses = ((max(p["starts"], cursor), min(p["ends"], shift_end)) for p in pauses)
+        for kind, starts, ends in _schedule_occupied(bookings, visible_pauses):
             add_gap(cursor, min(starts, shift_end))
             if starts < closing:
                 slots.append((kind, starts, ends))
@@ -1508,6 +1539,12 @@ class Ledger:
                         FROM duty_members m LEFT JOIN duty_overnight o USING (day,code)
                         LEFT JOIN duty_shift_ends s USING (day,code)
                         WHERE m.day=? AND (s.ended_at IS NULL OR s.ended_at>=?)
+                    ), busy AS (
+                        SELECT b.code,b.starts,b.ends FROM bookings b JOIN roster r USING (code)
+                        WHERE b.state IN {OCCUPIED} AND b.ends>r.first AND b.starts<r.closing+?
+                        UNION ALL
+                        SELECT p.code,p.starts,p.ends FROM staff_pauses p JOIN roster r USING (code)
+                        WHERE p.ends>r.first AND p.starts<r.closing+?
                     )
                     SELECT NULL AS code, NULL AS flags, NULL AS first, NULL AS closing, NULL AS ended_at,
                            NULL AS starts, NULL AS ends
@@ -1515,11 +1552,10 @@ class Ledger:
                        OR EXISTS (SELECT 1 FROM roster WHERE flags IS NULL)
                     UNION ALL
                     SELECT r.code, r.flags, r.first, r.closing, r.ended_at, b.starts, b.ends
-                    FROM roster r LEFT JOIN bookings b ON b.code=r.code
-                      AND b.state IN {OCCUPIED} AND b.ends>r.first AND b.starts<r.closing+?
+                    FROM roster r LEFT JOIN busy b ON b.code=r.code
                     WHERE r.eligible=1 AND r.first<r.closing
                     ORDER BY code, starts""",
-                (first, _timestamp(hotel_close), day.isoformat(), first + duration, day.isoformat(), duration),
+                (first, _timestamp(hotel_close), day.isoformat(), first + duration, duration, duration, day.isoformat()),
             ).fetchall()
         if rows and rows[0]["code"] is None:
             return None
@@ -2108,7 +2144,8 @@ class BookingBot:
         elif schedule.status == "off_duty":
             page += "\n当天未排班。"
 
-        labels = {"free": "有空", "booked": "有预约", "overnight": "有预约（OVN）", "buffer": "OVN 前预留"}
+        labels = {"free": "有空", "booked": "有预约", "overnight": "有预约（OVN）", "buffer": "OVN 前预留",
+                  "pause": "暂停接单"}
         lines = []
         for kind, start, end in schedule.slots:
             begin = datetime.fromtimestamp(start, MYT)
