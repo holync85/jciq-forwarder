@@ -466,6 +466,11 @@ def parse_work_pair(message):
 
 
 def _pair_mentions_only(message):
+    lines = [s.strip() for s in _mention_text(message).splitlines() if s.strip()]
+    return len(lines) >= 5 and all(re.fullmatch(r"(?:@[A-Za-z0-9_]+[\s,，]*)+", s) for s in lines[5:])
+
+
+def _mention_text(message):
     # Telegram offsets are UTF-16 code units. Accept display names only where Telegram
     # actually marked a mention, never as an agent, guest or a booking instruction.
     raw = message["text"].encode("utf-16-le")
@@ -473,8 +478,29 @@ def _pair_mentions_only(message):
         if entity.get("type") in ("mention", "text_mention"):
             a, b = entity["offset"] * 2, (entity["offset"] + entity["length"]) * 2
             raw = raw[:a] + "@mention".encode("utf-16-le") + raw[b:]
-    lines = [s.strip() for s in raw.decode("utf-16-le").splitlines() if s.strip()]
-    return len(lines) >= 5 and all(re.fullmatch(r"(?:@[A-Za-z0-9_]+[\s,，]*)+", s) for s in lines[5:])
+    return raw.decode("utf-16-le")
+
+
+_RETIME_ACTION = (r"(?:change(?:d)?|move(?:d)?|reschedule(?:d)?)(?:\s+(?:time|arrival))?(?:\s+to)?\s+"
+                  r"|(?:预约|預約)?(?:时间|時間)?(?:改到|改成|改为|改為|改时间到?|改時間到?|延到|延至|推迟到|推遲到)\s*")
+_RETIME_REACH = r"(?:reach|arrive|到|到场|到場|到达|到達|送到)"
+_RETIME_DAY = r"(?:(?P<next_day>次日)\s*)?(?:凌晨(?=\s*[0-9:.]+\s*am)\s*)?"
+_RETIME_CHANGE = re.compile(rf"(?:{_RETIME_ACTION}){_RETIME_DAY}{_RESUME_CLOCK}(?:\s*(?:{_RETIME_REACH}|开始|開始))?", _FLAGS)
+_RETIME_ARRIVAL = re.compile(rf"{_RETIME_DAY}{_RESUME_CLOCK}\s*{_RETIME_REACH}", _FLAGS)
+
+
+def _retime_clock(message):
+    text = message.get("text") or ""
+    if not text or len(text) > 400:
+        return None
+    text = _mention_text(message).strip().rstrip(".!。！").strip()
+    text = re.sub(r"^(?:@[A-Za-z0-9_]+[\s,，]+)+", "", text)
+    match = _RETIME_CHANGE.fullmatch(text) or _RETIME_ARRIVAL.fullmatch(text)
+    if match:
+        day = duty_day(datetime.fromtimestamp(message["date"], MYT))
+        instant = _resume_clock(match["clock"], day)
+        if instant and instant.hour != 3 and (not match["next_day"] or instant.date() > day):
+            return instant.time()
 
 
 # Read a morning duty message from the configured group.
@@ -913,6 +939,12 @@ class Ledger:
             CREATE TABLE IF NOT EXISTS work_cancel_events (
                 chat INTEGER NOT NULL, message_id INTEGER NOT NULL, PRIMARY KEY(chat, message_id)
             );
+            CREATE TABLE IF NOT EXISTS work_retime_events (
+                chat INTEGER NOT NULL, message_id INTEGER NOT NULL, posted INTEGER NOT NULL,
+                booking_id INTEGER NOT NULL REFERENCES bookings(id), applied INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(chat,message_id)
+            );
+            CREATE INDEX IF NOT EXISTS retime_by_booking ON work_retime_events(booking_id,posted);
             CREATE INDEX IF NOT EXISTS work_delivery_message ON bookings(target_chat,target_message) WHERE target_message IS NOT NULL;
             CREATE INDEX IF NOT EXISTS ovn_tags_by_day ON ovn_booking_tags(duty_day);
             CREATE INDEX IF NOT EXISTS appointments_by_code
@@ -1966,6 +1998,68 @@ class Ledger:
                 (booking_id,),
             ).rowcount == 1
 
+    def _work_reply_booking(self, db, chat, mid, *, include_retimes=False):
+        rows = db.execute(
+            f"""SELECT b.*, {IS_OVERNIGHT_BOOKING} AS overnight FROM bookings b WHERE b.id IN (
+                SELECT id FROM bookings WHERE target_chat=:chat AND target_message=:mid
+                UNION SELECT id FROM bookings WHERE source_chat=:chat AND source_message=:mid AND target_chat=:chat
+                UNION SELECT booking_id FROM work_ovn_receipts WHERE chat=:chat AND message_id=:mid
+                UNION SELECT booking_id FROM work_retime_events WHERE :include_retimes AND chat=:chat AND message_id=:mid
+            ) LIMIT 2""", {"chat": chat, "mid": mid, "include_retimes": include_retimes}).fetchall()
+        if len(rows) == 1 and rows[0]["target_chat"] == chat and self.get_route(rows[0]["code"]) == chat:
+            return rows[0]
+
+    def reschedule_work_reply(self, chat, mid, original_mid, clock_time, posted):
+        """Move the original appointment and its active co-booked workers in one transaction."""
+        if not (type(original_mid) is int and type(mid) is int and 0 < original_mid < mid
+                and type(posted) is int and (clock_time.hour >= 11 or clock_time.hour < 3)):
+            return Result("unmatched")
+        with self._write() as db:
+            anchor = self._work_reply_booking(db, chat, original_mid, include_retimes=True)
+            if anchor is None:
+                return Result("unmatched")
+            if not db.execute(
+                    "INSERT OR IGNORE INTO work_retime_events(chat,message_id,posted,booking_id) VALUES(?,?,?,?)",
+                    (chat, mid, posted, anchor["id"])).rowcount:
+                return Result("duplicate")
+            if anchor["state"] != "sent" or anchor["ends"] <= posted:
+                return Result("inactive")
+            members = db.execute(
+                f"""WITH members AS (
+                        SELECT booking_id,order_key FROM ovn_order_members
+                        UNION SELECT booking_id,order_key FROM pending_ovn_pair_members
+                    )
+                    SELECT b.*, {IS_OVERNIGHT_BOOKING} AS overnight FROM bookings b
+                    WHERE b.state IN {OCCUPIED} AND b.id IN (
+                        SELECT related.booking_id FROM members original JOIN members related USING(order_key)
+                        WHERE original.booking_id=?)""", (anchor["id"],)).fetchall() or [anchor]
+            day = duty_day(datetime.fromtimestamp(anchor["starts"], MYT))
+            start = _timestamp(datetime.combine(day + timedelta(days=clock_time.hour < 3), clock_time, MYT))
+            if start + 60 <= posted:
+                return Result("past")
+            for row in members:
+                if (row["state"] != "sent" or self.get_route(row["code"]) != row["target_chat"]
+                        or row["starts"] != anchor["starts"]):
+                    return Result("unmatched_group")
+                if db.execute(
+                        """SELECT 1 FROM work_retime_events WHERE booking_id=? AND applied=1
+                           AND (posted>? OR (posted=? AND chat=? AND message_id>?)) LIMIT 1""",
+                        (row["id"], posted, posted, chat, mid)).fetchone():
+                    return Result("stale")
+                end = start + (row["ends"] - row["starts"])
+                hold = start - (OVERNIGHT_LEAD_SECONDS if row["overnight"] else 0)
+                if start != row["starts"] and db.execute(
+                        f"""SELECT 1 FROM bookings b WHERE b.code=:code AND b.id!=:id AND b.state IN {OCCUPIED}
+                            AND b.ends>:hold AND (b.starts<:end OR (b.starts<:lead AND {IS_OVERNIGHT_BOOKING}))
+                            UNION ALL SELECT 1 FROM work_unavailable WHERE code=:code AND starts<:end AND ends>:hold
+                            LIMIT 1""", {"code": row["code"], "id": row["id"], "hold": hold,
+                                         "end": end, "lead": end + OVERNIGHT_LEAD_SECONDS}).fetchone():
+                    return Result("conflict")
+            db.executemany("UPDATE bookings SET starts=?, ends=ends-starts+? WHERE id=?",
+                           [(start, start, row["id"]) for row in members])
+            db.execute("UPDATE work_retime_events SET applied=1 WHERE chat=? AND message_id=?", (chat, mid))
+            return Result("rescheduled", self.get(anchor["id"]))
+
     def cancel_work_reply(self, chat, command_mid, original_mid):
         """Cancel exactly one currently routed member, based only on native message provenance."""
         if (type(command_mid) is not int or command_mid <= 0 or type(original_mid) is not int
@@ -1992,17 +2086,8 @@ class Ledger:
             )
             if trip.rowcount:
                 return Result("cancelled_outcall")
-            anchors = db.execute(
-                """SELECT * FROM bookings WHERE id IN (
-                    SELECT id FROM bookings WHERE target_chat=? AND target_message=?
-                    UNION SELECT id FROM bookings WHERE source_chat=? AND source_message=? AND target_chat=source_chat
-                    UNION SELECT booking_id FROM work_ovn_receipts WHERE chat=? AND message_id=?
-                ) LIMIT 2""", (chat, original_mid, chat, original_mid, chat, original_mid),
-            ).fetchall()
-            if len(anchors) != 1:
-                return Result("unmatched")
-            booking = _booking(anchors[0])
-            if booking.target_chat != chat or self.get_route(booking.code) != chat:
+            booking = _booking(self._work_reply_booking(db, chat, original_mid))
+            if booking is None:
                 return Result("unmatched")
             changed = db.execute(f"UPDATE bookings SET state='cancelled' WHERE id=? AND state IN {OCCUPIED}",
                                  (booking.id,)).rowcount
@@ -2839,6 +2924,24 @@ class BookingBot:
             if not edited and not message.get("edit_date"):
                 self.cancel_work_order(message)
             return True
+        target = message.get("reply_to_message") or {}
+        if (target.get("chat", {}).get("id") == chat and message.get("date")
+                and not edited and not message.get("edit_date") and _direct_worker_author(message, allow_quote=True)
+                and not target.get("is_automatic_forward") and not any(k.startswith("forward_") for k in target)
+                and self.db.is_destination(chat)):
+            clock = _retime_clock(message)
+            if clock is not None:
+                result = self.db.reschedule_work_reply(chat, mid, target.get("message_id"), clock, message["date"])
+                if result.status == "rescheduled":
+                    booking = result.booking
+                    slot = _slot_range(booking.start, booking.end, duty_day(booking.start))
+                    self.reply(message, f"已改时 · {booking.code} · {slot}")
+                elif result.status == "conflict":
+                    self.reply(message, "改时后与预约、OVN 预留或工作群已登记的占用时段冲突，原预约时间保留。")
+                elif result.status in {"past", "inactive", "unmatched_group"}:
+                    self.reply(message, "这笔预约无法移到该时段，请核对原预约状态和新时间。")
+                if result.status != "unmatched":
+                    return True
         if _direct_worker_author(message) and message.get("date"):
             resume = parse_work_resume(text, message["date"])
             if resume:
