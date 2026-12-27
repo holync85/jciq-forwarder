@@ -228,6 +228,81 @@ class WorkOvernight:
     supplement: int
 
 
+_COMPACT_DAY = re.compile(r"(\d{1,2})/(\d{1,2})(?:/(\d{4}))?(?:\s*\([A-Za-z]+\))?")
+_COMPACT_TIME = r"(?P<clock>\d{1,2}(?:[.:]\d{2})?\s*[ap]m|\d{1,2}:\d{2})"
+_COMPACT_HOURS = r"(?P<hours>[1-9]\d?)\s*(?:hours?|hrs?|h)"
+_COMPACT_MODE = r"(?P<mode>ic|incall|oc|outcall)"
+_COMPACT_OVN = r"(?:ovn|overnight)"
+_COMPACT_AMOUNT = rf"(?:rm\s*)?{_RM}"
+_COMPACT_PRICE = re.compile(rf"{_COMPACT_AMOUNT}\s*\+\s*{_COMPACT_AMOUNT}\s*=\s*{_COMPACT_AMOUNT}", _FLAGS)
+_COMPACT_SINGLE = [
+    re.compile(rf"(?P<code>{_CODE})\s+{body}\s+(?:rm\s*)?(?P<price>\d{{1,9}})", _FLAGS)
+    for body in (rf"{_COMPACT_OVN}\s+{_COMPACT_HOURS}\s+{_COMPACT_TIME}",
+                 rf"{_COMPACT_TIME}\s+{_COMPACT_HOURS}\s+(?:{_COMPACT_MODE}\s+)?{_COMPACT_OVN}")
+]
+_COMPACT_ARRIVAL = re.compile(
+    rf"(?P<code>{_CODE})\s+{_COMPACT_HOURS}\s+(?:oc|outcall)\s+{_COMPACT_TIME}\s*(?:到|到达|到達|reach)", _FLAGS)
+
+
+def parse_compact_overnight(text, posted):
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines or _NONBOOKING.search(text):
+        return None
+    heading = _COMPACT_DAY.fullmatch(lines[0])
+    if heading:
+        lines = lines[1:]
+    supplement = 0
+    mode = venue = ""
+    if len(lines) == 1:
+        match = next((m for pattern in _COMPACT_SINGLE if (m := pattern.fullmatch(lines[0]))), None)
+        if not match:
+            return None
+        base = int(match["price"])
+        kind = (match.groupdict().get("mode") or "").lower()
+        mode = {"ic": "Incall", "incall": "Incall", "oc": "Outcall", "outcall": "Outcall"}.get(kind, "")
+    elif len(lines) == 3:
+        match = _COMPACT_ARRIVAL.fullmatch(lines[0])
+        venue = lines[2]
+        if (not match or int(match["hours"]) not in (8, 12) or len(venue) > 240
+                or not re.search(r"[^\W\d_]", venue) or re.search(r"[@/#:：]", venue)
+                or re.fullmatch(r"(?:cc|ok|in|out|off|hold|wait|tbd|tbc|cash|司机收|放工|等下|待补)[.!。！]*", venue, _FLAGS)):
+            return None
+        price = _COMPACT_PRICE.fullmatch(lines[1])
+        if not price:
+            return None
+        base, supplement, total = (int(v.replace(",", "")) for v in price.groups())
+        if base + supplement != total:
+            raise OrderError("这条过夜单的金额分项与合计不一致，请核对原单。")
+        mode = "Outcall"
+    else:
+        return None
+    day = duty_day(posted)
+    if heading:
+        d, m, y = heading.groups()
+        # A short date around New Year can belong to the adjacent calendar year.
+        year = int(y) if y else day.year + (day.month == 12 and int(m) == 1) - (day.month == 1 and int(m) == 12)
+        try:
+            day = date(year, int(m), int(d))
+        except ValueError as error:
+            raise OrderError(_WORK_HINT) from error
+    try:
+        start = _hotel_clock(match["clock"], day)
+    except MorningFormatError as error:
+        raise OrderError(_WORK_HINT) from error
+    hours = int(match["hours"])
+    if 3 <= start.hour < 11 or hours > 24 or not base:
+        raise OrderError(_WORK_HINT)
+    if start.hour < 3:
+        start += timedelta(days=1)
+    end = start + timedelta(hours=hours)
+    if len(lines) == 3 and start.date() == end.date() and start.hour >= 3:
+        return None  # An unlabelled daytime outcall is not an overnight.
+    if end <= posted:
+        raise OrderError("这个过夜时段已结束。请核对营业日与时间。")
+    service = (mode + " " if mode else "") + f"OVN {hours}H" + ("；" + venue if venue else "")
+    return WorkOvernight(match["code"].upper(), "未注明", start, hours * 60, service, base, supplement)
+
+
 def _direct_worker_author(message, *, allow_quote=False):
     sender = message.get("from") or {}
     return (type(sender.get("id")) is int and sender["id"] > 0 and not sender.get("is_bot")
@@ -2741,10 +2816,20 @@ class BookingBot:
                 self.db.record_work_resume(chat, mid, message["date"], message.get("edit_date", message["date"]),
                                            until, reply_mid=reply_mid, short=short)
                 return True
-        if edited:
-            if self.db.has_work_confirmation(chat, mid):
-                self.reply(message, "这笔已登记。编辑消息不会改动预约，如需更改或取消请联系负责人。")
+        if edited and self.db.has_work_confirmation(chat, mid):
+            self.reply(message, "这笔已登记。编辑消息不会改动预约，如需更改或取消请联系负责人。")
+            return True
+        if (_direct_worker_author(message) and self.db.is_destination(chat)
+                and re.search(r"\b(?:ovn|overnight|oc|outcall)\b", text, _FLAGS)):
+            try:
+                compact = parse_compact_overnight(text, datetime.fromtimestamp(message["date"], MYT))
+            except OrderError as error:
+                self.reply(message, str(error))
                 return True
+            if compact:
+                self.record_work_overnight(message, compact)
+                return True
+        if edited:
             return False
         if self.observe_outcall(message, text):
             return True
@@ -2800,7 +2885,6 @@ class BookingBot:
 
     def observe_work_overnight(self, message):
         chat = message["chat"]["id"]
-        mid = message["message_id"]
         lines = _work_confirmation_lines(message)
         if lines is None:
             return
@@ -2810,10 +2894,15 @@ class BookingBot:
             return
         try:
             order = parse_work_overnight(lines, datetime.fromtimestamp(message["date"], MYT))
-            result = self.db.record_work_overnight(chat, mid, order)
         except OrderError as error:
             self.reply(message, str(error))
             return
+        self.record_work_overnight(message, order)
+
+    def record_work_overnight(self, message, order):
+        result = self.db.record_work_overnight(message["chat"]["id"], message["message_id"], order)
+        if result == "wrong_group":
+            self.reply(message, "这条过夜单的编号与本工作群绑定不符，未登记。请核对编号或工作群。")
         if result == "conflict":
             self.reply(message, f"{order.code} 的这个时段已有预约，本条未新增。请负责人核对原单。")
 
