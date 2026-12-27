@@ -133,7 +133,9 @@ class WorkOutcallTest(unittest.TestCase):
         self.addCleanup(self.db.close)
         for cmd in ('/now', '/times 6pm', '/ovn'):
             self.assertNotIn('977', self.query(cmd, at(18, 1)), cmd)
-        self.assertIn('17:30  已出发', self.query('/list 977', at(18, 1)))
+        pending = self.query('/list 977', at(18, 1))
+        self.assertIn('外出途中，等待确认开单时间', pending)
+        self.assertNotIn('17:30', pending)
         self.assertEqual(self.db.upcoming('977', at(17)), [])
         self.post('In1.3', 14, at(18, 12, 37), **{'from': {'id': 92}})
         self.post('in', 15, at(18, 21))
@@ -144,8 +146,8 @@ class WorkOutcallTest(unittest.TestCase):
             self.assertEqual(self.query(cmd, at(18, 21)).splitlines()[1:],
                              ['🇹🇭 222', '🇹🇭 977👉8:12pm'])
         schedule = self.query('/list 977', at(18, 21))
-        self.assertIn('17:30–18:12  外出途中', schedule)
-        self.assertIn('18:12–20:12  有预约', schedule)
+        self.assertNotIn('外出途中', schedule)
+        self.assertIn('18:21–20:12  booking', schedule)
         self.assertEqual(self.query('/now', at(20, 12)), 'Now\n🇹🇭 222/977')
         self.post('取消', 16, at(18, 25), reply_to_message=native(14, 'In1.3', ROOM, at(18, 12, 37)))
         self.assertEqual(self.query('/now', at(18, 25)), 'Now\n🇹🇭 222/977')
