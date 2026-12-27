@@ -97,6 +97,51 @@ class TestOvernightBook(unittest.TestCase):
         self.private(VIEWER)
         self.assertIn('暂无已登记过夜订单', self.wire.call_args.args[1]['text'])
 
+    def test_book_and_copy_show_each_members_flag_from_the_order_duty_day(self):
+        for offset, flags in [
+            (0, {'A2': '🇹🇭', 'A1': '🇲🇾🇹🇭', 'B1': '🇲🇾'}),
+            (1, dict.fromkeys(['A2', 'A1', 'B1', 'C1'], '🇮🇩')),
+        ]:
+            day = DAY + timedelta(days=offset)
+            opens = datetime.combine(day, datetime.min.time(), tzinfo=booking.MYT) + timedelta(hours=11)
+            self.db.import_duty(day, list(flags), 100 + offset, 1, 100 + offset,
+                                windows=dict.fromkeys(flags, (opens, opens + timedelta(hours=16))),
+                                overnight={code: (flag, True) for code, flag in flags.items()})
+
+        self.grouped_order()
+        self.db.reserve(DESK, 31, 'B1', CLOCK, 480, '10', overnight=True, origin='Desk')
+        self.db.reserve(DESK, 32, 'C1', CLOCK + timedelta(minutes=1), 480, '20',
+                        overnight=True, origin='Desk')
+        self.assertEqual([row.codes for row in self.db.overnight_orders(DAY)],
+                         [('A2', 'A1'), ('B1',), ('C1',)])
+        self.assertTrue(self.private(VIEWER))
+        payload = self.wire.call_args.args[1]
+        self.assertIn('🇹🇭 A2 + 🇲🇾🇹🇭 A1 · ', payload['text'])
+        self.assertIn('🇲🇾 B1 · ', payload['text'])
+        self.assertIn('\n\nC1 · ', payload['text'])
+        self.assertNotIn('🇮🇩', payload['text'])
+        self.assertIn('3 单 · 4 个编号 · RM150', payload['text'])
+        copy = ''.join(button['copy_text']['text'] for row in payload['reply_markup']['inline_keyboard']
+                       for button in row)
+        rows = list(csv.reader(io.StringIO(copy), strict=True))
+        self.assertEqual([row[2] for row in rows[1:] if row[0] != '合计'],
+                         ['🇹🇭 A2+🇲🇾🇹🇭 A1', '🇲🇾 B1', 'C1'])
+
+    def test_book_and_copy_repeat_a_shared_flag_for_both_members(self):
+        self.grouped_order()
+        codes = ['A2', 'A1']
+        self.db.import_duty(DAY, codes, 100, 1, 100,
+                            windows=dict.fromkeys(codes, (CLOCK - timedelta(hours=8), CLOCK + timedelta(hours=3))),
+                            overnight=dict.fromkeys(codes, ('🇹🇭', True)))
+        self.assertTrue(self.private(VIEWER))
+        payload = self.wire.call_args.args[1]
+        self.assertIn('🇹🇭 A2 + 🇹🇭 A1 · ', payload['text'])
+        copy = ''.join(button['copy_text']['text'] for row in payload['reply_markup']['inline_keyboard']
+                       for button in row)
+        rows = list(csv.reader(io.StringIO(copy), strict=True))
+        self.assertEqual(rows[1][2], '🇹🇭 A2+🇹🇭 A1')
+        self.assertEqual(rows[-1], ['合计', '1 单', '2 个编号', '', '120'])
+
     def test_both_canonical_and_record_track_only_explicit_overnight_orders(self):
         sent = int(CLOCK.timestamp())
         def send_order(mid, text, who=77):
