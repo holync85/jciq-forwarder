@@ -31,8 +31,8 @@ class TestWorkResume(unittest.TestCase):
                 self.assertEqual(self.query(command, at(17, 16)).splitlines()[1:],
                                  ['🇹🇭 222', '🇹🇭 299👉8pm'])
         self.assertEqual(self.query('/list 299', at(17, 16)).splitlines()[1:], [
-            '17:16–17:42  booking',
-            '17:42–20:00  暂停接单', '20:00–次日 03:00  free',
+            '5.16pm–5.42pm  booking',
+            '5.42pm–8pm  暂停接单', '8pm–次日 3am  free',
         ])
         self.assertEqual(self.query('/now', at(20)), 'Now\n🇹🇭 222/299')
         self.assertEqual(self.db.upcoming('299', at(11)), [job])
