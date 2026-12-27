@@ -127,6 +127,10 @@ def parse_order(text: str, sent_at: datetime, *, allow_past: bool = False) -> Or
 _WORK_SHIFT_END = re.compile(
     rf"(?:(?P<code>{_CODE})(?:[ \t]*[:：][ \t]*|[ \t]+|(?=放工)))?"
     r"(?:我?(?:已经|已)?放工了?|off)[。.!！]*", _FLAGS)
+_WORK_EXTEND = re.compile(
+    rf"(?:customer[ \t]+)?extend[ \t]+{_DURATION}(?:[ \t]*[1-9]\d?[ \t]*s)?"
+    r"(?:[ \t]+(?:rm[ \t]*)?(?P<amount>\d{1,9}(?:\.\d{1,2})?))?", _FLAGS)
+_WORK_CHECK_IN = re.compile(r"in(?:[ \t]*\d{1,3}(?:(?:[./]|[ \t]+)\d{1,4})?)?", _FLAGS)
 _WORK_OVN = re.compile(r"OVN\s+([1-9]\d?)\s*H(?:\s*([1-9]\d?)\s*S)?", _FLAGS)
 _RM = r"(\d{1,9}|\d{1,3}(?:,\d{3}){1,2})"
 _WORK_PRICE = re.compile(rf"RM\s*{_RM}(?:\s*\+\s*(?:RM\s*)?{_RM}\s*(车费|車費|交通费|transport)?)?", _FLAGS)
@@ -595,6 +599,24 @@ def _booking(row):
     )
 
 
+def _schedule_bookings(rows):
+    """Show overlapping reservations once, preserving OVN labels and distinct adjacent jobs."""
+    events = []
+    for row in rows:
+        for stamp, change in ((row["starts"], 1), (row["ends"], -1)):
+            events.append((stamp, change, row["overnight"]))
+    active = overnight = 0
+    active_from = kind = None
+    for stamp, change, is_overnight in sorted(events):
+        active += change
+        overnight += change * is_overnight
+        next_kind = "overnight" if overnight else "booked" if active else None
+        if next_kind != kind:
+            if kind and active_from < stamp:
+                yield kind, active_from, stamp
+            active_from, kind = stamp, next_kind
+
+
 class Ledger:
     def __init__(self, path):
         self._lock = threading.RLock()
@@ -690,6 +712,15 @@ class Ledger:
                 duty_day TEXT NOT NULL, agent TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS pending_ovn_pair_key ON pending_ovn_pair_members(order_key);
+            CREATE TABLE IF NOT EXISTS work_extensions (
+                chat INTEGER NOT NULL, message_id INTEGER NOT NULL, topic INTEGER NOT NULL,
+                code TEXT NOT NULL, day TEXT NOT NULL, posted INTEGER NOT NULL,
+                minutes INTEGER NOT NULL CHECK(minutes BETWEEN 1 AND 1440), amount TEXT NOT NULL,
+                status TEXT NOT NULL CHECK(status IN ('pending','started','cancelled')),
+                PRIMARY KEY(chat,message_id)
+            );
+            CREATE INDEX IF NOT EXISTS work_extensions_pending
+                ON work_extensions(chat,topic,day) WHERE status='pending';
             CREATE TABLE IF NOT EXISTS work_cancel_events (
                 chat INTEGER NOT NULL, message_id INTEGER NOT NULL, PRIMARY KEY(chat, message_id)
             );
@@ -799,6 +830,11 @@ class Ledger:
                 "WHERE excluded.ended_at<duty_shift_ends.ended_at",
                 (day, bound_code, source_timestamp),
             )
+            db.execute(
+                """UPDATE work_extensions SET status='cancelled'
+                   WHERE day=? AND chat=? AND code=? AND status='pending' AND posted<=?""",
+                (day, chat_id, bound_code, source_timestamp),
+            )
             return bound_code
 
     def set_default(self, minutes, code=None):
@@ -899,6 +935,65 @@ class Ledger:
                 db.execute("INSERT INTO ovn_booking_tags (booking_id,duty_day,origin) VALUES (?,?,?)",
                            (inserted.lastrowid, duty_day(start).isoformat(), origin))
             return Result("new", self.get(inserted.lastrowid))
+
+    def queue_extension(self, chat, mid, topic, posted, minutes, amount):
+        day = duty_day(datetime.fromtimestamp(posted, MYT)).isoformat()
+        with self._write() as db:
+            codes = db.execute("SELECT code FROM routes WHERE target=? LIMIT 2", (chat,)).fetchall()
+            if len(codes) != 1:
+                return "ambiguous" if codes else "unbound"
+            inserted = db.execute(
+                """INSERT OR IGNORE INTO work_extensions(chat,message_id,topic,code,day,posted,minutes,amount,status)
+                   VALUES(?,?,?,?,?,?,?,?,'pending')""",
+                (chat, mid, topic, codes[0]["code"], day, posted, minutes, amount),
+            )
+            return "queued" if inserted.rowcount else "duplicate"
+
+    def start_extension(self, chat, mid, topic, posted, reply_mid):
+        # Calendar precision is one minute, matching the time printed on the human's check-in.
+        start = posted // 60 * 60
+        day = duty_day(datetime.fromtimestamp(posted, MYT)).isoformat()
+        with self._write() as db:
+            event = (chat, mid)
+            if db.execute("SELECT 1 FROM work_ovn_receipts WHERE chat=? AND message_id=?", event).fetchone():
+                return Result("duplicate")
+            pending = db.execute(
+                """SELECT e.* FROM work_extensions e JOIN routes r ON r.code=e.code AND r.target=e.chat
+                   WHERE e.chat=? AND e.topic=? AND e.day=? AND e.status='pending'
+                   AND e.message_id<? AND e.posted<=? ORDER BY e.message_id""",
+                (chat, topic, day, mid, posted),
+            ).fetchall()
+            if not pending:
+                return Result("unmatched")
+            # A native reply can disambiguate multiple pending extensions. A reply to an
+            # already handled extension must never activate some other customer's new one.
+            if reply_mid is not None and db.execute(
+                    "SELECT 1 FROM work_extensions WHERE chat=? AND message_id=?", (chat, reply_mid)).fetchone():
+                pending = [row for row in pending if row["message_id"] == reply_mid]
+                if not pending:
+                    return Result("unmatched")
+            db.execute("INSERT INTO work_ovn_receipts(chat,message_id) VALUES(?,?)", event)
+            if len(pending) != 1:
+                return Result("ambiguous")
+            ext = pending[0]
+            end = start + ext["minutes"] * 60
+            # Check-in is an actual start. Keep both appointments when a later booking
+            # or its OVN preparation overlaps, and flag the conflict in the work group.
+            conflict = db.execute(
+                f"""SELECT 1 FROM bookings b WHERE b.code=? AND b.state IN {OCCUPIED}
+                    AND b.starts>=? AND b.ends>? AND (
+                        b.starts<? OR (b.starts<? AND {IS_OVERNIGHT_BOOKING})
+                    ) LIMIT 1""", (ext["code"], start, start, end, end + OVERNIGHT_LEAD_SECONDS),
+            ).fetchone()
+            bid = db.execute(
+                """INSERT INTO bookings(source_chat,source_message,code,starts,ends,amount,target_chat,target_message,state)
+                   VALUES(?,?,?,?,?,?,?,?,'sent')""",
+                (chat, ext["message_id"], ext["code"], start, end, ext["amount"], chat, mid),
+            ).lastrowid
+            db.execute("UPDATE work_extensions SET status='started' WHERE chat=? AND message_id=?",
+                       (chat, ext["message_id"]))
+            db.execute("UPDATE work_ovn_receipts SET booking_id=? WHERE chat=? AND message_id=?", (bid, chat, mid))
+            return Result("conflict" if conflict else "started", self.get(bid))
 
     def record_work_overnight(self, chat, mid, order):
         """Accept an already-arranged job at its destination; never dispatch it again."""
@@ -1330,11 +1425,9 @@ class Ledger:
             if free_end < end:
                 slots.append(("buffer", free_end, end))
 
-        for row in bookings:
-            starts, ends = row["starts"], row["ends"]
+        for kind, starts, ends in _schedule_bookings(bookings):
             add_gap(cursor, min(starts, shift_end))
             if starts < closing:
-                kind = "overnight" if row["overnight"] else "booked"
                 slots.append((kind, starts, ends))
             cursor = max(cursor, ends)
         add_gap(cursor, shift_end)
@@ -1497,6 +1590,13 @@ class Ledger:
             if not db.execute("INSERT OR IGNORE INTO work_cancel_events(chat,message_id) VALUES(?,?)",
                               (chat, command_mid)).rowcount:
                 return Result("duplicate")
+            pending = db.execute(
+                """UPDATE work_extensions SET status='cancelled' WHERE chat=? AND message_id=? AND status='pending'
+                   AND EXISTS(SELECT 1 FROM routes WHERE code=work_extensions.code AND target=work_extensions.chat)""",
+                (chat, original_mid),
+            )
+            if pending.rowcount:
+                return Result("cancelled_pending")
             anchors = db.execute(
                 """SELECT * FROM bookings WHERE id IN (
                     SELECT id FROM bookings WHERE target_chat=? AND target_message=?
@@ -2233,12 +2333,44 @@ class BookingBot:
         result = self.db.cancel_work_reply(chat, message["message_id"], mid)
         if result.status == "unmatched":
             self.reply(message, unknown)
+        elif result.status == "cancelled_pending":
+            self.reply(message, "已取消这笔尚未开始的续时。")
         elif result.status == "inactive":
             self.reply(message, f"{result.booking.code} 的预约 #{result.booking.id} 已不占用时段。")
         elif result.status in ("cancelled", "partial"):
             booking = result.booking
             note = "同单其他编号仍保留。" if result.status == "partial" else ""
             self.reply(message, f"已取消 {booking.code} 的预约 #{booking.id}，已释放 {interval(booking)}。{note}")
+
+    def observe_extension(self, message, text):
+        declaration = _WORK_EXTEND.fullmatch(text)
+        if not declaration and not _WORK_CHECK_IN.fullmatch(text):
+            return False
+        chat = message["chat"]["id"]
+        if (message.get("edit_date") or not _direct_worker_author(message, allow_quote=True)
+                or not self.db.is_destination(chat)):
+            return False
+        mid, topic, posted = message["message_id"], source_topic(message) or 0, message["date"]
+        if declaration:
+            try:
+                minutes = duration_minutes(declaration)
+            except OrderError as error:
+                self.reply(message, str(error))
+                return True
+            status = self.db.queue_extension(chat, mid, topic, posted, minutes, declaration["amount"] or "")
+            if status == "ambiguous":
+                self.reply(message, "这个群绑定了多个编号。请在该编号的独立工作群登记续时。")
+            return True
+        reply = message.get("reply_to_message") or {}
+        reply_mid = reply.get("message_id") if reply.get("chat", {}).get("id") == chat else None
+        result = self.db.start_extension(chat, mid, topic, posted, reply_mid)
+        if result.status == "ambiguous":
+            self.reply(message, "本群有多笔续时等待开始，请直接回复对应的续时原消息发 in。")
+        elif result.status in ("started", "conflict"):
+            booking = result.booking
+            note = " 与已有预约或 OVN 预留时间冲突，请核对。" if result.status == "conflict" else ""
+            self.reply(message, f"{booking.code} 续时已登记 · {interval(booking)}。{note}")
+        return True
 
     def observe_work_order(self, message, *, edited=False):
         if not self.owner or not group(message):
@@ -2254,6 +2386,8 @@ class BookingBot:
                 self.reply(message, "这笔已登记。编辑消息不会改动预约，如需更改或取消请联系负责人。")
                 return True
             return False
+        if self.observe_extension(message, text):
+            return True
         shift_end = _WORK_SHIFT_END.fullmatch(text)
         if shift_end and not message.get("edit_date") and _direct_worker_author(message):
             return self.db.end_work_shift(chat, message["date"], shift_end["code"]) is not None

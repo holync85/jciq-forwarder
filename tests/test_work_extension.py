@@ -1,0 +1,101 @@
+import unittest
+from datetime import datetime, timedelta
+
+import sp_booking_plugin as booking
+import test_ovnbook as fixture
+import test_source_topics as source
+
+
+WORK = -201
+OTHER_WORK = -202
+
+
+def at(hour, minute=0, second=0):
+    return datetime.combine(fixture.DAY, datetime.min.time(), booking.MYT) + timedelta(
+        hours=hour, minutes=minute, seconds=second)
+
+
+class TestWorkExtension(unittest.TestCase):
+    def setUp(self):
+        fixture.TestOvernightBook.setUp(self)
+        flags = {'222': ('🇹🇭', True), '908': ('🇹🇭', True)}
+        self.db.set_route('222', WORK)
+        self.db.set_route('908', OTHER_WORK)
+        self.db.import_duty(fixture.DAY, list(flags), 100, 1, 100,
+                            windows=dict.fromkeys(flags, (at(11), at(27))), overnight=flags)
+
+    def send(self, text, mid, when, chat=WORK, **fields):
+        source.datetime.now.return_value = when
+        booking.datetime.now.return_value = when
+        return self.host.dispatch(text, chat=chat, mid=mid, **fields)
+
+    def query(self, command, when):
+        self.assertTrue(self.send(command, 100, when, chat=fixture.DESK))
+        return self.wire.call_args.args[1]['text']
+
+    def test_screenshot_extension_starts_on_later_human_checkin(self):
+        old_checkin = {'message_id': 3, 'text': 'In1.4', 'from': {'id': 75},
+                       'date': int(at(11, 5).timestamp()), 'chat': {'id': WORK, 'type': 'supergroup'}}
+        self.send('Customer extend 6hrs3s 800', 10, at(11, 32), reply_to_message=old_checkin)
+        self.assertEqual(self.query('/now', at(11, 35)), 'Now\n🇹🇭 222/908')
+        self.send('In job 1st 🍭', 11, at(11, 41))
+        self.send('In1.3', 12, at(11, 42, 37))
+        self.send('In1.3', 12, at(11, 42, 37))  # identical Telegram update
+        self.send('In', 13, at(11, 52))
+        self.send('Customer extend 6hrs3s 800', 10, at(11, 32), reply_to_message=old_checkin)
+        self.send('in', 14, at(12, 5))
+        rows = self.db.upcoming('222', at(11))
+        self.assertEqual([(r.start, r.end) for r in rows], [(at(11, 42), at(17, 42))])
+        self.assertEqual(self.db.overnight_orders(fixture.DAY), [])
+        for command in ('/now', '/times 12pm', '/ovn'):
+            with self.subTest(command=command):
+                self.assertEqual(self.query(command, at(12)).splitlines()[1:],
+                                 ['🇹🇭 908', '🇹🇭 222👉5:42pm'])
+        self.assertIn('11:42–17:42  有预约', self.query('/list 222', at(12)))
+        self.assertEqual(self.query('/now', at(17, 42)), 'Now\n🇹🇭 222/908')
+
+    def test_pending_survives_restart_and_only_accepts_direct_checkin_in_the_same_group(self):
+        self.send('extend 6h', 10, at(11, 32))
+        self.host = source.Host()
+        self.db = booking.install(self.host, fixture.OWNER)
+        self.addCleanup(self.db.close)
+        self.send('in', 11, at(11, 33), chat=OTHER_WORK)
+        self.send('In1.3', 12, at(11, 34), **{'from': {'id': 55, 'is_bot': True}})
+        self.send('In1.3', 13, at(11, 35), forward_origin={'type': 'user'})
+        self.send('🇬🇧 English → 🇹🇭 Thai:\nIn1.3', 14, at(11, 36))
+        self.send('in', 15, at(11, 37), edited=True)
+        self.assertEqual(self.db.upcoming('222', at(11)), [])
+        self.assertEqual(self.db.upcoming('908', at(11)), [])
+        self.send('IN', 16, at(11, 42))
+        self.assertEqual([(r.start, r.end) for r in self.db.upcoming('222', at(11))],
+                         [(at(11, 42), at(17, 42))])
+
+    def test_cancelling_original_extension_releases_time_and_replay_stays_cancelled(self):
+        original = {'message_id': 10, 'chat': {'id': WORK, 'type': 'supergroup'},
+                    'from': {'id': 9}, 'date': int(at(11, 32).timestamp()), 'text': 'extend 6h'}
+        self.send('extend 6h', 10, at(11, 32))
+        self.send('in', 11, at(11, 42))
+        self.assertEqual(len(self.db.upcoming('222', at(11))), 1)
+        self.send('cc', 12, at(11, 45), reply_to_message=original)
+        self.send('extend 6h', 10, at(11, 32))
+        self.send('in', 13, at(11, 50))
+        self.assertEqual(self.db.upcoming('222', at(11)), [])
+        self.assertEqual(self.query('/now', at(12)), 'Now\n🇹🇭 222/908')
+
+    def test_actual_checkin_and_existing_appointments_all_keep_their_times(self):
+        self.send('222 11.15am 250', 3, at(11))
+        self.send('222 2pm 300', 4, at(11, 2))
+        before = self.db.upcoming('222', at(11))
+        self.assertEqual(len(before), 2)
+        self.send('extend 6h', 10, at(11, 32))
+        self.wire.reset_mock()
+        self.send('in', 11, at(11, 42))
+        after = self.db.upcoming('222', at(11))
+        self.assertEqual([row for row in after if row.id in {b.id for b in before}], before)
+        self.assertEqual([(r.start, r.end) for r in after if r.id not in {b.id for b in before}],
+                         [(at(11, 42), at(17, 42))])
+        notices = [call.args[1]['text'] for call in self.wire.call_args_list
+                   if call.args[0] == 'sendMessage' and call.args[1].get('chat_id') == WORK]
+        self.assertTrue(any('冲突' in text for text in notices),
+                        'the work group needs a warning about the 2pm appointment')
+        self.assertIn('222👉5:42pm', self.query('/now', at(12)))
