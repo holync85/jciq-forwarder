@@ -71,7 +71,7 @@ class TestOvernightBook(unittest.TestCase):
         service = '=Two workers package, "choice"'
         self.assertEqual(text.split('\n\n'), [
             '10/02 · OVN 已订',
-            f'A2 + A1 · {source}\n23:00 → 次日 07:00\n{service}\nRM100 + RM20 = RM120',
+            f'A2 + A1 · {source}\n11pm–次日 7am\n{service}\nRM100 + RM20 = RM120',
             '1 单 · 2 个编号 · RM120',
         ])
         self.assertNotIn('internal note', text)
@@ -84,7 +84,7 @@ class TestOvernightBook(unittest.TestCase):
         self.assertNotIn('\t', copy + text)
         copy_rows = list(csv.reader(io.StringIO(copy), strict=True))
         self.assertTrue(all(len(row) == 5 for row in copy_rows))
-        self.assertEqual(copy_rows[1], ['23:00→次日07:00', source, 'A2+A1', "'" + service, '100+20=120'])
+        self.assertEqual(copy_rows[1], ['11pm–次日 7am', source, 'A2+A1', "'" + service, '100+20=120'])
         self.assertEqual(copy_rows[2], ['合计', '1 单', '2 个编号', '', '120'])
         self.assertLessEqual(len(copy.encode('utf-16-le')) // 2, 256)
         self.assertTrue(self.db.cancel(second))
@@ -117,10 +117,24 @@ class TestOvernightBook(unittest.TestCase):
         self.assertTrue(self.private(VIEWER))
         text = self.wire.call_args.args[1]['text']
         self.assertIn('Night 🐼 desk', text)
-        self.assertIn('次日 01:00 → 09:00\nOVN 8H\nRM125.50', text)
+        self.assertIn('次日 1am–9am\nOVN 8H\nRM125.50', text)
         self.assertNotIn('C1', text)
         self.assertIn('2 单 · 2 个编号 · RM315.50', text)
         self.assertEqual(self.db.overnight_orders(DAY + timedelta(days=1)), [])
+
+    def test_midnight_noon_and_minutes_match_in_message_and_copied_table(self):
+        evening = CLOCK.replace(hour=21, minute=10) - timedelta(days=1)
+        midnight = CLOCK.replace(hour=0, minute=0)
+        for mid, code, start, minutes in [(30, 'A1', evening, 170), (31, 'B1', midnight, 720)]:
+            self.db.reserve(DESK, mid, code, start, minutes, '10', overnight=True)
+        self.assertTrue(self.private(VIEWER))
+        report = self.wire.call_args.args[1]
+        intervals = ['9.10pm–次日 12am', '次日 12am–12pm']
+        for interval in intervals:
+            self.assertIn(interval, report['text'].splitlines())
+        copy = ''.join(button['copy_text']['text'] for row in report['reply_markup']['inline_keyboard']
+                       for button in row)
+        self.assertEqual([row[0] for row in list(csv.reader(io.StringIO(copy)))[1:-1]], intervals)
 
     def test_private_identity_requirement_does_not_expand_admin_access(self):
         for user in [OWNER, VIEWER]:
@@ -237,6 +251,10 @@ class TestOvernightBook(unittest.TestCase):
                          [f'复制表格 {i}/{len(all_buttons)}' for i in range(1, len(all_buttons)+1)])
         copy = ''.join(b['copy_text']['text'] for b in all_buttons)
         self.assertTrue(all(1 <= len(b['copy_text']['text'].encode('utf-16-le'))//2 <= 256 for b in all_buttons))
+        copy_rows = list(csv.reader(io.StringIO(copy), strict=True))
+        copied_slots = [r[0] for r in copy_rows[1:] if r[0] != '合计']
+        self.assertEqual(copied_slots, ['次日 12.15am–8.15am'] * len(orders))
+        self.assertEqual(combined.count('次日 12.15am–8.15am'), len(orders))
         for order in orders:
             self.assertEqual(copy.count(','+order.codes[0]+','), 1)
 
@@ -249,7 +267,7 @@ class TestOvernightBook(unittest.TestCase):
                 pages = list(booking.overnight_report_pages(DAY, [order]))
                 self.assertGreater(len(pages), 1)
                 self.assertTrue(all(len(p.encode('utf-16-le')) <= 8000 for p in pages))
-                self.assertIn('次日 00:15 → 08:15', pages[0])
+                self.assertIn('次日 12.15am–8.15am', pages[0])
                 copied = ''.join(pages)
                 self.assertIn(f'\n{service}\nRM7', copied)
                 self.assertEqual(copied.count('1 单 · 1 个编号 · RM7'), 1)
