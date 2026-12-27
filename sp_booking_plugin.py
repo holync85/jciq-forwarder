@@ -197,6 +197,13 @@ _WORK_EXTEND = re.compile(
     rf"(?:customer[ \t]+)?extend[ \t]+{_DURATION}(?:[ \t]*[1-9]\d?[ \t]*s)?"
     r"(?:[ \t]+(?:rm[ \t]*)?(?P<amount>\d{1,9}(?:\.\d{1,2})?))?", _FLAGS)
 _WORK_CHECK_IN = re.compile(r"in(?:[ \t]*\d{1,3}(?:(?:[./]|[ \t]+)\d{1,4})?)?", _FLAGS)
+_OUTCALL_NOTE = re.compile(
+    rf"(?P<code>{_CODE})[ \t]+(?P<h>\d{{1,2}}(?:\.5)?)[ \t]*(?:hours?|hrs?|h)"
+    r"(?:[ \t]*[1-9]\d?[ \t]*s)?[ \t]*\n[\s]*司机收[ \t]*(?:RM[ \t]*)?"
+    r"(?P<base>\d{1,7})(?:[ \t]*[+]\s*(?:RM[ \t]*)?(?P<fee>\d{1,7}))?", _FLAGS)
+_OUTCALL_DEPART = re.compile(r"(?:现在出发|現在出發)[。.!！]?", _FLAGS)
+_OUTCALL_LOBBY = re.compile(
+    r"(?:[@\w\-]+[ \t]+)?(?P<clock>\d{1,2}(?:[.:]\d{2})?[ \t]*[ap]m|\d{1,2}:\d{2})[ \t]+lobby[.!]?", _FLAGS)
 _WORK_OVN = re.compile(r"OVN\s+([1-9]\d?)\s*H(?:\s*([1-9]\d?)\s*S)?", _FLAGS)
 _RM = r"(\d{1,9}|\d{1,3}(?:,\d{3}){1,2})"
 _WORK_PRICE = re.compile(rf"RM\s*{_RM}(?:\s*\+\s*(?:RM\s*)?{_RM}\s*(车费|車費|交通费|transport)?)?", _FLAGS)
@@ -665,7 +672,7 @@ def _booking(row):
     )
 
 
-def _schedule_occupied(bookings, pauses):
+def _schedule_occupied(bookings, pauses, trips=()):
     """Prioritize actual appointments over pauses, keeping adjacent jobs distinct."""
     events = []
     for row in bookings:
@@ -674,7 +681,10 @@ def _schedule_occupied(bookings, pauses):
     for start, end in pauses:
         if start < end:
             events.extend(((start, 1, "pause"), (end, -1, "pause")))
-    counts = dict.fromkeys(("overnight", "booked", "pause"), 0)
+    for start, end, label in trips:
+        if start < end:
+            events.extend(((start, 1, label), (end, -1, label)))
+    counts = dict.fromkeys(("overnight", "booked", "travelling", "travel", "pause"), 0)
     active_from = kind = None
     for stamp, change, label in sorted(events):
         counts[label] += change
@@ -766,6 +776,26 @@ class Ledger:
                 ),
                 UNIQUE(source_chat, source_message)
             );
+            CREATE TABLE IF NOT EXISTS work_outcalls (
+                chat INTEGER NOT NULL, original INTEGER NOT NULL, code TEXT NOT NULL, topic INTEGER NOT NULL,
+                posted INTEGER NOT NULL, closing INTEGER NOT NULL, minutes INTEGER NOT NULL,
+                base INTEGER NOT NULL, fee INTEGER NOT NULL, departed INTEGER, departure_mid INTEGER, lobby INTEGER,
+                booking_id INTEGER REFERENCES bookings(id), cancelled INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(chat,original)
+            );
+            CREATE TABLE IF NOT EXISTS work_outcall_events (
+                chat INTEGER NOT NULL, mid INTEGER NOT NULL, original INTEGER NOT NULL, PRIMARY KEY(chat,mid),
+                FOREIGN KEY(chat,original) REFERENCES work_outcalls(chat,original)
+            );
+            CREATE VIEW IF NOT EXISTS outcall_travel AS
+                SELECT o.code, o.departed AS starts, coalesce(b.starts,o.closing) AS ends,
+                       CASE WHEN o.booking_id IS NULL THEN 'travelling' ELSE 'travel' END AS kind
+                FROM work_outcalls o LEFT JOIN bookings b ON b.id=o.booking_id
+                WHERE o.cancelled=0 AND o.departed IS NOT NULL
+                AND (b.id IS NULL OR b.state IN ('held','sending','sent','uncertain'));
+            CREATE VIEW IF NOT EXISTS work_unavailable AS
+                SELECT code,starts,ends FROM work_pauses UNION ALL
+                SELECT code,starts,ends FROM outcall_travel WHERE ends>starts;
             CREATE TABLE IF NOT EXISTS ovn_orders (
                 order_key TEXT PRIMARY KEY,
                 duty_day TEXT NOT NULL,
@@ -1060,6 +1090,10 @@ class Ledger:
                                        (source_message, existing.id))
                         return Result("matched", self.get(existing.id))
                 return Result("conflict", existing)
+            if not work_confirmed and db.execute(
+                    "SELECT 1 FROM outcall_travel WHERE code=? AND starts<? AND ends>? LIMIT 1",
+                    (key,finish,begin)).fetchone():
+                return Result("travelling")
             inserted = db.execute(
                 "INSERT INTO bookings "
                 "(source_chat,source_message,code,starts,ends,amount,target_chat,state,target_message) "
@@ -1074,6 +1108,107 @@ class Ledger:
                 db.execute("INSERT INTO ovn_booking_tags (booking_id,duty_day,origin) VALUES (?,?,?)",
                            (inserted.lastrowid, duty_day(start).isoformat(), origin))
             return Result("new", self.get(inserted.lastrowid))
+
+    def queue_outcall(self, chat, mid, topic, posted, code, minutes, base, fee):
+        day = duty_day(datetime.fromtimestamp(posted, MYT))
+        close = _timestamp(datetime.combine(day + timedelta(days=1), time(3), MYT))
+        with self._write() as db:
+            if self.get_route(code) != chat or not 1 <= minutes <= 1440:
+                return False
+            inserted = db.execute(
+                """INSERT OR IGNORE INTO work_outcalls(chat,original,topic,posted,closing,code,minutes,base,fee)
+                   VALUES(?,?,?,?,?,?,?,?,?)""", (chat,mid,topic,posted,close,_code(code),minutes,base,fee))
+            if inserted.rowcount:
+                db.execute("INSERT INTO work_outcall_events VALUES(?,?,?)", (chat,mid,mid))
+            return True
+
+    def outcall_event(self, chat, mid, topic, posted, event, *, reply_mid=None, lobby=None):
+        """Match a human update to one native order in the same routed chat and topic."""
+        with self._write() as db:
+            if db.execute("SELECT 1 FROM work_outcall_events WHERE chat=? AND mid=?", (chat,mid)).fetchone():
+                return Result("duplicate")
+            if event == "in" and db.execute(
+                    "SELECT 1 FROM work_ovn_receipts WHERE chat=? AND message_id=?", (chat,mid)).fetchone():
+                return Result("duplicate")
+            anchor = db.execute("SELECT original FROM work_outcall_events WHERE chat=? AND mid=?",
+                                (chat,reply_mid)).fetchone() if reply_mid else None
+            if reply_mid is not None and anchor is None:
+                return Result("unmatched")
+            candidates = db.execute(
+                """SELECT o.* FROM work_outcalls o JOIN routes r ON r.code=o.code AND r.target=o.chat
+                   WHERE o.chat=? AND o.topic=? AND o.original<? AND o.posted<=?
+                   AND (o.closing>? OR (?='in' AND o.departed IS NOT NULL AND o.closing+8*3600>?))
+                   AND o.cancelled=0 AND o.booking_id IS NULL AND (? IS NULL OR o.original=?)
+                   AND (?='depart' OR (o.departure_mid<? AND o.departed<=?))
+                   ORDER BY o.original LIMIT 2""",
+                (chat,topic,mid,posted,posted,event,posted,
+                 anchor[0] if anchor else None,anchor[0] if anchor else None,event,mid,posted),
+            ).fetchall()
+            if len(candidates) != 1:
+                return Result("ambiguous" if candidates else "unmatched")
+            order = candidates[0]
+            key = (chat, order["original"])
+            if event == "depart":
+                if order["departed"] is not None:
+                    return Result("duplicate")
+                db.execute("UPDATE work_outcalls SET departed=?,departure_mid=? WHERE chat=? AND original=?",
+                           (posted//60*60, mid, *key))
+            elif event == "lobby":
+                if order["departed"] is None or not order["departed"] <= lobby < order["closing"]:
+                    return Result("unmatched")
+                db.execute("UPDATE work_outcalls SET lobby=? WHERE chat=? AND original=?", (lobby,*key))
+            elif event == "in":
+                if order["departed"] is None:
+                    return Result("unmatched")
+                if not anchor and db.execute(
+                        """SELECT 1 FROM work_extensions WHERE chat=? AND topic=? AND day=?
+                           AND status='pending' AND message_id<? AND posted<=?""",
+                        (chat,topic,duty_day(datetime.fromtimestamp(posted, MYT)).isoformat(),mid,posted)).fetchone():
+                    return Result("ambiguous")
+            else:
+                raise ValueError("未知的外出订单状态")
+            db.execute("INSERT INTO work_outcall_events VALUES(?,?,?)", (chat,mid,order["original"]))
+            if event == "in":
+                return self._book_outcall(db, order, mid, posted//60*60)
+            return Result(event)
+
+    def _book_outcall(self, db, order, mid, start):
+        chat, code, original = order["chat"], order["code"], order["original"]
+        end = start + order["minutes"] * 60
+        total = order["base"] + order["fee"]
+        overlaps = db.execute(
+            f"""SELECT b.*, {IS_OVERNIGHT_BOOKING} AS overnight FROM bookings b WHERE code=?
+                AND state IN {OCCUPIED} AND ends>?
+                AND (starts<? OR (starts<? AND {IS_OVERNIGHT_BOOKING})) ORDER BY starts,id""",
+            (code, order["departed"] or start, end, end+OVERNIGHT_LEAD_SECONDS)).fetchall()
+        # The same confirmed ordinary job can already exist at the desk or in the work chat.
+        # Reuse one corroborated booking; never attach an unrelated reservation just for overlapping.
+        mirrors = [b for b in overlaps if not b["overnight"] and b["target_chat"]==chat
+                   and b["starts"]==start and b["ends"]==end and b["amount"]
+                   and Decimal(b["amount"])==total]
+        prior_anchor = db.execute("SELECT id FROM bookings WHERE source_chat=? AND source_message=?",
+                                  (chat,original)).fetchone()
+        if prior_anchor and (len(mirrors) != 1 or prior_anchor[0] != mirrors[0]["id"]):
+            return Result("source_conflict")
+        if len(mirrors) == 1:
+            bid = mirrors[0]["id"]
+            conflict = len(overlaps) > 1
+            # A native confirmation settles local occupancy without resending to the worker.
+            if mirrors[0]["state"] != "sent":
+                db.execute("UPDATE bookings SET state='sent',target_message=? WHERE id=?", (mid,bid))
+        else:
+            conflict = bool(overlaps)
+            inserted = db.execute(
+                """INSERT INTO bookings(source_chat,source_message,code,starts,ends,amount,target_chat,target_message,state)
+                   VALUES(?,?,?,?,?,?,?,?,'sent')""",
+                (chat,original,code,start,end,str(total),chat,mid))
+            bid = inserted.lastrowid
+        db.execute("UPDATE work_outcalls SET booking_id=? WHERE chat=? AND original=?", (bid,chat,original))
+        db.execute("""INSERT INTO work_ovn_receipts(chat,message_id,booking_id)
+                      SELECT chat,mid,? FROM work_outcall_events WHERE chat=? AND original=?
+                      ON CONFLICT(chat,message_id) DO NOTHING""",
+                   (bid,chat,original))
+        return Result("conflict" if conflict else "booked", self.get(bid))
 
     def queue_extension(self, chat, mid, topic, posted, minutes, amount):
         day = duty_day(datetime.fromtimestamp(posted, MYT)).isoformat()
@@ -1460,7 +1595,7 @@ class Ledger:
                                               AND w.ends >= segments.ends))
                     AND (s.ended_at IS NULL OR segments.ends <= s.ended_at)
                     AND NOT EXISTS (
-                        SELECT 1 FROM work_pauses p WHERE p.code=duty_members.code
+                        SELECT 1 FROM work_unavailable p WHERE p.code=duty_members.code
                           AND p.starts<segments.ends AND p.ends>segments.starts
                     )
                     AND NOT EXISTS (
@@ -1500,7 +1635,7 @@ class Ledger:
                         SELECT w.starts FROM duty_windows w JOIN staff USING (code)
                         WHERE w.day=:day AND w.starts>:now AND w.starts<:close
                         UNION ALL
-                        SELECT p.ends FROM work_pauses p JOIN staff USING (code)
+                        SELECT p.ends FROM work_unavailable p JOIN staff USING (code)
                         WHERE p.ends>:now AND p.ends<:close
                         UNION ALL
                         SELECT a.opens FROM reported_starts a JOIN staff USING (code)
@@ -1554,6 +1689,10 @@ class Ledger:
                 "SELECT starts,ends FROM work_pauses WHERE code=? AND ends>? AND starts<?",
                 (key, opening, closing),
             ).fetchall()
+            trips = self._db.execute(
+                "SELECT starts,ends,kind FROM outcall_travel WHERE code=? AND ends>? AND starts<?",
+                (key, opening, closing),
+            ).fetchall()
 
         status = "ok"
         if shift["roster"] is None:
@@ -1582,7 +1721,8 @@ class Ledger:
                 slots.append(("buffer", free_end, end))
 
         visible_pauses = ((max(p["starts"], cursor), min(p["ends"], shift_end)) for p in pauses)
-        for kind, starts, ends in _schedule_occupied(bookings, visible_pauses):
+        visible_trips = ((max(t["starts"], opening), min(t["ends"], closing), t["kind"]) for t in trips)
+        for kind, starts, ends in _schedule_occupied(bookings, visible_pauses, visible_trips):
             add_gap(cursor, min(starts, shift_end))
             if starts < closing:
                 slots.append((kind, starts, ends))
@@ -1670,7 +1810,7 @@ class Ledger:
                         SELECT b.code,b.starts,b.ends FROM bookings b JOIN roster r USING (code)
                         WHERE b.state IN {OCCUPIED} AND b.ends>r.first AND b.starts<r.closing+?
                         UNION ALL
-                        SELECT p.code,p.starts,p.ends FROM work_pauses p JOIN roster r USING (code)
+                        SELECT p.code,p.starts,p.ends FROM work_unavailable p JOIN roster r USING (code)
                         WHERE p.ends>r.first AND p.starts<r.closing+?
                     )
                     SELECT NULL AS code, NULL AS flags, NULL AS first, NULL AS closing, NULL AS ended_at,
@@ -1760,6 +1900,14 @@ class Ledger:
             )
             if pending.rowcount:
                 return Result("cancelled_pending")
+            trip = db.execute(
+                """UPDATE work_outcalls SET cancelled=1 WHERE chat=? AND cancelled=0 AND booking_id IS NULL
+                   AND original=(SELECT original FROM work_outcall_events WHERE chat=? AND mid=?)
+                   AND EXISTS (SELECT 1 FROM routes WHERE code=work_outcalls.code AND target=work_outcalls.chat)""",
+                (chat,chat,original_mid),
+            )
+            if trip.rowcount:
+                return Result("cancelled_outcall")
             anchors = db.execute(
                 """SELECT * FROM bookings WHERE id IN (
                     SELECT id FROM bookings WHERE target_chat=? AND target_message=?
@@ -2272,10 +2420,13 @@ class BookingBot:
             page += "\n当天未排班。"
 
         labels = {"free": "有空", "booked": "有预约", "overnight": "有预约（OVN）", "buffer": "OVN 前预留",
-                  "pause": "暂停接单"}
+                  "pause": "暂停接单", "travel": "外出途中"}
         lines = []
         for kind, start, end in schedule.slots:
             begin = datetime.fromtimestamp(start, MYT)
+            if kind == "travelling":
+                lines.append((start, f"{_slot_time(begin, day, precise=True)}  已出发，等待确认开单时间"))
+                continue
             finish = datetime.fromtimestamp(end, MYT)
             end_day = finish.date() if begin.date() == finish.date() else day
             end_label = _slot_time(finish, end_day, precise=True)
@@ -2497,6 +2648,8 @@ class BookingBot:
         result = self.db.cancel_work_reply(chat, message["message_id"], mid)
         if result.status == "unmatched":
             self.reply(message, unknown)
+        elif result.status == "cancelled_outcall":
+            self.reply(message, "已取消这笔外出单，并释放出发占用的时段。")
         elif result.status == "cancelled_pending":
             self.reply(message, "已取消这笔尚未开始的续时。")
         elif result.status == "inactive":
@@ -2505,6 +2658,40 @@ class BookingBot:
             booking = result.booking
             note = "同单其他编号仍保留。" if result.status == "partial" else ""
             self.reply(message, f"已取消 {booking.code} 的预约 #{booking.id}，已释放 {interval(booking)}。{note}")
+
+    def observe_outcall(self, message, text):
+        detail = _OUTCALL_NOTE.fullmatch(text)
+        depart = _OUTCALL_DEPART.fullmatch(text)
+        lobby = _OUTCALL_LOBBY.fullmatch(text)
+        checkin = _WORK_CHECK_IN.fullmatch(text)
+        if not (detail or depart or lobby or checkin) or not _direct_worker_author(message, allow_quote=True):
+            return False
+        if message.get("edit_date"):
+            return False
+        chat, mid, posted = message["chat"]["id"], message["message_id"], message["date"]
+        if not self.db.is_destination(chat):
+            return False
+        topic = source_topic(message) or 0
+        if detail:
+            return self.db.queue_outcall(chat,mid,topic,posted,detail["code"],
+                                         int(Decimal(detail["h"])*60),int(detail["base"]),int(detail["fee"] or 0))
+        stamp = None
+        if lobby:
+            clock = _resume_clock(lobby["clock"], duty_day(datetime.fromtimestamp(posted, MYT)))
+            if clock is None:
+                return False
+            stamp = _timestamp(clock)
+        reply = message.get("reply_to_message") or {}
+        reply_mid = reply.get("message_id") if reply.get("chat", {}).get("id") == chat else None
+        event = "depart" if depart else "lobby" if lobby else "in"
+        result = self.db.outcall_event(chat,mid,topic,posted,event,reply_mid=reply_mid,lobby=stamp)
+        if result.status == "ambiguous":
+            self.reply(message, "本群有多笔待确认订单，请直接回复对应原单。")
+        elif result.status == "source_conflict":
+            self.reply(message, "这条外出原单已有不同的登记，请负责人核对。")
+        elif result.status == "conflict":
+            self.reply(message, f"{result.booking.code} 已登记，时间与已有预约或 OVN 预留时间冲突，请核对。")
+        return result.status != "unmatched"
 
     def observe_extension(self, message, text):
         declaration = _WORK_EXTEND.fullmatch(text)
@@ -2559,6 +2746,8 @@ class BookingBot:
                 self.reply(message, "这笔已登记。编辑消息不会改动预约，如需更改或取消请联系负责人。")
                 return True
             return False
+        if self.observe_outcall(message, text):
+            return True
         if self.observe_extension(message, text):
             return True
         shift_end = _WORK_SHIFT_END.fullmatch(text)
@@ -2701,6 +2890,8 @@ class BookingBot:
             self.reply(message, f"这笔预约已登记 #{booking.id} · {booking.code} · {interval(booking)}。")
         elif result.status == "conflict":
             self.reply(message, f"⛔ {order.code} 撞期。已有预约 #{booking.id}，{interval(booking)}。请换时间，这笔未发到工作群。")
+        elif result.status == "travelling":
+            self.reply(message, f"{order.code} 已出发外出，这个时段暂不可接单。")
         elif result.status == "no_route":
             self.reply(message, f"编号 {order.code} 还没绑定工作群，请负责人先到对应群发 /bind {order.code}，再重新下单。")
         elif result.status == "need_duration":
