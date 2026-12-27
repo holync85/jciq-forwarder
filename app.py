@@ -2,6 +2,8 @@ import os
 import json
 import time
 import base64
+import re
+import sqlite3
 import requests
 import telebot
 import threading
@@ -30,7 +32,7 @@ SOURCE_CHAT_IDS = {
 bot = telebot.TeleBot(BOT_TOKEN, threaded=True, num_threads=50)
 
 from sp_booking_plugin import install as install_sp_booking
-install_sp_booking(bot, owner_id=OWNER_ID)
+booking_ledger = install_sp_booking(bot, owner_id=OWNER_ID)
 
 CONFIG_FILE = "targets.json"
 TRANSLATE_FILE = "translate_settings.json"
@@ -205,8 +207,43 @@ def load_targets():
     return github_get_file(CONFIG_FILE)
 
 
-def save_targets(data):
-    github_save_file(CONFIG_FILE, data)
+def update_target(key, target):
+    """Change one mapping against the same GitHub revision that we read."""
+    url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{CONFIG_FILE}"
+    headers = {"Authorization": f"token {GITHUB_TOKEN}"}
+    attempted_removal = False
+    for _ in range(3):
+        try:
+            read = requests.get(url, params={"ref": "main"}, headers=headers, timeout=10)
+            if read.status_code != 200:
+                return None
+            blob = read.json()
+            sha = blob["sha"]
+            targets = json.loads(base64.b64decode(blob["content"]))
+            if not isinstance(targets, dict) or not isinstance(sha, str) or not sha:
+                return None
+            if target is None:
+                if key not in targets:
+                    return attempted_removal, len(targets)
+                del targets[key]
+                attempted_removal = True
+            else:
+                if targets.get(key) == target:
+                    return True, len(targets)
+                targets[key] = target
+            content = base64.b64encode(json.dumps(targets, indent=2).encode()).decode()
+            payload = {"message": f"Update {CONFIG_FILE}", "branch": "main",
+                       "sha": sha, "content": content}
+            saved = requests.put(url, headers=headers, json=payload, timeout=10)
+        except requests.RequestException:
+            continue
+        except (KeyError, TypeError, ValueError):
+            return None
+        if saved.status_code in (200, 201):
+            return True, len(targets)
+        if saved.status_code != 409:
+            return None
+    return None
 
 
 def load_translate_settings():
@@ -866,9 +903,46 @@ def testtranslate(message):
         bot.reply_to(message, f"❌ REAL ERROR:\n{repr(e)}")
 
 
+def topic_command_for_bot(message):
+    token = message.text.strip().split(maxsplit=1)[0].lower()
+    _, mention, recipient = token.partition("@")
+    if not mention:
+        return True
+    return recipient == bot.get_me().username.lower()
+
+
+def is_sp_forum_topic(message):
+    data = message.json
+    chat = data.get("chat") or {}
+    author = data.get("from") or {}
+    topic = data.get("message_thread_id")
+    return bool(chat.get("type") == "supergroup" and chat.get("is_forum") is True
+                and re.match(r"^\s*🌈[\s\ufe0f]*🌈", chat.get("title") or "")
+                and data.get("is_topic_message") is True
+                and type(topic) is int and topic > 1
+                and type(author.get("id")) is int and author["id"] > 0
+                and not author.get("is_bot")
+                and not any(data.get(k) for k in ("sender_chat", "edit_date", "via_bot",
+                            "forward_origin", "forward_date", "is_automatic_forward")))
+
+
+def set_passive_sp_topic(message, enabled):
+    if booking_ledger is None:
+        return "暂时无法连接预约记录，请稍后重试。"
+    try:
+        result = booking_ledger.set_ovn_topic_for_group(message.json, enabled=enabled)
+    except sqlite3.Error:
+        return "OVN 来源匹配设置未确认，请稍后重试。"
+    if result in ("added", "present"):
+        return "本话题已开启 OVN 来源匹配。"
+    if result in ("removed", "absent"):
+        return "已移除本话题的 SP 来源标记。"
+    return ""
+
+
 @bot.message_handler(commands=["settopic"])
 def settopic(message):
-    if not is_admin_or_owner(message):
+    if not topic_command_for_bot(message) or not is_admin_or_owner(message):
         return
 
     args = message.text.split()
@@ -881,26 +955,55 @@ def settopic(message):
     if source_key not in SOURCE_CHAT_IDS:
         return
 
-    targets = load_targets()
-    key = get_chat_topic_key(message)
-
-    targets[key] = {
+    target = {
         "chat_id": message.chat.id,
         "topic_id": getattr(message, "message_thread_id", 0),
         "source": source_key
     }
+    saved = update_target(get_chat_topic_key(message), target)
+    if saved is None:
+        bot.reply_to(message, "话题配置未确认，请重发命令。")
+        return
 
-    save_targets(targets)
+    _, total = saved
+    extra = ""
+    if source_key == "1" and is_sp_forum_topic(message):
+        note = set_passive_sp_topic(message, enabled=True)
+        if note:
+            extra = "\n" + note
 
     bot.reply_to(
         message,
-        f"✅ Topic added!\n\nChat ID: {message.chat.id}\nTopic ID: {getattr(message, 'message_thread_id', 0)}\nSource: {source_key}\nTotal: {len(targets)}"
+        f"✅ Topic added!\n\nChat ID: {message.chat.id}\nTopic ID: {target['topic_id']}\nSource: {source_key}\nTotal: {total}{extra}"
     )
+
+
+@bot.message_handler(commands=["sp", "unsp"])
+def local_sp_topic(message):
+    if not topic_command_for_bot(message) or not is_sp_forum_topic(message):
+        return
+    if not is_admin(message.chat.id, message.from_user.id):
+        return
+    words = message.text.strip().lower().split()
+    command = words[0].partition("@")[0]
+    if len(words) != 1 or command not in ("/sp", "/unsp"):
+        return
+    key = get_chat_topic_key(message)
+    targets = load_targets()
+    target = targets.get(key) if isinstance(targets, dict) else None
+    if (not isinstance(target, dict) or target.get("source") != "1"
+            or target.get("chat_id") != message.chat.id
+            or target.get("topic_id") != message.message_thread_id):
+        bot.reply_to(message, "请在本群的 JCIQ 话题发 /settopic 1。")
+        return
+    note = set_passive_sp_topic(message, enabled=command == "/sp")
+    if note:
+        bot.reply_to(message, note)
 
 
 @bot.message_handler(commands=["listtopic"])
 def listtopic(message):
-    if not is_admin_or_owner(message):
+    if not topic_command_for_bot(message) or not is_admin_or_owner(message):
         return
 
     targets = load_targets()
@@ -918,15 +1021,13 @@ def listtopic(message):
 
 @bot.message_handler(commands=["removetopic", "removetoppic"])
 def removetopic(message):
-    if not is_admin_or_owner(message):
+    if not topic_command_for_bot(message) or not is_admin_or_owner(message):
         return
 
-    targets = load_targets()
-    key = get_chat_topic_key(message)
-
-    if key in targets:
-        del targets[key]
-        save_targets(targets)
+    saved = update_target(get_chat_topic_key(message), None)
+    if saved is None:
+        bot.reply_to(message, "话题配置未确认，请重发命令。")
+    elif saved[0]:
         bot.reply_to(message, "✅ Topic removed")
     else:
         bot.reply_to(message, "❌ Topic not found")
