@@ -2197,22 +2197,24 @@ def _split_report_text(text, limit=4000):
     yield encoded[start:].decode("utf-16-le")
 
 
-def _slot_time(value, day, *, twelve_hour=False):
-    if twelve_hour:
-        clock = str(value.hour % 12 or 12)
-        if value.minute or value.second:
-            clock += f".{value.minute:02d}"
-        if value.second:
-            clock += f".{value.second:02d}"
-        clock += "am" if value.hour < 12 else "pm"
-    else:
-        clock = value.strftime("%H:%M")
+def _slot_time(value, day):
+    clock = str(value.hour % 12 or 12)
+    if value.minute or value.second:
+        clock += f".{value.minute:02d}"
+    if value.second:
+        clock += f".{value.second:02d}"
+    clock += "am" if value.hour < 12 else "pm"
     days = (value.date() - day).days
     if days == 1:
         return "次日 " + clock
     if days:
         return f"{value:%d/%m} {clock}"
     return clock
+
+
+def _slot_range(start, end, day):
+    end_day = end.date() if start.date() == end.date() else day
+    return f"{_slot_time(start, day)}–{_slot_time(end, end_day)}"
 
 
 def _report_rows(day, orders):
@@ -2222,8 +2224,7 @@ def _report_rows(day, orders):
         service = order.service + (f"（{order.status}）" if order.status else "")
         source = " ".join((order.agent or order.origin or "未注明").split())
         service = " ".join(service.split())
-        start_label = _slot_time(start, day)
-        end_label = end.strftime("%H:%M") if start.date() == end.date() else _slot_time(end, day)
+        slot = _slot_range(start, end, day)
         if order.total is None:
             price = amount = "金额待补"
         else:
@@ -2232,8 +2233,8 @@ def _report_rows(day, orders):
                 price = f"RM{order.base:,f} + RM{order.supplement:,f} = {price}"
                 amount = f"{order.base:f}+{order.supplement:f}={order.total:f}"
         row = "\n".join((" + ".join(order.codes) + " · " + source,
-                         start_label + " → " + end_label, service, price))
-        compact = _csv_row(((_slot_time(start, day) + "→" + _slot_time(end, day)).replace("次日 ", "次日"), _report_cell(source),
+                         slot, service, price))
+        compact = _csv_row((slot, _report_cell(source),
                             _report_cell("+".join(order.codes)), _report_cell(service), amount))
         yield row, compact
 
@@ -2519,16 +2520,14 @@ class BookingBot:
             start = max(start, cutoff)
             begin = datetime.fromtimestamp(start, MYT)
             if kind == "travelling":
-                lines.append((start, f"{_slot_time(begin, day, twelve_hour=True)}  已出发，等待确认开单时间"))
+                lines.append((start, f"{_slot_time(begin, day)}  已出发，等待确认开单时间"))
                 continue
             finish = datetime.fromtimestamp(end, MYT)
-            end_day = finish.date() if begin.date() == finish.date() else day
-            end_label = _slot_time(finish, end_day, twelve_hour=True)
-            lines.append((start, f"{_slot_time(begin, day, twelve_hour=True)}–{end_label}  {labels[kind]}"))
+            lines.append((start, f"{_slot_range(begin, finish, day)}  {labels[kind]}"))
         if schedule.ended_at is not None:
             status = "已放工"
             if schedule.ended_at >= cutoff:
-                end_label = _slot_time(datetime.fromtimestamp(schedule.ended_at, MYT), day, twelve_hour=True)
+                end_label = _slot_time(datetime.fromtimestamp(schedule.ended_at, MYT), day)
                 status = f"{end_label}  {status}"
             lines.append((schedule.ended_at, status))
         if not lines and schedule.status == "ok":
