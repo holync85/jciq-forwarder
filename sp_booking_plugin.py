@@ -693,6 +693,7 @@ class WorkerSchedule:
     status: str
     slots: tuple[tuple[str, int, int], ...]
     ended_at: int | None
+    flags: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1742,11 +1743,12 @@ class Ledger:
             self._db.execute("BEGIN")
             shift = self._db.execute(
                 """SELECT r.code AS bound, d.day AS roster, m.code AS member,
-                          min(w.starts,coalesce(a.opens,w.starts)) AS starts, w.ends, s.ended_at
+                          min(w.starts,coalesce(a.opens,w.starts)) AS starts, w.ends, s.ended_at, o.flags
                    FROM (SELECT ? AS day, ? AS code) AS query
                    LEFT JOIN routes r USING (code)
                    LEFT JOIN duty_days d USING (day)
                    LEFT JOIN duty_members m USING (day,code)
+                   LEFT JOIN duty_overnight o USING (day,code)
                    LEFT JOIN duty_windows w USING (day,code)
                    LEFT JOIN duty_shift_ends s USING (day,code)
                    LEFT JOIN reported_starts a USING (day,code)""",
@@ -1803,7 +1805,7 @@ class Ledger:
                 slots.append((kind, starts, ends))
             cursor = max(cursor, ends)
         add_gap(cursor, shift_end)
-        return WorkerSchedule(status, tuple(slots), shift["ended_at"])
+        return WorkerSchedule(status, tuple(slots), shift["ended_at"], shift["flags"])
 
     def upcoming(self, code, since):
         with self._lock:
@@ -2481,23 +2483,32 @@ class BookingBot:
             self.reply(message, "请输入工作编号，例如 /list 222。")
             return
         code = args[0].upper()
-        day = duty_day(self.now())
+        posted = datetime.fromtimestamp(message["date"], MYT) if "date" in message else self.now()
+        now = posted.astimezone(MYT).replace(second=0, microsecond=0)
+        cutoff = _timestamp(now)
+        day = duty_day(now)
         schedule = self.db.worker_schedule(code, day)
         if schedule.status == "unknown":
             self.reply(message, f"未找到工作编号 {code}。")
             return
 
-        heading = f"编号 {code} · {day:%d/%m}"
+        heading = f"{schedule.flags} {code}" if schedule.flags else code
         page = heading
         if schedule.status == "missing_roster":
             page += "\n当天的上班名单还没录入。"
         elif schedule.status == "off_duty":
             page += "\n当天未排班。"
 
-        labels = {"free": "有空", "booked": "有预约", "overnight": "有预约（OVN）", "buffer": "OVN 前预留",
+        labels = {"free": "free", "booked": "booking", "overnight": "booking (OVN)", "buffer": "Ovn standby",
                   "pause": "暂停接单", "travel": "外出途中"}
         lines = []
         for kind, start, end in schedule.slots:
+            if end <= cutoff:
+                continue
+            if kind == "travelling" and start < cutoff:
+                lines.append((cutoff, "外出途中，等待确认开单时间"))
+                continue
+            start = max(start, cutoff)
             begin = datetime.fromtimestamp(start, MYT)
             if kind == "travelling":
                 lines.append((start, f"{_slot_time(begin, day, precise=True)}  已出发，等待确认开单时间"))
@@ -2507,8 +2518,11 @@ class BookingBot:
             end_label = _slot_time(finish, end_day, precise=True)
             lines.append((start, f"{_slot_time(begin, day, precise=True)}–{end_label}  {labels[kind]}"))
         if schedule.ended_at is not None:
-            end_label = _slot_time(datetime.fromtimestamp(schedule.ended_at, MYT), day, precise=True)
-            lines.append((schedule.ended_at, f"{end_label}  已放工"))
+            status = "已放工"
+            if schedule.ended_at >= cutoff:
+                end_label = _slot_time(datetime.fromtimestamp(schedule.ended_at, MYT), day, precise=True)
+                status = f"{end_label}  {status}"
+            lines.append((schedule.ended_at, status))
         if not lines and schedule.status == "ok":
             page += "\n本营业日没有可排时段。"
         for _, line in sorted(lines, key=itemgetter(0)):
