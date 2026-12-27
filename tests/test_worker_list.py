@@ -1,5 +1,6 @@
 import unittest
 
+import test_source_topics as telegram
 import test_now_later as slots
 import test_ovnbook as fixture
 
@@ -22,14 +23,13 @@ class TestWorkerList(unittest.TestCase):
         # The fixture's clock is 00:15 on the following calendar date.
         self.roster({'222': ('🇹🇭', True)}, starts={'222': self.at(14)})
         self.book('222', self.at(24), 60, 11)
-        expected = ['编号 222', '14:00–次日 00:00', '次日 00:00–01:00', '次日 01:00–03:00']
         before = self.db._db.total_changes
         text = self.query()
-        self.assertEqual(sorted(expected, key=text.index), expected)
-        self.assertIn('10/02', text)
-        lines = text.splitlines()
-        for times, state in zip(expected[1:], ['有空', '有预约', '有空']):
-            self.assertTrue(any(times in line and state in line for line in lines), text)
+        self.assertEqual(text.splitlines(), [
+            '🇹🇭 222',
+            '次日 00:15–01:00  booking',
+            '次日 01:00–03:00  free',
+        ])
         self.assertTrue(self.host.dispatch('/LIST 222', chat=fixture.DESK, topic=8))
         sent = self.wire.call_args.args[1]
         self.assertEqual((sent['text'], sent['chat_id'], sent['message_thread_id']), (text, fixture.DESK, 8))
@@ -56,15 +56,21 @@ class TestWorkerList(unittest.TestCase):
                     ('overnight', self.at(23), self.at(31))]
         self.assertEqual(list(self.schedule().slots), [
             (kind, int(left.timestamp()), int(right.timestamp())) for kind, left, right in expected])
+        telegram.datetime.now.return_value = self.at(21, 10, 47)
         text = self.query()
-        for value in ['22:54–23:00', 'OVN 前预留', '23:00–次日 07:00', '有预约（OVN）']:
-            self.assertIn(value, text)
+        self.assertEqual(text.splitlines(), [
+            '🇹🇭 222',
+            '21:10–22:35  free',
+            '22:35–22:54  booking',
+            '22:54–23:00  Ovn standby',
+            '23:00–次日 07:00  booking (OVN)',
+        ])
         for value in ['9876', 'PRIVATE-SOURCE', 'RM']:
             self.assertNotIn(value, text)
         self.db.cancel(edge)
         self.db.cancel(result.booking.id)
         self.assertEqual([kind for kind, *_ in self.schedule().slots], ['overnight', 'free'])
-        self.assertIn('12:00–次日 03:00', self.query())
+        self.assertIn('21:10–次日 03:00  free', self.query())
 
     def test_signed_off_worker_retains_actual_reservations(self):
         self.roster({'222': ('🇹🇭', True)}, starts={'222': self.at(14)})
@@ -75,9 +81,34 @@ class TestWorkerList(unittest.TestCase):
         self.assertEqual([kind for kind, *_ in report.slots], ['free', 'booked'])
         self.assertEqual(report.slots[0][2], report.ended_at)
         text = self.query()
-        self.assertIn('已放工', text)
-        self.assertIn('次日 00:00–01:00', text)
-        self.assertLess(text.index('已放工'), text.index('次日 00:00–01:00'))
+        self.assertEqual(text.splitlines(), [
+            '🇹🇭 222', '已放工', '次日 00:15–01:00  booking',
+        ])
+
+    def test_screenshot_remaining_slots_at_message_time_and_exact_boundaries(self):
+        self.roster({'222': ('🇹🇭', True)})
+        self.book('222', self.at(17), 60, 1)
+        self.book('222', self.at(23), 480, 2, overnight=True)
+        # The processing clock is 00:15 the next morning. Use the original command time.
+        telegram.datetime.now.return_value = self.at(21, 10, 59)
+        self.assertEqual(self.query().splitlines(), [
+            '🇹🇭 222', '21:10–22:45  free', '22:45–23:00  Ovn standby',
+            '23:00–次日 07:00  booking (OVN)',
+        ])
+        telegram.datetime.now.return_value = self.at(22, 45)
+        self.assertEqual(self.query().splitlines()[1:], [
+            '22:45–23:00  Ovn standby', '23:00–次日 07:00  booking (OVN)',
+        ])
+        telegram.datetime.now.return_value = self.at(23)
+        self.assertEqual(self.query().splitlines()[1:], ['23:00–次日 07:00  booking (OVN)'])
+
+    def test_roster_flags_header_and_future_shift(self):
+        self.roster({'222': ('🇲🇾🇹🇭', True)}, starts={'222': self.at(14)})
+        telegram.datetime.now.return_value = self.at(13)
+        self.assertEqual(self.query().splitlines(), ['🇲🇾🇹🇭 222', '14:00–次日 03:00  free'])
+        self.db.set_duty(fixture.DAY, ['X1'])
+        self.db.set_route('X1', fixture.ROOM)
+        self.assertEqual(self.query('/list X1').splitlines()[0], 'X1')
 
     def test_lookup_states_and_usage(self):
         self.assertIn('/list 222', self.query('/list'))
