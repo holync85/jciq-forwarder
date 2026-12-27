@@ -1067,6 +1067,28 @@ class Ledger:
                 "SELECT 1 FROM ovn_source_topics WHERE chat=? AND topic=?", (chat,topic)
             ).fetchone() is not None
 
+    def set_ovn_topic_for_group(self, message, *, enabled=True):
+        """Bind only the sender's current topic. The caller checks the owner's or local admin's role."""
+        if message.get("edit_date") or not _direct_worker_author(message):
+            return "unauthorized"
+        chat = message.get("chat") or {}
+        topic = message.get("message_thread_id")
+        with self._write() as db:
+            if (chat.get("type") != "supergroup" or not chat.get("is_forum")
+                    or type(chat.get("id")) is not int or chat["id"] >= 0
+                    or not message.get("is_topic_message") or type(topic) is not int or topic <= 1):
+                return "wrong_topic"
+            chat_id = chat["id"]
+            if self.is_destination(chat_id) or self.is_roster_feed(chat_id):
+                return "reserved"
+            if enabled:
+                added = db.execute("INSERT OR IGNORE INTO ovn_source_topics(chat,topic) VALUES(?,?)",
+                                   (chat_id, topic)).rowcount
+                return "added" if added else "present"
+            removed = db.execute("DELETE FROM ovn_source_topics WHERE chat=? AND topic=?",
+                                 (chat_id, topic)).rowcount
+            return "removed" if removed else "absent"
+
     def revoke_sp_overnight(self, chat, topic, original_mid, *, verified_original=False):
         """A direct cancellation withdraws source evidence only, even across redelivery."""
         if type(original_mid) is not int or original_mid <= 0:
@@ -2433,6 +2455,7 @@ HELP = (
     "发 /ovn 查上午 11 点至次日凌晨 3 点前可以开单、连续有空 8 小时的当班编号。\n"
     "授权账号也可以私聊发 /now 查当前空档，发 /ovn 查过夜空档，发 /ovnbook 查看本营业日已订过夜单，点「复制表格」复制。\n"
     "在工作编号群直接回复原预约「取消」或「cc」，即可释放该编号的时段。\n"
+    "在新 SP 群的 JCIQ 话题发 /sp 开启 OVN 来源匹配，发 /unsp 解除本话题的单独绑定。\n"
     "在早班名单群中回复一份原名单，发 /rosterfeed。这个群里任何人发布的名单都能更新排班。\n"
     "负责人可用 /duty 查看当班名单，用 /duty 编号 编号 更新整份名单。\n"
     "在 SP 群发 MM 5pm 680，默认约 1 小时。两小时单写 MM 5pm 680 2小时 或 2h。查预约用 /agenda MM。\n"
@@ -2669,6 +2692,28 @@ class BookingBot:
         private = message["chat"]["type"] == "private"
         sender = message.get("from", {}).get("id")
         owner = bool(self.owner and self.owner == sender and not message.get("sender_chat"))
+        if command in {"/sp", "/unsp"}:
+            if not owner or message.get("edit_date") or not _direct_worker_author(message):
+                return
+            if args:
+                self.reply(message, f"请进入 SP 群的 JCIQ 话题，单独发送 {command}。")
+                return
+            status = self.db.set_ovn_topic_for_group(message, enabled=command == "/sp")
+            replies = {
+                "wrong_topic": "请进入 SP 群的 JCIQ 话题后再发送命令。",
+                "reserved": "这个群已用于工作编号或早班名单。请在 SP 群的 JCIQ 话题操作。",
+                "added": "已开启本话题的 OVN 来源匹配。",
+                "present": "本话题已开启 OVN 来源匹配。",
+                "removed": "已解除本话题的 OVN 来源匹配绑定。",
+                "absent": "本话题目前没有独立的 OVN 来源匹配绑定。",
+            }
+            if status == "unauthorized":
+                return
+            reply = replies[status]
+            if status in {"removed", "absent"} and self.db.is_source(chat, topic):
+                reply += " 本话题仍通过 /source 接单并识别来源。"
+            self.reply(message, reply)
+            return
         if command == "/ovnbook":
             if can_view_overnight_orders(message, self.owner, self.report_user_id):
                 if args:
@@ -3468,6 +3513,8 @@ def install(bot, owner_id=None):
             cmd, _, recipient = text.split(None, 1)[0].lower().partition("@")
             if recipient and recipient != username:
                 return False
+            if cmd in {"/sp", "/unsp"}:
+                return is_owner and _direct_worker_author(data)
             if cmd == "/ovnbook":
                 return can_view_overnight_orders(data, owner, report_user_id)
             if cmd in {"/now", "/ovn", "/times", "/list"}:
