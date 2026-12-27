@@ -127,6 +127,72 @@ def parse_order(text: str, sent_at: datetime, *, allow_past: bool = False) -> Or
 _WORK_SHIFT_END = re.compile(
     rf"(?:(?P<code>{_CODE})(?:[ \t]*[:：][ \t]*|[ \t]+|(?=放工)))?"
     r"(?:我?(?:已经|已)?放工了?|off)[。.!！]*", _FLAGS)
+# Standalone statements about this worker's availability. A booking time or a
+# question about somebody else's availability must not change a worker's status.
+_RESUME_CLOCK = (
+    r"(?P<clock>\d{1,2}(?:[.:]\d{2})?\s*[ap]m|\d{1,2}:\d{2}|"
+    r"(?:凌晨|早上|上午|中午|下午|傍晚|晚上|今晚)\s*(?:\d{1,2}|[一二两兩三四五六七八九十]{1,3})"
+    r"\s*[点點](?:半|\d{1,2}分?)?)"
+)
+_RESUME_EN = re.compile(
+    rf"(?:(?:i (?:can |will )?|can )?(?:start work|resume work)|"
+    rf"(?:i(?:'m| am) )?(?:available|ready|back)(?= (?:from|at) ))"
+    rf" (?:at |from )?{_RESUME_CLOCK}(?: mai ka[?？]?)?", _FLAGS)
+_RESUME_VERB = r"(?:开工|開工|上班|接单|接單|有空)"
+_RESUME_ZH_AFTER = re.compile(
+    rf"(?:我)?(?:要到|等到|改到|改成)?{_RESUME_CLOCK}\s*(?:才|再)?(?:开始|開始|能|可以|恢复|恢復)?{_RESUME_VERB}", _FLAGS)
+_RESUME_ZH_BEFORE = re.compile(
+    rf"我?(?:可以|恢复|恢復)?{_RESUME_VERB}(?:时间|時間)?(?:改到|改成|改为|改為|是|从|從)?\s*{_RESUME_CLOCK}", _FLAGS)
+_RESUME_SHORT = re.compile(rf"(?:改到|改成)\s*{_RESUME_CLOCK}", _FLAGS)
+
+
+def _resume_clock(text, day):
+    try:
+        clock = _hotel_clock(text, day)
+    except MorningFormatError:
+        match = re.fullmatch(
+            r"(凌晨|早上|上午|中午|下午|傍晚|晚上|今晚)\s*([0-9一二两兩三四五六七八九十]{1,3})\s*[点點](半|\d{1,2}分?)?", text)
+        if not match:
+            return None
+        period, number, minute = match.groups()
+        digits = "零一二三四五六七八九"
+        number = number.replace("两", "二").replace("兩", "二")
+        if number.isascii():
+            hour = int(number)
+        elif len(number) == 1 and number in digits[1:]:
+            hour = digits.index(number)
+        elif number in ("十", "十一", "十二"):
+            hour = {"十": 10, "十一": 11, "十二": 12}[number]
+        else:
+            return None
+        minute = 30 if minute == "半" else int((minute or "0").rstrip("分"))
+        if not 1 <= hour <= 12 or minute > 59:
+            return None
+        if period in ("晚上", "今晚") and (hour == 12 or hour <= 3):
+            hour %= 12
+        elif period in ("下午", "傍晚", "晚上", "今晚") or (period == "中午" and hour <= 2):
+            hour = hour % 12 + 12
+        elif period in ("凌晨", "上午", "早上"):
+            hour %= 12
+        clock = datetime.combine(day, time(hour, minute), MYT)
+    if clock.hour < 3 or clock.time() == time(3):
+        return clock + timedelta(days=1)
+    return clock if clock.hour >= 11 else None
+
+
+def parse_work_resume(text, posted):
+    if "\n" in text or len(text) > 100:
+        return None
+    text = " ".join(text.strip().rstrip(".!。！").split())
+    for pattern in (_RESUME_EN, _RESUME_ZH_BEFORE, _RESUME_ZH_AFTER, _RESUME_SHORT):
+        match = pattern.fullmatch(text)
+        if match:
+            clock = _resume_clock(match["clock"], duty_day(datetime.fromtimestamp(posted, MYT)))
+            if clock is not None:
+                return int(clock.timestamp()), pattern is _RESUME_SHORT
+    return None
+
+
 _WORK_EXTEND = re.compile(
     rf"(?:customer[ \t]+)?extend[ \t]+{_DURATION}(?:[ \t]*[1-9]\d?[ \t]*s)?"
     r"(?:[ \t]+(?:rm[ \t]*)?(?P<amount>\d{1,9}(?:\.\d{1,2})?))?", _FLAGS)
@@ -647,6 +713,16 @@ class Ledger:
                 code TEXT NOT NULL, starts INTEGER NOT NULL, ends INTEGER NOT NULL CHECK(ends > starts),
                 PRIMARY KEY(code,starts)
             );
+            CREATE TABLE IF NOT EXISTS work_resume_updates (
+                day TEXT NOT NULL, code TEXT NOT NULL, chat INTEGER NOT NULL, message_id INTEGER NOT NULL,
+                posted INTEGER NOT NULL, revision INTEGER NOT NULL, starts INTEGER NOT NULL,
+                ends INTEGER NOT NULL CHECK(ends>=starts), PRIMARY KEY(code,day,starts)
+            );
+            CREATE VIEW IF NOT EXISTS work_pauses AS
+                SELECT code,starts,ends FROM staff_pauses UNION ALL
+                SELECT code,starts,ends FROM work_resume_updates WHERE ends>starts;
+            CREATE VIEW IF NOT EXISTS reported_starts AS
+                SELECT day,code,MIN(ends) AS opens FROM work_resume_updates GROUP BY day,code;
             CREATE TABLE IF NOT EXISTS duty_shift_ends (
                 day TEXT NOT NULL, code TEXT NOT NULL, ended_at INTEGER NOT NULL,
                 PRIMARY KEY(day, code)
@@ -830,6 +906,50 @@ class Ledger:
                 "INSERT INTO staff_pauses(code,starts,ends) VALUES (?,?,?) "
                 "ON CONFLICT(code,starts) DO UPDATE SET ends=excluded.ends", (code, begin, finish),
             )
+
+    def record_work_resume(self, chat, mid, posted, revision, until, *, reply_mid=None,
+                           short=False, adopt_manual=False):
+        """Apply a worker's latest report. Revisions preserve time preceding their arrival."""
+        day = duty_day(datetime.fromtimestamp(posted, MYT))
+        if revision < posted or duty_day(datetime.fromtimestamp(revision, MYT)) != day:
+            return None
+        opening = _timestamp(datetime.combine(day, time(11), MYT))
+        closing = _timestamp(datetime.combine(day + timedelta(days=1), time(3), MYT))
+        begin = revision // 60 * 60
+        if not opening <= until <= closing or until < begin:
+            return None
+        with self._write() as db:
+            routes = db.execute("SELECT code FROM routes WHERE target=? LIMIT 2", (chat,)).fetchall()
+            if len(routes) != 1:
+                return None
+            code = routes[0]["code"]
+            key = (code, day.isoformat())
+            last = db.execute(
+                "SELECT * FROM work_resume_updates WHERE code=? AND day=? ORDER BY starts DESC LIMIT 1", key
+            ).fetchone()
+            if short and (not last or chat != last["chat"] or reply_mid != last["message_id"]):
+                return None
+            duplicate = db.execute(
+                "SELECT 1 FROM work_resume_updates WHERE code=? AND day=? AND chat=? AND message_id=? AND posted=?",
+                (*key, chat, mid, posted)).fetchone() if adopt_manual else None
+            if adopt_manual and duplicate:
+                # The worker may already have processed this source, then its correction.
+                db.execute("DELETE FROM staff_pauses WHERE code=? AND starts=? AND ends=?", (code, begin, until))
+            if last:
+                previous = (last["posted"], last["message_id"], last["revision"])
+                if (posted, mid, revision) <= previous or revision < last["revision"]:
+                    return code if duplicate else None
+                # Clip only the previous automatic pause. Independent manual pauses remain.
+                db.execute("UPDATE work_resume_updates SET ends=MIN(ends,?) "
+                           "WHERE code=? AND day=? AND starts=?", (begin, *key, last["starts"]))
+            if adopt_manual:
+                db.execute("DELETE FROM staff_pauses WHERE code=? AND starts=? AND ends=?", (code, begin, until))
+            db.execute(
+                """INSERT INTO work_resume_updates(code,day,chat,message_id,posted,revision,starts,ends)
+                   VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(code,day,starts) DO UPDATE SET chat=excluded.chat,
+                   message_id=excluded.message_id,posted=excluded.posted,revision=excluded.revision,
+                   ends=excluded.ends""", (*key, chat, mid, posted, revision, begin, until))
+            return code
 
     def end_work_shift(self, chat_id, source_timestamp, code=None) -> str | None:
         """End the bound worker's duty on the business day of the original post."""
@@ -1335,10 +1455,12 @@ class Ledger:
                     FROM segments JOIN duty_members USING (day)
                     JOIN routes USING (code) LEFT JOIN duty_windows AS w USING (day, code)
                     LEFT JOIN duty_shift_ends AS s USING (day, code)
-                    WHERE (w.code IS NULL OR (w.starts <= segments.starts AND w.ends >= segments.ends))
+                    LEFT JOIN reported_starts a USING (day,code)
+                    WHERE (w.code IS NULL OR (min(w.starts,coalesce(a.opens,w.starts)) <= segments.starts
+                                              AND w.ends >= segments.ends))
                     AND (s.ended_at IS NULL OR segments.ends <= s.ended_at)
                     AND NOT EXISTS (
-                        SELECT 1 FROM staff_pauses p WHERE p.code=duty_members.code
+                        SELECT 1 FROM work_pauses p WHERE p.code=duty_members.code
                           AND p.starts<segments.ends AND p.ends>segments.starts
                     )
                     AND NOT EXISTS (
@@ -1378,8 +1500,11 @@ class Ledger:
                         SELECT w.starts FROM duty_windows w JOIN staff USING (code)
                         WHERE w.day=:day AND w.starts>:now AND w.starts<:close
                         UNION ALL
-                        SELECT p.ends FROM staff_pauses p JOIN staff USING (code)
+                        SELECT p.ends FROM work_pauses p JOIN staff USING (code)
                         WHERE p.ends>:now AND p.ends<:close
+                        UNION ALL
+                        SELECT a.opens FROM reported_starts a JOIN staff USING (code)
+                        WHERE a.day=:day AND a.opens>:now AND a.opens<:close
                         UNION ALL
                         SELECT b.ends FROM bookings b JOIN staff USING (code)
                         WHERE b.state IN {OCCUPIED} AND b.ends>:now AND b.ends<:close
@@ -1407,13 +1532,14 @@ class Ledger:
             self._db.execute("BEGIN")
             shift = self._db.execute(
                 """SELECT r.code AS bound, d.day AS roster, m.code AS member,
-                          w.starts, w.ends, s.ended_at
+                          min(w.starts,coalesce(a.opens,w.starts)) AS starts, w.ends, s.ended_at
                    FROM (SELECT ? AS day, ? AS code) AS query
                    LEFT JOIN routes r USING (code)
                    LEFT JOIN duty_days d USING (day)
                    LEFT JOIN duty_members m USING (day,code)
                    LEFT JOIN duty_windows w USING (day,code)
-                   LEFT JOIN duty_shift_ends s USING (day,code)""",
+                   LEFT JOIN duty_shift_ends s USING (day,code)
+                   LEFT JOIN reported_starts a USING (day,code)""",
                 (day.isoformat(), key),
             ).fetchone()
             if shift["bound"] is None:
@@ -1425,7 +1551,7 @@ class Ledger:
                 (key, opening, closing + OVERNIGHT_LEAD_SECONDS),
             ).fetchall()
             pauses = self._db.execute(
-                "SELECT starts,ends FROM staff_pauses WHERE code=? AND ends>? AND starts<?",
+                "SELECT starts,ends FROM work_pauses WHERE code=? AND ends>? AND starts<?",
                 (key, opening, closing),
             ).fetchall()
 
@@ -1534,16 +1660,17 @@ class Ledger:
         with self._lock:
             rows = self._db.execute(
                 f"""WITH roster AS (
-                        SELECT m.code, o.flags, o.eligible, max(o.opens,?) AS first,
+                        SELECT m.code, o.flags, o.eligible, max(min(o.opens,coalesce(a.opens,o.opens)),?) AS first,
                                min(o.closes,?) AS closing, s.ended_at
                         FROM duty_members m LEFT JOIN duty_overnight o USING (day,code)
                         LEFT JOIN duty_shift_ends s USING (day,code)
+                        LEFT JOIN reported_starts a USING (day,code)
                         WHERE m.day=? AND (s.ended_at IS NULL OR s.ended_at>=?)
                     ), busy AS (
                         SELECT b.code,b.starts,b.ends FROM bookings b JOIN roster r USING (code)
                         WHERE b.state IN {OCCUPIED} AND b.ends>r.first AND b.starts<r.closing+?
                         UNION ALL
-                        SELECT p.code,p.starts,p.ends FROM staff_pauses p JOIN roster r USING (code)
+                        SELECT p.code,p.starts,p.ends FROM work_pauses p JOIN roster r USING (code)
                         WHERE p.ends>r.first AND p.starts<r.closing+?
                     )
                     SELECT NULL AS code, NULL AS flags, NULL AS first, NULL AS closing, NULL AS ended_at,
@@ -2418,6 +2545,15 @@ class BookingBot:
             if not edited and not message.get("edit_date"):
                 self.cancel_work_order(message)
             return True
+        if _direct_worker_author(message) and message.get("date"):
+            resume = parse_work_resume(text, message["date"])
+            if resume:
+                until, short = resume
+                reply = message.get("reply_to_message") or {}
+                reply_mid = reply.get("message_id") if reply.get("chat", {}).get("id") == chat else None
+                self.db.record_work_resume(chat, mid, message["date"], message.get("edit_date", message["date"]),
+                                           until, reply_mid=reply_mid, short=short)
+                return True
         if edited:
             if self.db.has_work_confirmation(chat, mid):
                 self.reply(message, "这笔已登记。编辑消息不会改动预约，如需更改或取消请联系负责人。")
