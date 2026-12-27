@@ -2197,8 +2197,16 @@ def _split_report_text(text, limit=4000):
     yield encoded[start:].decode("utf-16-le")
 
 
-def _slot_time(value, day, *, precise=False):
-    clock = value.strftime("%H:%M:%S" if precise and value.second else "%H:%M")
+def _slot_time(value, day, *, twelve_hour=False):
+    if twelve_hour:
+        clock = str(value.hour % 12 or 12)
+        if value.minute or value.second:
+            clock += f".{value.minute:02d}"
+        if value.second:
+            clock += f".{value.second:02d}"
+        clock += "am" if value.hour < 12 else "pm"
+    else:
+        clock = value.strftime("%H:%M")
     days = (value.date() - day).days
     if days == 1:
         return "次日 " + clock
@@ -2511,16 +2519,16 @@ class BookingBot:
             start = max(start, cutoff)
             begin = datetime.fromtimestamp(start, MYT)
             if kind == "travelling":
-                lines.append((start, f"{_slot_time(begin, day, precise=True)}  已出发，等待确认开单时间"))
+                lines.append((start, f"{_slot_time(begin, day, twelve_hour=True)}  已出发，等待确认开单时间"))
                 continue
             finish = datetime.fromtimestamp(end, MYT)
             end_day = finish.date() if begin.date() == finish.date() else day
-            end_label = _slot_time(finish, end_day, precise=True)
-            lines.append((start, f"{_slot_time(begin, day, precise=True)}–{end_label}  {labels[kind]}"))
+            end_label = _slot_time(finish, end_day, twelve_hour=True)
+            lines.append((start, f"{_slot_time(begin, day, twelve_hour=True)}–{end_label}  {labels[kind]}"))
         if schedule.ended_at is not None:
             status = "已放工"
             if schedule.ended_at >= cutoff:
-                end_label = _slot_time(datetime.fromtimestamp(schedule.ended_at, MYT), day, precise=True)
+                end_label = _slot_time(datetime.fromtimestamp(schedule.ended_at, MYT), day, twelve_hour=True)
                 status = f"{end_label}  {status}"
             lines.append((schedule.ended_at, status))
         if not lines and schedule.status == "ok":
