@@ -708,6 +708,7 @@ class OvernightOrder:
     supplement: Decimal | None
     total: Decimal | None
     status: str
+    code_flags: tuple[str | None, ...] = ()
 
 
 def _code(value):
@@ -1821,23 +1822,28 @@ class Ledger:
         # explicit Telegram tag and a later commercial header. The header wins.
         with self._lock:
             rows = self._db.execute(
-                """SELECT 0 AS kind, o.order_key AS key, o.agent, '' AS origin, o.service,
+                """WITH members AS (
+                   SELECT 0 AS kind, o.order_key AS key, o.agent, '' AS origin, o.service,
                           o.base_rm AS base, o.supplement_rm AS supplement, o.total_rm AS total,
                           b.id, b.code, b.starts, b.ends, b.state
                    FROM ovn_orders o JOIN ovn_order_members m USING(order_key)
-                   JOIN bookings b ON b.id=m.booking_id WHERE o.duty_day=?
+                   JOIN bookings b ON b.id=m.booking_id WHERE o.duty_day=:day
                    UNION ALL
                    SELECT 1, CAST(b.id AS TEXT), '', t.origin, 'OVN', b.amount, 0, b.amount,
                           b.id, b.code, b.starts, b.ends, b.state
                    FROM ovn_booking_tags t JOIN bookings b ON b.id=t.booking_id
-                   WHERE t.duty_day=? AND NOT EXISTS (
+                   WHERE t.duty_day=:day AND NOT EXISTS (
                        SELECT 1 FROM ovn_order_members m WHERE m.booking_id=b.id
                    )
                    UNION ALL
                    SELECT 2, p.order_key, p.agent, '', 'OVN', NULL, NULL, NULL,
                           b.id, b.code, b.starts, b.ends, b.state
                    FROM pending_ovn_pair_members p JOIN bookings b ON b.id=p.booking_id
-                   WHERE p.duty_day=? ORDER BY kind,key,id""", (day.isoformat(),) * 3
+                   WHERE p.duty_day=:day
+                   )
+                   SELECT m.*, r.flags FROM members m
+                   LEFT JOIN duty_overnight r ON r.day=:day AND r.code=m.code
+                   ORDER BY m.kind,m.key,m.id""", {"day": day.isoformat()}
             ).fetchall()
         ordered = []
         for _, members in groupby(rows, itemgetter("kind", "key")):
@@ -1858,7 +1864,8 @@ class Ledger:
             order = OvernightOrder(min(r["starts"] for r in active), max(r["ends"] for r in active),
                                    first["agent"], first["origin"], tuple(r["code"] for r in active),
                                    service, *(Decimal(str(first[k])) if first[k] is not None else None
-                                              for k in ("base", "supplement", "total")), "、".join(notes))
+                                              for k in ("base", "supplement", "total")), "、".join(notes),
+                                   code_flags=tuple(r["flags"] for r in active))
             ordered.append((order.start, first["id"], order))
         return [order for _, _, order in sorted(ordered, key=itemgetter(0, 1))]
 
@@ -2232,10 +2239,14 @@ def _report_rows(day, orders):
             if order.supplement:
                 price = f"RM{order.base:,f} + RM{order.supplement:,f} = {price}"
                 amount = f"{order.base:f}+{order.supplement:f}={order.total:f}"
-        row = "\n".join((" + ".join(order.codes) + " · " + source,
+        labels = order.codes
+        if order.code_flags:
+            labels = tuple(f"{flags} {code}" if flags else code
+                           for code, flags in zip(order.codes, order.code_flags, strict=True))
+        row = "\n".join((" + ".join(labels) + " · " + source,
                          slot, service, price))
         compact = _csv_row((slot, _report_cell(source),
-                            _report_cell("+".join(order.codes)), _report_cell(service), amount))
+                            _report_cell("+".join(labels)), _report_cell(service), amount))
         yield row, compact
 
 
