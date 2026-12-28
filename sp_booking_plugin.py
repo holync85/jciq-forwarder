@@ -417,14 +417,18 @@ _WORK_TIME_FIRST = re.compile(
 _WORK_SESSIONS_LAST = re.compile(
     rf"(?P<code>{_CODE})[ \t]+(?P<clock>{_AM_PM_CLOCK}|\d{{1,2}}:\d{{2}})[ \t]+"
     rf"(?P<price>(?:rm[ \t]*)?[0-9]+)[ \t]+{_DURATION}[ \t]*[1-9]\d?[ \t]*s", _FLAGS)
+_WORK_ORDER_NOTE = re.compile(
+    r"cash|现金|現金|tng|duitnow|bank transfer|转账|轉賬|"
+    r"(?:(?:中国人|中國人|华人|華人)[ \t]*)?(?:熟客|老客人?|回头客|回頭客)|"
+    r"(?:regular|returning|repeat) customer", _FLAGS)
 
 
-def _ordinary_work_line(text):
+def _ordinary_work_line(text, *, allow_source=True):
     """Normalize an ordinary native work order for the shared booking parser."""
     lines = [line.strip() for line in text.splitlines() if line.strip()]
-    if len(lines) == 1:
+    if lines and all(_WORK_ORDER_NOTE.fullmatch(note) for note in lines[1:]):
         line = lines[0]
-    elif (len(lines) == 2 and lines[0].lower() != "cc" and re.fullmatch(r"[^\s/@?？]{1,64}", lines[0])
+    elif (allow_source and len(lines) == 2 and lines[0].lower() != "cc" and re.fullmatch(r"[^\s/@?？]{1,64}", lines[0])
             and not _NONBOOKING.search(lines[0])):
         line = lines[1]
     else:
@@ -3578,11 +3582,12 @@ class BookingBot:
                 return  # A two-worker order can legitimately appear in either room.
         else:
             lines = [part.strip() for part in text.splitlines() if part.strip()]
-            if len(lines) != 1:
-                # A clock and amount can be split across lines in a native Telegram post.
-                if len(lines) != 2 or not re.fullmatch(_WORK_PRICE_FIELD, lines[1], _FLAGS):
-                    return
-            line = _ordinary_work_line(" ".join(lines))
+            # A clock and amount can also be split across lines in a native post.
+            if len(lines) == 2 and re.fullmatch(_WORK_PRICE_FIELD, lines[1], _FLAGS):
+                text = " ".join(lines)
+            line = _ordinary_work_line(text, allow_source=False)
+            if line is None:
+                return
             try:
                 order = parse_order(line, sent)
             except OrderError:
