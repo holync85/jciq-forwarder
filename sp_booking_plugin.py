@@ -126,7 +126,9 @@ def parse_order(text: str, sent_at: datetime, *, allow_past: bool = False) -> Or
 # Direct confirmations posted by a human in the assigned worker's own group.
 _WORK_SHIFT_END = re.compile(
     rf"(?:(?P<code>{_CODE})(?:[ \t]*[:：][ \t]*|[ \t]+|(?=放工)))?"
-    r"(?:我?(?:已经|已)?放工了?|off)[。.!！]*", _FLAGS)
+    r"(?:我?(?:已经|已)?放工了?|我(?:今天|今晚)?(?:现在|現在|已经|已經|已|先|要先)?(?:下班|收工)了?|"
+    r"(?:หนู|ฉัน|ผม)\s*เลิกงานแล้ว(?:ค่ะ|คะ|ครับ)?|"
+    r"i (?:am clocking out|have finished my shift)(?: for (?:today|the night))?|off)[。.!！]*", _FLAGS)
 _SELF_OFF = re.compile(
     r"(?:(?:brother|bro|boss|sorry|today|just now|now)[,!. \t]+)*"
     r"(?:(?:i (?:have|got|feel|am)|my) [a-z][a-z ,.'\t-]{0,80}?[,. \t]+)?"
@@ -475,6 +477,19 @@ def _can_record_work_reply(message, owner):
     )
 
 
+def _shift_review_reference(message, owner):
+    original = message.get("reply_to_message") or {}
+    if (not _direct_worker_author(original) or not _can_record_work_reply(message, owner)
+            or message.get("edit_date") or original.get("chat", {}).get("id") != message["chat"]["id"]
+            or source_topic(original) != source_topic(message)):
+        return None
+    mid, posted = original.get("message_id"), original.get("date")
+    if (type(mid) is int and 0 < mid < message["message_id"] and type(posted) is int
+            and 0 < posted <= message["date"]):
+        return mid, posted, source_topic(message)
+    return None
+
+
 def _work_confirmation_lines(message):
     if not group(message) or not _direct_worker_author(message):
         return None
@@ -493,6 +508,25 @@ def _work_overnight_lines(text):
 
 _WORK_CLOCK_FIELD = r"(?P<clock>\d{1,2}(?:[:.]\d{2}|\d{2})?[ \t]*[ap]m|\d{1,2}:\d{2})"
 _WORK_PRICE_FIELD = r"(?P<price>(?:rm[ \t]*)?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)"
+_BOOK_LABEL = r"(?:book(?:ed|ing)?\b|预约|預約|预订|預訂)[ \t:：-]*"
+_BOOK_CODE_CLOCK = rf"(?P<code>{_CODE})[ \t]+(?:at[ \t]+|@[ \t]*)?{_WORK_CLOCK_FIELD}"
+_EXPLICIT_BOOKING = re.compile(
+    rf"(?:{_BOOK_LABEL})?{_BOOK_CODE_CLOCK}[ \t,，]+(?:收[ \t]*)?{_WORK_PRICE_FIELD}"
+    r"(?:[ \t]+(?:(?P<duration>\d+(?:\.\d+)?(?:h|hrs?))|cash|bank|#b|#bank))?", _FLAGS)
+_MISSING_BOOKING_PRICE = re.compile(rf"{_BOOK_LABEL}{_BOOK_CODE_CLOCK}", _FLAGS)
+_REVIEW_CHECKIN = re.compile(
+    r"(?:in|check[ -]?in)[ \t]*(?:#?[1-9]\d?(?:\.\d{1,2})?[ \t]*(?:/|[ \t]+)[ \t]*)?"
+    r"(?:rm[ \t]*)?[1-9]\d{1,5}(?:[ \t]+#?(?:bank|cash|b|trf|transfer))?", _FLAGS)
+_REVIEW_SHIFT = re.compile(
+    r"(?:(?:hi|boss|brother|sorry|today|now)[ ,!]+)*(?:i(?:['’]m| am)?\s+(?:(?:will|already|just|have|am)\s+)?"
+    r"(?:(?:start(?:ing)?|finish(?:ed|ing)?|stop(?:ped|ping)?|resume|end(?:ed|ing)?)\s+(?:work(?:ing)?|my shift)\b"
+    r"|(?:off duty|off work|done for (?:today|the day)|clock(?:ed|ing)? (?:in|out))\b)"
+    r"|my (?:work )?shift (?:starts?|ends?|begins?|finishes?)\b|"
+    r"我(?:今天|今晚|现在|現在|刚刚|剛剛|已经|已經|要|先|打算|准备|準備|想|\s)*(?:收工|放工|下班|上班|开工|開工)|"
+    r"(?:วันนี้)?(?:หนู|ฉัน|ผม)\s*(?:จะ|เพิ่ง|ขอ)?\s*(?:เลิกงาน|เข้างาน|เริ่มงาน|เริ่มทำงาน))", _FLAGS)
+_REVIEW_QUESTION = re.compile(
+    r"[?？]|(?:吗|嗎|是否|如果|几点|幾點|ไหม|หรือเปล่า)|"
+    r"\b(?:if|whether|what|why|how|when|maybe|might|not|never|yesterday|example)\b|n['’]t\b", _FLAGS)
 _WORK_PACKAGE_FIELD = rf"{_DURATION}(?:[ \t]*[1-9]\d?[ \t]*s)?"
 _WORK_TIME_LAST = re.compile(
     rf"(?P<code>{_CODE})[ \t]+{_WORK_PACKAGE_FIELD}[ \t]+{_WORK_PRICE_FIELD}[ \t]+{_WORK_CLOCK_FIELD}", _FLAGS)
@@ -1063,6 +1097,8 @@ def _overnight_match_fields(order):
 class Ledger:
     def __init__(self, path):
         self._lock = threading.RLock()
+        self._closing = False
+        self._stop_review_worker = None
         self._db = sqlite3.connect(
             path, isolation_level=None, timeout=15, check_same_thread=False
         )
@@ -1329,6 +1365,11 @@ class Ledger:
 
     def close(self):
         with self._lock:
+            self._closing = True
+            stop_worker = self._stop_review_worker
+        if stop_worker:
+            stop_worker()
+        with self._lock:
             self._db.close()
 
     @contextmanager
@@ -1485,7 +1526,7 @@ class Ledger:
         return self._record_order_review(chat, mid, posted, group_code, foreign_code, "wrong_room", topic)
 
     def flag_unbooked_review(self, chat, mid, posted, group_code, reason, *, topic=None):
-        if reason not in {"unparsed", "conflict", "checkin"}:
+        if reason not in {"unparsed", "conflict", "checkin", "shift"}:
             raise ValueError("Unknown booking review reason")
         return self._record_order_review(chat, mid, posted, group_code, "", reason, topic)
 
@@ -1596,8 +1637,19 @@ class Ledger:
                 "ON CONFLICT(code,starts) DO UPDATE SET ends=excluded.ends", (code, begin, finish),
             )
 
+    @staticmethod
+    def _resolve_shift_review(db, reference, chat, code, day):
+        if reference is not None:
+            mid, posted, topic = reference
+            db.execute("""UPDATE work_order_reviews SET closed=1
+                          WHERE chat=? AND message_id=? AND posted=? AND group_code=? AND day=?
+                            AND reason='shift' AND closed=0 AND EXISTS (
+                                SELECT 1 FROM work_review_alerts a
+                                WHERE a.case_id=work_order_reviews.id AND a.topic IS ?)""",
+                       (chat, mid, posted, code, day, topic))
+
     def record_work_resume(self, chat, mid, posted, revision, until, *, reply_mid=None,
-                           short=False, adopt_manual=False):
+                           short=False, adopt_manual=False, review_reference=None):
         """Apply a worker's latest report. Revisions preserve time preceding their arrival."""
         day = duty_day(datetime.fromtimestamp(posted, MYT))
         if revision < posted or duty_day(datetime.fromtimestamp(revision, MYT)) != day:
@@ -1642,6 +1694,7 @@ class Ledger:
                    message_id=excluded.message_id,posted=excluded.posted,revision=excluded.revision,
                    ends=excluded.ends,retrospective_start=excluded.retrospective_start""",
                 (*key, chat, mid, posted, revision, begin, max(begin, until), until if until < begin else None))
+            self._resolve_shift_review(db, review_reference, chat, code, day.isoformat())
             return code
 
     def record_overnight_only(self, chat, mid, posted):
@@ -1658,7 +1711,7 @@ class Ledger:
                 (day, code, posted, chat, mid))
             return code
 
-    def end_work_shift(self, chat_id, source_timestamp, code=None) -> str | None:
+    def end_work_shift(self, chat_id, source_timestamp, code=None, *, review_reference=None) -> str | None:
         """End the bound worker's duty on the business day of the original post."""
         day = duty_day(datetime.fromtimestamp(source_timestamp, _LEDGER_MYT)).isoformat()
         code = _code(code) if code is not None else None
@@ -1681,6 +1734,7 @@ class Ledger:
                    WHERE day=? AND chat=? AND code=? AND status='pending' AND posted<=?""",
                 (day, chat_id, bound_code, source_timestamp),
             )
+            self._resolve_shift_review(db, review_reference, chat_id, bound_code, day)
             return bound_code
 
     def set_default(self, minutes, code=None):
@@ -3749,12 +3803,14 @@ class BookingBot:
 
     @staticmethod
     def review_reason(row):
+        if row["reason"] == "shift":
+            return "这条上班或放工消息未能确定生效时间。请本人或负责人直接回复原消息，写「放工」或「上班 9pm」并换成实际时间。"
         if row["reason"] == "checkin":
             return "这条签到没有匹配到唯一可登记的预约。请核对对应的原单、金额和时长。"
         if row["reason"] == "conflict":
             return "这个时段已有预约，新单未登记。请核对两单的时间。"
         if row["reason"] == "unparsed":
-            return "看到了编号、时间和金额，但未能登记。请原发单人或负责人直接回复原单，写「编号 时间 金额」，超过一小时请加时长。"
+            return "这条预约尚未登记。请原发单人或负责人直接回复原单，写「编号 时间 金额」，超过一小时请加时长。"
         return f"原单写了 {row['foreign_code']}，与本群绑定不符。请核对编号。"
 
     def review_orders(self, message, args):
@@ -4171,9 +4227,47 @@ class BookingBot:
             self.reply(message, "本群有多条 Mirror 等待确认，请直接回复对应的原单。")
         return result != "unmatched"
 
+    def review_unhandled_work_signal(self, message):
+        """Escalate a recognizable business signal only after all ordinary handlers have had their turn."""
+        posted = message.get("date")
+        if type(posted) is not int or posted <= 0 or not _direct_worker_author(message):
+            return
+        text = (message.get("text") or (message.get("caption") if message.get("photo") else "") or "").strip()
+        if not text or len(text) > 200 or _REVIEW_QUESTION.search(text):
+            return
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        if any(not _is_work_order_note(line) and line.casefold() != "cash desk" for line in lines[1:]):
+            return
+        text = lines[0]
+        booking = _MISSING_BOOKING_PRICE.fullmatch(text) or _EXPLICIT_BOOKING.fullmatch(text)
+        if _NUMBERED_IN.fullmatch(text) or _REVIEW_CHECKIN.fullmatch(text) or text.casefold() == "in":
+            reason = "checkin"
+        elif _REVIEW_SHIFT.match(text):
+            reason = "shift"
+        elif booking:
+            reason = "unparsed"
+        else:
+            return
+        chat, mid = message["chat"]["id"], message["message_id"]
+        topic = source_topic(message)
+        codes = self.db.work_codes(chat)
+        if (len(codes) != 1 or (booking and booking["code"].upper() != codes[0])
+                or self.db.is_ovn_source(chat, topic) or self.db.is_roster_feed(chat)):
+            return
+        if reason == "shift" and parse_work_resume(text, posted):
+            # A parsed resume can be intentionally ignored when replaying an older or duplicate update.
+            return
+        self.db.flag_unbooked_review(chat, mid, posted, codes[0], reason, topic=topic)
+
     def observe_work_order(self, message, *, edited=False):
         if not self.owner or not group(message):
             return False
+        observed = self._apply_work_order(message, edited=edited)
+        if not observed and not edited and not message.get("edit_date"):
+            self.review_unhandled_work_signal(message)
+        return observed
+
+    def _apply_work_order(self, message, *, edited):
         self.observe_sp_overnight(message, edited=edited)
         chat, mid = message["chat"]["id"], message["message_id"]
         text = (message.get("text") or "").strip()
@@ -4216,7 +4310,8 @@ class BookingBot:
                 if short and reply_mid and _answers_shift_question(message, reply, text):
                     short = False
                 if self.db.record_work_resume(chat, mid, message["date"], message.get("edit_date", message["date"]),
-                                              until, reply_mid=reply_mid, short=short):
+                                              until, reply_mid=reply_mid, short=short,
+                                              review_reference=_shift_review_reference(message, self.owner)):
                     return True
         if edited and self.db.has_work_confirmation(chat, mid):
             self.reply(message, "这笔已登记。编辑消息不会改动预约，如需更改或取消请联系负责人。")
@@ -4244,20 +4339,12 @@ class BookingBot:
             if len(codes) == 1:
                 self.db.flag_unbooked_review(chat,mid,message["date"],codes[0],"checkin",topic=source_topic(message))
             return True
-        if (text.lower().endswith(" #b") and _direct_worker_author(message)
-                and not message.get("edit_date") and message.get("date")):
-            checkin = _NUMBERED_IN.fullmatch(text[:-3].rstrip())
-            if checkin and checkin["amount"]:
-                codes = self.db.work_codes(chat)
-                topic = source_topic(message)
-                if (len(codes) == 1 and not self.db.is_ovn_source(chat, topic)
-                        and not self.db.is_roster_feed(chat)):
-                    self.db.flag_unbooked_review(chat, mid, message["date"], codes[0], "checkin", topic=topic)
         shift_end = _WORK_SHIFT_END.fullmatch(text)
         self_off = _SELF_OFF.fullmatch(text) and not _UNCERTAIN_OFF.search(text)
         if (self_off or shift_end) and not message.get("edit_date") and _direct_worker_author(message):
             code = None if self_off else shift_end["code"]
-            return self.db.end_work_shift(chat, message["date"], code) is not None
+            return self.db.end_work_shift(chat, message["date"], code,
+                                          review_reference=_shift_review_reference(message, self.owner)) is not None
         if (("\n" in text or text.lower().startswith("book ")) and _direct_worker_author(message)
                 and self.db.is_destination(chat)):
             try:
@@ -4278,6 +4365,16 @@ class BookingBot:
                 self.reply(message, str(error))
                 return True
         order_line = _ordinary_work_line(text)
+        body = text or ((message.get("caption") or "").strip() if message.get("photo") else "")
+        explicit = _EXPLICIT_BOOKING.fullmatch(body) if len(body) <= 200 else None
+        review_text = text
+        if (explicit and _direct_worker_author(message) and self.db.work_codes(chat) == [explicit["code"].upper()]
+                and not self.db.is_roster_feed(chat) and not self.db.is_ovn_source(chat, source_topic(message))):
+            price = explicit["price"].lower().removeprefix("rm").replace(",", "").strip()
+            if Decimal(price) <= 0:
+                return True
+            order_line = f"{explicit['code']} {explicit['clock']} {price} {explicit['duration'] or ''}".strip()
+            review_text = order_line
         if order_line is None:
             self.observe_work_overnight(message)
             self.review_unbooked_work_order(message, text, "unparsed")
@@ -4297,14 +4394,14 @@ class BookingBot:
         try:
             order = parse_order(order_line, datetime.fromtimestamp(message["date"], MYT))
         except OrderError as error:
-            if not self.review_unbooked_work_order(message, text, "unparsed"):
+            if not self.review_unbooked_work_order(message, review_text, "unparsed"):
                 self.reply(message, str(error))
             return True
         if order is not None and not order.overnight:
             result = self.db.reserve(chat, mid, order.code, order.start, order.minutes, order.amount, work_confirmed=True)
             if message.get("reply_to_message") and result.status in {"new", "matched", "duplicate", "observed"}:
                 self.db.link_reviewed_work_reply(message, order, self.owner)
-            if result.status == "conflict" and not self.review_unbooked_work_order(message, text, "conflict"):
+            if result.status == "conflict" and not self.review_unbooked_work_order(message, review_text, "conflict"):
                 self.reply(message, f"{order.code} 的这个时段已有预约，本条未新增。请负责人核对原单。")
         return True
 
@@ -4551,10 +4648,12 @@ def install(bot, owner_id=None):
 
     roster_content = ["text", "photo", "video", "animation", "document"]
 
-    def send_review_alerts():
+    def send_review_alerts(stopped=None):
         # This runs outside the ordered database update and outside the write lock.
-        now = datetime.now(MYT)
         for _ in range(4):
+            if stopped is not None and stopped.is_set():
+                return
+            now = datetime.now(MYT)
             row = db.claim_review_alert(now)
             if row is None:
                 return
@@ -4568,9 +4667,43 @@ def install(bot, owner_id=None):
                 db.finish_review_alert(row, retry_at=_timestamp(now) + max(1, delay))
                 return
             except SendUncertain:
-                # Keep the lease and the case. A later update can retry the same reference.
+                # Keep the lease and retry the same case after its lease expires.
                 return
             db.finish_review_alert(row)
+
+    # Start the retry loop only while the live receiver is polling. Merely opening
+    # a ledger for a backfill or installing a test host must never send queued alerts.
+    polling = getattr(bot, "infinity_polling", None)
+    if callable(polling):
+        def poll_with_review_alerts(*args, **kwargs):
+            stopped = threading.Event()
+
+            def retry_alerts():
+                while not stopped.is_set():
+                    try:
+                        send_review_alerts(stopped)
+                    except Exception:
+                        log.exception("待核对提醒发送失败，下次重试。")
+                    stopped.wait(30)
+
+            thread = threading.Thread(target=retry_alerts, name="booking-review-alerts", daemon=True)
+
+            def stop_worker():
+                stopped.set()
+                thread.join()
+
+            with db._lock:
+                if db._closing:
+                    raise RuntimeError("预约数据库已关闭。")
+                thread.start()
+                db._stop_review_worker = stop_worker
+            try:
+                return polling(*args, **kwargs)
+            finally:
+                stop_worker()
+                with db._lock:
+                    db._stop_review_worker = None
+        bot.infinity_polling = poll_with_review_alerts
 
     def observe_group_message(message, edited=False):
         try:
