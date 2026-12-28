@@ -238,6 +238,26 @@ _ROOM_REQUEST = re.compile(rf"(?P<code>{_CODE})\s+房[号號]\s+(?:rm\s*)?(?P<am
 _JOB_NUMBER = r"(?P<job>[1-9]\d?(?:\.\d{1,2})?)"
 _NUMBERED_IN = re.compile(rf"in\s*{_JOB_NUMBER}(?:(?:/|\s+)(?:rm\s*)?(?P<amount>[1-9]\d{{0,5}}))?", _FLAGS)
 _NUMBERED_OUT = re.compile(rf"out\s*{_JOB_NUMBER}(?:(?:/|\s+)(?:rm\s*)?(?P<amount>[1-9]\d{{0,5}}))?", _FLAGS)
+_WORK_PACKAGE_CHANGE = re.compile(
+    rf"(?P<worker>[\w@'-]{{1,40}})[ \t]+change[ \t]+{_DURATION}[ \t]*[1-9]\d?[ \t]*s"
+    r"[ \t]+\([ \t]*rm[ \t]*(?P<amount>[1-9]\d{0,5})[ \t]*\)", re.IGNORECASE)
+
+
+def _local_package_worker(message, label, code):
+    # A native text mention identifies who may start this package. Verify the
+    # visible name against the group's bound number and title even for mentions.
+    title = message["chat"].get("title", "")
+    if label.upper() != code and not re.search(
+            rf"(?<![a-zA-Z0-9]){re.escape(code)}\s*[-–—]\s*{re.escape(label)}(?!\w)", title, re.IGNORECASE):
+        return False, None
+    for entity in message.get("entities", []):
+        if entity.get("offset") == 0 and entity.get("type") == "text_mention":
+            user = entity.get("user") or {}
+            if (entity.get("length") != len(label.encode("utf-16-le")) // 2 or user.get("is_bot")
+                    or type(user.get("id")) is not int or user["id"] <= 0):
+                return False, None
+            return True, user["id"]
+    return True, None
 _OUTCALL_NOTE = re.compile(
     rf"(?P<code>{_CODE})[ \t]+(?P<h>\d{{1,2}}(?:\.5)?)[ \t]*(?:hours?|hrs?|h)"
     r"(?:[ \t]*[1-9]\d?[ \t]*s)?[ \t]*\n[\s]*司机收[ \t]*(?:RM[ \t]*)?"
@@ -1181,6 +1201,11 @@ class Ledger:
         """)
         # Existing databases predate tracking edits that change a roster's date.
         with self._write() as db:
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(room_requests)")}
+            if "minutes" not in columns:
+                db.execute("ALTER TABLE room_requests ADD COLUMN minutes INTEGER")
+            if "worker_user" not in columns:
+                db.execute("ALTER TABLE room_requests ADD COLUMN worker_user INTEGER")
             columns = {row["name"] for row in db.execute("PRAGMA table_info(work_order_reviews)")}
             if "reason" not in columns:
                 db.execute("ALTER TABLE work_order_reviews ADD COLUMN reason TEXT NOT NULL DEFAULT 'wrong_room'")
@@ -1353,7 +1378,7 @@ class Ledger:
         return self._record_order_review(chat, mid, posted, group_code, foreign_code, "wrong_room", topic)
 
     def flag_unbooked_review(self, chat, mid, posted, group_code, reason, *, topic=None):
-        if reason not in {"unparsed", "conflict"}:
+        if reason not in {"unparsed", "conflict", "checkin"}:
             raise ValueError("Unknown booking review reason")
         return self._record_order_review(chat, mid, posted, group_code, "", reason, topic)
 
@@ -1789,9 +1814,11 @@ class Ledger:
 
     def ordinary_visit(self, message, text):
         request = _ROOM_REQUEST.fullmatch(text)
-        arrived = _NUMBERED_IN.fullmatch(text)
-        departed = _NUMBERED_OUT.fullmatch(text)
-        if not (request or arrived or departed) or not _direct_worker_author(message) or message.get("edit_date"):
+        package = _WORK_PACKAGE_CHANGE.fullmatch(text)
+        visit_text = re.sub(r"[ \t]+#b$", "", text, flags=_FLAGS)
+        arrived = _NUMBERED_IN.fullmatch(visit_text)
+        departed = _NUMBERED_OUT.fullmatch(visit_text)
+        if not (request or package or arrived or departed) or not _direct_worker_author(message) or message.get("edit_date"):
             return False
         chat, mid, posted = message["chat"]["id"], message["message_id"], message["date"]
         topic, sender = source_topic(message) or 0, message["from"]["id"]
@@ -1806,6 +1833,18 @@ class Ledger:
             if len(codes) != 1:
                 return False
             code = codes[0]
+            if package:
+                routed, worker = _local_package_worker(message, package["worker"], code)
+                if not routed or self.is_ovn_source(chat, source_topic(message)) or self.is_roster_feed(chat):
+                    return False
+                try:
+                    minutes = duration_minutes(package)
+                except OrderError:
+                    return False
+                db.execute("""INSERT OR IGNORE INTO room_requests(chat,mid,topic,code,posted,amount,minutes,worker_user)
+                              VALUES(?,?,?,?,?,?,?,?)""",
+                           (chat, mid, topic, code, posted, package["amount"], minutes, worker))
+                return True
             if request:
                 if request["code"].upper() != code:
                     return False
@@ -1834,16 +1873,19 @@ class Ledger:
             # reply can also identify an older request in the same shift.
             boundary = _timestamp(datetime.combine(date.fromisoformat(day), time(3), MYT))
             oldest = boundary if reference is not None else max(boundary, posted-3600)
-            requests = db.execute("""SELECT mid,amount FROM room_requests WHERE chat=? AND topic=? AND code=?
+            requests = db.execute("""SELECT mid,amount,minutes FROM room_requests WHERE chat=? AND topic=? AND code=?
                                      AND (? IS NULL OR amount=?) AND closed=0 AND mid<? AND posted BETWEEN ? AND ?
+                                     AND (minutes IS NULL OR ((? IS NOT NULL OR mid=?) AND (worker_user IS NULL OR worker_user=?)))
                                      AND (? IS NULL OR mid=?) LIMIT 2""",
-                                  (chat, topic, code, amount, amount, mid, oldest, posted, reference, reference)).fetchall()
+                                  (chat, topic, code, amount, amount, mid, oldest, posted,
+                                   amount, reference, sender, reference, reference)).fetchall()
             if len(requests) > 1:
                 return False
             if requests:
                 amount = requests[0]["amount"]
             elif not amount and reference is None:
                 return False
+            minutes = requests[0]["minutes"] if requests else None
             if reference is not None and not requests:
                 choices = self._work_reply_candidates(db,chat,reference)
                 matches = [r for r in choices if r["code"] == code and r["state"] == "sent" and not r["overnight"]
@@ -1853,15 +1895,27 @@ class Ledger:
                     AND b.state='sent' AND b.amount=? AND b.starts<=? AND b.ends>? AND NOT {IS_OVERNIGHT_BOOKING}
                     AND NOT EXISTS(SELECT 1 FROM work_outcalls o WHERE o.booking_id=b.id)
                     AND NOT EXISTS(SELECT 1 FROM work_extensions e WHERE e.chat=b.source_chat AND e.message_id=b.source_message)
-                    LIMIT 2""", (code,chat,amount,stamp if requests else stamp+900,stamp)).fetchall()
+                    LIMIT 2""", (code,chat,amount,stamp if requests and not minutes else stamp+900,stamp)).fetchall()
             if len(matches) > 1 or not matches and not requests:
                 return False
+            if minutes:
+                end = stamp + minutes * 60
+                overlaps = db.execute(f"""
+                    SELECT 1 FROM bookings b WHERE b.code=:code AND b.state IN {OCCUPIED}
+                      AND b.id!=:existing AND b.ends>:start
+                      AND (b.starts<:end OR (b.starts<:standby AND {IS_OVERNIGHT_BOOKING}))
+                    UNION ALL SELECT 1 FROM outcall_travel WHERE code=:code AND starts<:end AND ends>:start
+                    LIMIT 1""", {"code": code, "start": stamp, "end": end, "standby": end + OVERNIGHT_LEAD_SECONDS,
+                                 "existing": matches[0]["id"] if matches else -1}).fetchone()
+                if overlaps:
+                    return False
             if matches:
                 row = matches[0]
                 bid = row["id"]
                 if db.execute("SELECT 1 FROM ordinary_visits WHERE booking_id=?", (bid,)).fetchone():
                     return False
-                db.execute("UPDATE bookings SET starts=?,ends=? WHERE id=?", (stamp,stamp+row["ends"]-row["starts"],bid))
+                seconds = minutes * 60 if minutes else row["ends"] - row["starts"]
+                db.execute("UPDATE bookings SET starts=?,ends=? WHERE id=?", (stamp,stamp+seconds,bid))
             else:
                 original = requests[0]["mid"]
                 if self.lookup(chat, original) or db.execute(
@@ -1869,7 +1923,7 @@ class Ledger:
                     return False
                 bid = db.execute("""INSERT INTO bookings(source_chat,source_message,code,starts,ends,amount,
                     target_chat,target_message,state) VALUES(?,?,?,?,?,?,?,?,'sent')""",
-                    (chat,original,code,stamp,stamp+3600,amount,chat,original)).lastrowid
+                    (chat,original,code,stamp,stamp+(minutes or 60)*60,amount,chat,original)).lastrowid
             if requests:
                 original = requests[0]["mid"]
                 db.execute("UPDATE room_requests SET closed=1 WHERE chat=? AND mid=?", (chat,original))
@@ -3389,6 +3443,8 @@ class BookingBot:
 
     @staticmethod
     def review_reason(row):
+        if row["reason"] == "checkin":
+            return "这条签到没有匹配到唯一可登记的预约。请核对对应的原单、金额和时长。"
         if row["reason"] == "conflict":
             return "这个时段已有预约，新单未登记。请核对两单的时间。"
         if row["reason"] == "unparsed":
@@ -3831,6 +3887,15 @@ class BookingBot:
             return True
         if self.db.ordinary_visit(message, text):
             return True
+        if (text.lower().endswith(" #b") and _direct_worker_author(message)
+                and not message.get("edit_date") and message.get("date")):
+            checkin = _NUMBERED_IN.fullmatch(text[:-3].rstrip())
+            if checkin and checkin["amount"]:
+                codes = self.db.work_codes(chat)
+                topic = source_topic(message)
+                if (len(codes) == 1 and not self.db.is_ovn_source(chat, topic)
+                        and not self.db.is_roster_feed(chat)):
+                    self.db.flag_unbooked_review(chat, mid, message["date"], codes[0], "checkin", topic=topic)
         shift_end = _WORK_SHIFT_END.fullmatch(text)
         if shift_end and not message.get("edit_date") and _direct_worker_author(message):
             return self.db.end_work_shift(chat, message["date"], shift_end["code"]) is not None
