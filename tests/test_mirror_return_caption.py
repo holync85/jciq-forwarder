@@ -37,6 +37,7 @@ class MirrorReturnedCustomerPhotoTest(unittest.TestCase):
         self.offer_and_decline()
         payment = self.return_and_bank()
         self.assertEqual(self.db.upcoming('283', at(19)), [])
+        self.wire.reset_mock()
         for _ in range(2):
             self.photo(payment)
         row, = self.db.upcoming('283', at(19))
@@ -45,6 +46,9 @@ class MirrorReturnedCustomerPhotoTest(unittest.TestCase):
         self.assertTrue(self.db.has_work_confirmation(mirror.ROOMS['283'], 6897))
         self.assertEqual(self.db.open_order_reviews(mirror.fixture.DAY), [])
         self.assertEqual(self.db.overnight_orders(mirror.fixture.DAY), [])
+        self.assertFalse(any('/review' in str(call) for call in self.wire.call_args_list))
+        self.post(None, 7000, '/now', at(19, 49), sender={'id': mirror.fixture.OWNER})
+        self.assertIn('283👉8:45pm', self.wire.call_args.args[1]['text'])
 
     def test_receipt_needs_matching_author_price_and_safe_local_payment_reply(self):
         self.offer_and_decline()
