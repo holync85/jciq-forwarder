@@ -228,7 +228,29 @@ class TestWorkOvernight(unittest.TestCase):
         self.wire.assert_not_called()
         self.original('T72 12am 250', mid=7, topic=4)
         self.assertEqual(self.db.lookup(GROUP, 7).target_chat, -18)
-        self.assertEqual(self.wire.call_args_list[0].args[1]['chat_id'], -18)
+        self.wire.assert_not_called()
+
+    def test_sp_order_is_silent_and_blocks_one_hour_in_both_groups(self):
+        # A plain SP booking has no target message. A later native copy anchors cancellation.
+        self.db.set_route('977', GROUP)
+        posted = NOW.replace(hour=13, minute=18)
+        booking.datetime.now.return_value = posted
+        self.db.import_duty(posted.date(), ['977'], int(posted.timestamp()), 1, int(posted.timestamp()))
+        start = posted.replace(minute=45)
+        patch('test_source_topics.datetime', wraps=datetime).start().now.return_value = posted
+        order = '977 145pm 250'
+        self.original(order, mid=22, chat=SOURCE)
+        row = self.db.lookup(SOURCE, 22)
+        self.assertEqual((row.start, row.end, row.state, row.target_message),
+                         (start, start + timedelta(hours=1), 'sent', None))
+        self.assertEqual(self.db.available_codes(start, 60), [])
+        self.original(order, mid=22, chat=SOURCE)
+        self.original(order, mid=39)
+        self.assertEqual(self.count(), 1)
+        self.assertTrue(self.db.has_work_confirmation(GROUP, 39))
+        self.wire.assert_not_called()
+        self.original('cc', mid=40, reply_to_message={'message_id': 39, 'chat': {'id': GROUP}})
+        self.assertEqual(self.db.available_codes(start, 60), ['977'])
 
     def test_work_ordinary_reconciles_preexisting_operator_marker_and_future_sp_event(self):
         midnight = (NOW + timedelta(days=1)).replace(hour=0, minute=0)
@@ -241,9 +263,7 @@ class TestWorkOvernight(unittest.TestCase):
         self.assertTrue(self.db.has_work_confirmation(GROUP, 11))
         self.wire.assert_not_called()
         self.original('T71 12am 250', mid=12, chat=SOURCE)
-        self.assertEqual(self.wire.call_count, 1)
-        self.assertEqual(self.wire.call_args.args[1]['chat_id'], SOURCE)
-        self.assertIn('已登记', self.wire.call_args.args[1]['text'])
+        self.wire.assert_not_called()
         self.assertEqual(self.count(), 1)
         self.assertTrue(self.db.cancel(original.id))
         self.original('T71 12am 250.00', mid=11)
@@ -262,7 +282,7 @@ class TestWorkOvernight(unittest.TestCase):
         # A repost in a second SP can use the exact work-confirmed reservation.
         self.db.add_source(-42)
         self.original('T71 12am 250', mid=15, chat=-42)
-        self.assertIn('已登记', self.wire.call_args.args[1]['text'])
+        self.wire.assert_not_called()
         self.original('T71 12am 250 2h', mid=13)
         self.assertIn('已有预约', self.wire.call_args.args[1]['text'])
         self.assertEqual(self.count(), 1)
