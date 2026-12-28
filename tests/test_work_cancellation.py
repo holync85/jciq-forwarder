@@ -71,15 +71,31 @@ class TestWorkCancellation(unittest.TestCase):
         self.assertIn('未释放', self.wire.call_args.args[1]['text'])
         self.assertEqual(self.db.get(bid).state, 'sent')
 
-    def test_sp_delivery_anchor_and_worker_receipt_both_remain_valid(self):
+    def test_historic_sp_delivery_anchor_and_worker_receipt_both_remain_valid(self):
         self.original('T71 12am 250', mid=2, chat=work.SOURCE)
         row = self.db.lookup(work.SOURCE, 2)
+        with self.db._write() as db:
+            db.execute('UPDATE bookings SET target_message=321 WHERE id=?', (row.id,))
         self.original('T71 12am 250', mid=10)
-        self.cancel(row.target_message, 700, 'cc')
+        self.cancel(321, 700, 'cc')
         self.assertEqual(self.db.get(row.id).state, 'cancelled')
         self.cancel(10, 701, '取消')
         self.assertIn('已不占用时段', self.wire.call_args.args[1]['text'])
         self.assertTrue(self.db.has_work_confirmation(work.GROUP, 10))
+
+    def test_redelivery_of_legacy_sp_orders_never_sends_or_releases_them(self):
+        for hour, state in ((20, 'held'), (21, 'sending'), (22, 'uncertain')):
+            with self.subTest(state=state):
+                start = work.NOW.replace(hour=hour, minute=0)
+                row = self.db.reserve(work.SOURCE, hour, 'T71', start, 60, '250').booking
+                if state != 'held':
+                    self.assertTrue(self.db.claim(row.id))
+                if state == 'uncertain':
+                    self.assertTrue(self.db.mark_uncertain(row.id))
+                self.original(f'T71 {hour}:00 250', mid=hour, chat=work.SOURCE)
+                self.wire.assert_not_called()
+                self.assertEqual([r.id for r in self.db.upcoming('T71', start)], [row.id])
+                self.assertIsNone(self.db.get(row.id).target_message)
 
     def test_manual_grouped_order_partial_release_and_delivery_collision(self):
         start = int(work.NOW.timestamp())

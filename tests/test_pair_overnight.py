@@ -161,7 +161,7 @@ class ReverseDeliveryHost(Host):
 
 
 class OrderedTest(unittest.TestCase):
-    def test_batch_captures_snapshots_before_async_replies_and_dispatches_source_once(self):
+    def test_batch_queries_see_sp_reservation_immediately_without_forwarding(self):
         work.TestWorkOvernight.setUp(self)
         import os
         with patch.dict(os.environ,{'BOOKING_DB':self.db._db.execute('PRAGMA database_list').fetchone()[2]}):
@@ -188,4 +188,7 @@ class OrderedTest(unittest.TestCase):
         self.assertIn('金额待补',by_mid[4])
         self.assertIn('RM278',by_mid[6])
         self.assertEqual(by_mid[8], 'Times 9pm\n🇹🇭 T72')
-        self.assertEqual(sum('reply_parameters' not in call.args[1] for call in self.wire.call_args_list),1)
+        self.assertNotIn(7, by_mid)
+        self.assertTrue(all('reply_parameters' in call.args[1] for call in self.wire.call_args_list))
+        row = shared.lookup(work.SOURCE, 7)
+        self.assertEqual((row.state, row.target_message), ('sent', None))
