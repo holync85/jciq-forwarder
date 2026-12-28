@@ -1285,7 +1285,7 @@ class Ledger:
             ).fetchone())
 
     def reserve(self, source_chat, source_message, code, start, minutes, amount, *, topic=None,
-                overnight=False, origin="", work_confirmed=False):
+                overnight=False, origin="", work_confirmed=False, record_only=False):
         key = _code(code)
         begin = _timestamp(start)
         with self._write() as db:
@@ -1346,7 +1346,7 @@ class Ledger:
                 "(source_chat,source_message,code,starts,ends,amount,target_chat,state,target_message) "
                 "VALUES (?,?,?,?,?,?,?,?,?)",
                 (*event, key, begin, finish, str(amount), target,
-                 "sent" if work_confirmed else "held", source_message if work_confirmed else None),
+                 "sent" if work_confirmed or record_only else "held", source_message if work_confirmed else None),
             )
             if work_confirmed:
                 db.execute("INSERT INTO work_ovn_receipts(chat,message_id,booking_id) VALUES(?,?,?)",
@@ -2458,7 +2458,7 @@ HELP = (
     "在新 SP 群的 JCIQ 话题发 /sp 开启 OVN 来源匹配，发 /unsp 解除本话题的单独绑定。\n"
     "在早班名单群中回复一份原名单，发 /rosterfeed。这个群里任何人发布的名单都能更新排班。\n"
     "负责人可用 /duty 查看当班名单，用 /duty 编号 编号 更新整份名单。\n"
-    "在 SP 群发 MM 5pm 680，默认约 1 小时。两小时单写 MM 5pm 680 2小时 或 2h。查预约用 /agenda MM。\n"
+    "在已绑定接单的 SP 群发 MM 5pm 680 会静默登记预约，默认约 1 小时。两小时单写 MM 5pm 680 2小时 或 2h。查预约用 /agenda MM。\n"
     "负责人在 SP 群或指定接单话题发 /source，在对应的工作群发 /bind MM。\n"
     "私聊设置默认分钟：/duration 60 或 /duration MM 90。填 0 表示逐单询问。\n"
     "补登记已接订单：在 SP 群发 /record MM 5pm 680 1h。\n"
@@ -2653,7 +2653,7 @@ class BookingBot:
         except (SendRejected, SendUncertain):
             print("群内回执发送失败，请核对机器人的发言权限或使用 /agenda 查询。", file=sys.stderr)
 
-    def handle(self, message, *, observed=False, defer_delivery=False):
+    def handle(self, message, *, observed=False):
         if not observed:
             self.observe_morning(message)
             if self.observe_work_order(message):
@@ -2664,9 +2664,9 @@ class BookingBot:
         if text.startswith("/"):
             self.command(message, text)
         elif self.owner and group(message) and self.db.is_source(message["chat"]["id"], source_topic(message)):
-            return self.order(message, text, defer_delivery=defer_delivery)
+            self.order(message, text)
 
-    def on_edit(self, message, *, observed=False, defer_delivery=False):
+    def on_edit(self, message, *, observed=False):
         if not observed:
             self.observe_morning(message)
             if self.observe_work_order(message, edited=True):
@@ -2679,7 +2679,7 @@ class BookingBot:
             return
         text = (message.get("text") or "").strip()
         if text and not text.startswith("/"):
-            return self.order(message, text, defer_delivery=defer_delivery)
+            self.order(message, text)
 
     def command(self, message, text):
         parts = text.split()
@@ -3064,7 +3064,7 @@ class BookingBot:
         mid = target.get("message_id")
         if not self.db.is_destination(chat):
             return
-        unknown = "没有核实到本群的这条原预约，未释放时段。请直接回复原订单。刚发出的派单可稍后重试。"
+        unknown = "没有核实到本群的这条原预约，未释放时段。请直接回复原订单。若刚登记，请稍后重试。"
         if (target.get("chat", {}).get("id") != chat or type(mid) is not int or mid <= 0
                 or mid == message["message_id"] or target.get("is_automatic_forward")
                 or any(key.startswith("forward_") for key in target)):
@@ -3346,13 +3346,10 @@ class BookingBot:
                 print("名单待核对，未能向负责人送达提醒。", file=sys.stderr)
             return False
 
-    def order(self, message, text, manual=False, *, defer_delivery=False):
+    def order(self, message, text, manual=False):
         source = message["chat"]["id"]
         mid = message["message_id"]
-        old = self.db.lookup(source, mid)
-        if old and old.state != "held":
-            if old.state in {"sending", "uncertain"}:
-                self.reply(message, f"订单 #{old.id} 送达情况待核对，时段已保留。请负责人核对工作群。")
+        if self.db.lookup(source, mid):
             return
         sent = datetime.fromtimestamp(message["date"], MYT)
         try:
@@ -3366,51 +3363,25 @@ class BookingBot:
             if manual:
                 self.reply(message, "补登记格式：/record MM 5pm 680 1h")
             return
-        if old is None and order.start < self.now().replace(second=0, microsecond=0) and not manual:
+        if not manual and order.start < self.now().replace(second=0, microsecond=0):
             self.reply(message, f"{order.code} 的开始时间已过，请核对日期和时间后重新下单。")
             return
         result = self.db.reserve(source, mid, order.code, order.start, order.minutes, order.amount,
-                                 topic=source_topic(message), overnight=order.overnight,
+                                 topic=source_topic(message), overnight=order.overnight, record_only=True,
                                  origin=_sp_source_title(message["chat"].get("title") or ""))
         booking = result.booking
-        if result.status == "matched":
+        if manual and result.status == "matched":
             self.reply(message, f"这笔预约已登记 #{booking.id} · {booking.code} · {interval(booking)}。")
         elif result.status == "conflict":
-            self.reply(message, f"⛔ {order.code} 撞期。已有预约 #{booking.id}，{interval(booking)}。请换时间，这笔未发到工作群。")
+            self.reply(message, f"⛔ {order.code} 撞期。已有预约 #{booking.id}，{interval(booking)}。这笔未登记，请换时间。")
         elif result.status == "travelling":
             self.reply(message, f"{order.code} 已出发外出，这个时段暂不可接单。")
         elif result.status == "no_route":
             self.reply(message, f"编号 {order.code} 还没绑定工作群，请负责人先到对应群发 /bind {order.code}，再重新下单。")
         elif result.status == "need_duration":
             self.reply(message, f"{order.code} 这单要留多久？请编辑原订单，在金额后加 1h 或 90min 等实际时长，再安排。")
-        elif result.status in {"new", "duplicate"} and booking.state == "held":
-            if not manual and booking.start < self.now().replace(second=0, microsecond=0):
-                self.db.cancel(booking.id)
-                self.reply(message, f"#{booking.id} 开始时间已过，已释放时段，请核对后重新下单。")
-                return
-            if defer_delivery and not manual:
-                return True  # Keep the durable hold. Dispatch later through the original worker path.
-            if not self.db.claim(booking.id):
-                return
-            if manual:
-                self.db.mark_sent(booking.id, None)
-                self.reply(message, f"已补登记 #{booking.id} · {booking.code} · {interval(booking)}。")
-                return
-            notice = f"{text}\n预约 #{booking.id} · {booking.code} · {interval(booking)}"
-            try:
-                target_message = self.tg.send(booking.target_chat, notice)
-            except SendRejected:
-                if not self.db.mark_rejected(booking.id):
-                    return
-                self.reply(message, f"⚠️ #{booking.id} 发送被 Telegram 拒绝，已释放时段。请负责人检查工作群和发言权限后重新下单。")
-            except SendUncertain:
-                if not self.db.mark_uncertain(booking.id):
-                    return
-                self.reply(message, f"⚠️ #{booking.id} 送达情况待核对，{interval(booking)} 已保留。请负责人先检查 {booking.code} 工作群。")
-            else:
-                if not self.db.mark_sent(booking.id, target_message) and self.db.get(booking.id).state != "sent":
-                    return
-                self.reply(message, f"✅ 已发到 {booking.code} 工作群 · #{booking.id}\n{interval(booking)} · RM{booking.amount}")
+        elif manual and result.status == "new":
+            self.reply(message, f"已补登记 #{booking.id} · {booking.code} · {interval(booking)}。")
 
 
 # Attach SP booking handlers to the existing pyTelegramBotAPI receiver.
@@ -3439,10 +3410,9 @@ class _MessageSender:
 
 
 class _PreparedBookingUpdate:
-    """Per-update outbound replies and dispatch decision, attached to the same TeleBot Message."""
+    """Replies and handler ownership for a Telegram update processed in order."""
     def __init__(self):
         self.consume = False
-        self.dispatch = False
         self.replies = []
 
     def send(self, chat_id, text, **options):
@@ -3567,18 +3537,15 @@ def install(bot, owner_id=None):
     bot.message_handler(content_types=roster_content, func=lambda m: True)(observe_group_message)
     bot.edited_message_handler(content_types=roster_content, func=lambda m: True)(lambda m: observe_group_message(m, edited=True))
 
-    def dispatch_booking(message, edited=False):
-        handler = handler_for(message)
-        prepared = getattr(message, "_prepared_booking", None)
-        if prepared is None:
+    def handle_booking(message, edited=False):
+        if getattr(message, "_prepared_booking", None) is None:
+            handler = handler_for(message)
             action = handler.on_edit if edited else handler.handle
             action(message.json)
-        elif prepared.dispatch:
-            handler.order(message.json, message.json["text"].strip())
 
-    bot.message_handler(content_types=["text"], func=match)(dispatch_booking)
+    bot.message_handler(content_types=["text"], func=match)(handle_booking)
     bot.edited_message_handler(content_types=["text"], func=lambda m: match(m, edited=True))(
-        lambda m: dispatch_booking(m, edited=True))
+        lambda m: handle_booking(m, edited=True))
 
     # TeleBot hands message handlers to its worker pool. Bookings and query snapshots
     # must observe Telegram's update order before translations or network sends begin.
@@ -3606,7 +3573,7 @@ def install(bot, owner_id=None):
                     prepared.consume = match(message, edited=edited)
                     if prepared.consume and not observed:
                         action = handler.on_edit if edited else handler.handle
-                        prepared.dispatch = action(data, observed=True, defer_delivery=True)
+                        action(data, observed=True)
                 except Exception:
                     log.exception("按消息顺序处理预约失败。")
                     if data.get("text") and group(data) and db.is_destination(data["chat"]["id"]):
