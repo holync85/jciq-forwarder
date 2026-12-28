@@ -135,9 +135,9 @@ _RESUME_CLOCK = (
     r"\s*[点點](?:半|\d{1,2}分?)?)"
 )
 _RESUME_EN = re.compile(
-    rf"(?:(?:i (?:can |will )?|can )?(?:start work|resume work)|"
+    rf"(?:(?:i (?:can |will )?|can )?(?:start work(?:ing)?|resume work)|"
     rf"(?:i(?:'m| am) )?(?:available|ready|back)(?= (?:from|at) ))"
-    rf" (?:at |from )?{_RESUME_CLOCK}(?: mai ka[?？]?)?", _FLAGS)
+    rf" (?:at |from )?{_RESUME_CLOCK}(?: mai ka[?？]?| kh?a)?", _FLAGS)
 _RESUME_VERB = r"(?:开工|開工|上班|接单|接單|有空)"
 _RESUME_ZH_AFTER = re.compile(
     rf"(?:我)?(?:要到|等到|改到|改成)?{_RESUME_CLOCK}\s*(?:才|再)?(?:开始|開始|能|可以|恢复|恢復)?{_RESUME_VERB}", _FLAGS)
