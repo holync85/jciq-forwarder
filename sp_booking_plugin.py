@@ -129,21 +129,49 @@ _WORK_SHIFT_END = re.compile(
     r"(?:我?(?:已经|已)?放工了?|off)[。.!！]*", _FLAGS)
 # Standalone statements about this worker's availability. A booking time or a
 # question about somebody else's availability must not change a worker's status.
-_RESUME_CLOCK = (
-    r"(?P<clock>\d{1,2}(?:[.:]\d{2})?\s*[ap]m|\d{1,2}:\d{2}|"
+_AM_PM_CLOCK = r"\d{1,2}(?:[.:]\d{2})?\s*[ap]m"
+_ZH_CLOCK = (
     r"(?:凌晨|早上|上午|中午|下午|傍晚|晚上|今晚)\s*(?:\d{1,2}|[一二两兩三四五六七八九十]{1,3})"
-    r"\s*[点點](?:半|\d{1,2}分?)?)"
+    r"\s*[点點](?:半|\d{1,2}分?)?"
 )
+_RESUME_CLOCK = rf"(?P<clock>{_AM_PM_CLOCK}|\d{{1,2}}:\d{{2}}|{_ZH_CLOCK})"
+_SHIFT_CLOCK = rf"(?P<clock>{_AM_PM_CLOCK}|\d{{1,2}}[.:]\d{{2}}|{_ZH_CLOCK})"
+_SHIFT_EN_END = r"(?: today)?(?: mai ka[?？]?| (?:na )?kh?a)?"
 _RESUME_EN = re.compile(
-    rf"(?:(?:i (?:can |will )?|can )?(?:start work(?:ing)?|resume work)(?: again)?|"
-    rf"(?:i(?:'m| am) )?(?:available|ready|back)(?= (?:from|at) ))"
-    rf" (?:at |from )?{_RESUME_CLOCK}(?: mai ka[?？]?| (?:na )?kh?a)?", _FLAGS)
+    rf"(?:today[, ]+)?(?:(?:i (?:can |will )?|can )?(?:start work(?:ing)?|resume work)(?: again)?|"
+    rf"(?:i(?:['’]m| am) )?(?:available|ready|back)|(?:my )?(?:work )?start time (?:is|changed to))"
+    rf" (?:at |from )?{_SHIFT_CLOCK}{_SHIFT_EN_END}", _FLAGS)
+_RESUME_EN_AFTER = re.compile(
+    rf"(?:today[, ]+)?{_SHIFT_CLOCK} (?:start work(?:ing)?|resume work){_SHIFT_EN_END}", _FLAGS)
+_RESUME_TH = re.compile(
+    r"(?:วันนี้)?\s*(?:หนู|ฉัน)?\s*(?:เริ่มงาน|เริ่มทำงาน|เข้างาน|กลับมาเริ่มงาน)"
+    r"\s*(?:ตามเวลา|อีกครั้ง)?\s*(?:นะคะ|ค่ะ|คะ)?\s*(?:ตอน|เวลา)?\s*"
+    r"(?P<clock>\d{1,2}(?:[.:](?:\d{2}|oo))?(?:\s*[ap]m)?)\s*(?:นาฬิกา|น\.?)?\s*(?:นะคะ|ค่ะ|คะ)?", _FLAGS)
 _RESUME_VERB = r"(?:开工|開工|上班|接单|接單|有空)"
 _RESUME_ZH_AFTER = re.compile(
-    rf"(?:我)?(?:要到|等到|改到|改成)?{_RESUME_CLOCK}\s*(?:才|再)?(?:开始|開始|能|可以|恢复|恢復)?{_RESUME_VERB}", _FLAGS)
+    rf"(?:今天|今日)?我?(?:今天|今日)?(?:要到|等到|改到|改成)?{_SHIFT_CLOCK}\s*(?:才|再)?(?:开始|開始|能|可以|恢复|恢復)?{_RESUME_VERB}", _FLAGS)
 _RESUME_ZH_BEFORE = re.compile(
-    rf"我?(?:可以|恢复|恢復)?{_RESUME_VERB}(?:时间|時間)?(?:改到|改成|改为|改為|是|从|從)?\s*{_RESUME_CLOCK}", _FLAGS)
-_RESUME_SHORT = re.compile(rf"(?:改到|改成)\s*{_RESUME_CLOCK}", _FLAGS)
+    rf"(?:今天|今日)?我?(?:今天|今日)?(?:可以|恢复|恢復)?{_RESUME_VERB}(?:时间|時間)?(?:改到|改成|改为|改為|是|从|從)?\s*{_SHIFT_CLOCK}", _FLAGS)
+_RESUME_SHORT = re.compile(
+    rf"(?:(?:改到|改成|改为|改為)\s*|(?:changed?|chg|moved?) (?:to )?)?{_SHIFT_CLOCK}{_SHIFT_EN_END}", _FLAGS)
+_SHIFT_QUESTION = re.compile(
+    r"(?:what time (?:do you |will you |can you |you )?(?:start work(?:ing)?|resume work)|"
+    r"(?:what is (?:your )?)?(?:work start time|start work time)|"
+    r"(?:你|妳)?(?:今天)?(?:几点|幾點)(?:开工|開工|上班)|"
+    r"(?:วันนี้)?(?:เริ่มงาน|เข้างาน)กี่โมง(?:คะ|ค่ะ)?)\s*[?？]?", _FLAGS)
+_SHIFT_REPLY_CLOCK = re.compile(rf"{_SHIFT_CLOCK}{_SHIFT_EN_END}", _FLAGS)
+
+
+def _answers_shift_question(message, original, text):
+    if not _SHIFT_REPLY_CLOCK.fullmatch(text.strip().rstrip(".!。！")):
+        return False
+    posted = original.get("date")
+    return (original.get("chat", {}).get("id") == message["chat"]["id"]
+            and (source_topic(original) or 1) == (source_topic(message) or 1)
+            and type(posted) is int and 0 < posted <= message["date"]
+            and duty_day(datetime.fromtimestamp(posted, MYT)) == duty_day(datetime.fromtimestamp(message["date"], MYT))
+            and _direct_worker_author(original)
+            and bool(_SHIFT_QUESTION.fullmatch((original.get("text") or "").strip())))
 
 
 def _resume_clock(text, day):
@@ -184,10 +212,13 @@ def parse_work_resume(text, posted):
     if "\n" in text or len(text) > 100:
         return None
     text = " ".join(text.strip().rstrip(".!。！").split())
-    for pattern in (_RESUME_EN, _RESUME_ZH_BEFORE, _RESUME_ZH_AFTER, _RESUME_SHORT):
+    for pattern in (_RESUME_EN, _RESUME_EN_AFTER, _RESUME_TH, _RESUME_ZH_BEFORE, _RESUME_ZH_AFTER, _RESUME_SHORT):
         match = pattern.fullmatch(text)
         if match:
-            clock = _resume_clock(match["clock"], duty_day(datetime.fromtimestamp(posted, MYT)))
+            clock_text = match["clock"]
+            if pattern is _RESUME_TH:
+                clock_text = re.sub(r"(?<=[.:])oo", "00", clock_text, flags=re.I)
+            clock = _resume_clock(clock_text, duty_day(datetime.fromtimestamp(posted, MYT)))
             if clock is not None:
                 return int(clock.timestamp()), pattern is _RESUME_SHORT
     return None
@@ -341,6 +372,9 @@ _WORK_TIME_LAST = re.compile(
     rf"(?P<code>{_CODE})[ \t]+{_DURATION}(?:[ \t]*[1-9]\d?[ \t]*s)?[ \t]+"
     r"(?P<price>(?:rm[ \t]*)?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)[ \t]+"
     r"(?P<clock>\d{1,2}(?:[:.]\d{2}|\d{2})?[ \t]*[ap]m|\d{1,2}:\d{2})", _FLAGS)
+_WORK_SESSIONS_LAST = re.compile(
+    rf"(?P<code>{_CODE})[ \t]+(?P<clock>{_AM_PM_CLOCK}|\d{{1,2}}:\d{{2}})[ \t]+"
+    rf"(?P<price>(?:rm[ \t]*)?[0-9]+)[ \t]+{_DURATION}[ \t]*[1-9]\d?[ \t]*s", _FLAGS)
 
 
 def _ordinary_work_line(text):
@@ -353,7 +387,7 @@ def _ordinary_work_line(text):
         line = lines[1]
     else:
         return None
-    match = _WORK_TIME_LAST.fullmatch(line)
+    match = _WORK_TIME_LAST.fullmatch(line) or _WORK_SESSIONS_LAST.fullmatch(line)
     if match:
         return f"{match['code']} {match['clock']} {match['price']} {match['duration']}{match['unit']}"
     return line
@@ -512,7 +546,7 @@ def _mention_text(message):
     return raw.decode("utf-16-le")
 
 
-_RETIME_ACTION = (r"(?:change(?:d)?|move(?:d)?|reschedule(?:d)?)(?:\s+(?:time|arrival))?(?:\s+to)?\s+"
+_RETIME_ACTION = (r"(?:change(?:d)?|chg|move(?:d)?|reschedule(?:d)?)(?:\s+(?:time|arrival))?(?:\s+to)?\s+"
                   r"|(?:预约|預約)?(?:时间|時間)?(?:改到|改成|改为|改為|改时间到?|改時間到?|延到|延至|推迟到|推遲到)\s*")
 _RETIME_REACH = r"(?:reach|arrive|到|到场|到場|到达|到達|送到)"
 _RETIME_DAY = r"(?:(?P<next_day>次日)\s*)?(?:凌晨(?=\s*[0-9:.]+\s*am)\s*)?"
@@ -1037,6 +1071,13 @@ class Ledger:
             columns = {row["name"] for row in db.execute("PRAGMA table_info(duty_update_cursor)")}
             if "source_chat" not in columns:
                 db.execute("ALTER TABLE duty_update_cursor ADD COLUMN source_chat INTEGER")
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(work_resume_updates)")}
+            if "retrospective_start" not in columns:
+                db.execute("ALTER TABLE work_resume_updates ADD COLUMN retrospective_start INTEGER")
+                db.execute("DROP VIEW reported_starts")
+                db.execute("""CREATE VIEW reported_starts AS
+                    SELECT day,code,MIN(COALESCE(retrospective_start,ends)) AS opens
+                    FROM work_resume_updates GROUP BY day,code""")
 
     def close(self):
         with self._lock:
@@ -1226,7 +1267,7 @@ class Ledger:
         opening = _timestamp(datetime.combine(day, time(11), MYT))
         closing = _timestamp(datetime.combine(day + timedelta(days=1), time(3), MYT))
         begin = revision // 60 * 60
-        if not opening <= until <= closing or until < begin:
+        if not opening <= until <= closing:
             return None
         with self._write() as db:
             routes = db.execute("SELECT code FROM routes WHERE target=? LIMIT 2", (chat,)).fetchall()
@@ -1237,7 +1278,9 @@ class Ledger:
             last = db.execute(
                 "SELECT * FROM work_resume_updates WHERE code=? AND day=? ORDER BY starts DESC LIMIT 1", key
             ).fetchone()
-            if short and (not last or chat != last["chat"] or reply_mid != last["message_id"]):
+            if short and not db.execute(
+                    "SELECT 1 FROM work_resume_updates WHERE code=? AND day=? AND chat=? AND message_id=?",
+                    (*key, chat, reply_mid)).fetchone():
                 return None
             duplicate = db.execute(
                 "SELECT 1 FROM work_resume_updates WHERE code=? AND day=? AND chat=? AND message_id=? AND posted=?",
@@ -1250,15 +1293,17 @@ class Ledger:
                 if (posted, mid, revision) <= previous or revision < last["revision"]:
                     return code if duplicate else None
                 # Clip only the previous automatic pause. Independent manual pauses remain.
+                cut = max(last["starts"], min(begin, until))
                 db.execute("UPDATE work_resume_updates SET ends=MIN(ends,?) "
-                           "WHERE code=? AND day=? AND starts=?", (begin, *key, last["starts"]))
+                           "WHERE code=? AND day=? AND starts=?", (cut, *key, last["starts"]))
             if adopt_manual:
                 db.execute("DELETE FROM staff_pauses WHERE code=? AND starts=? AND ends=?", (code, begin, until))
             db.execute(
-                """INSERT INTO work_resume_updates(code,day,chat,message_id,posted,revision,starts,ends)
-                   VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(code,day,starts) DO UPDATE SET chat=excluded.chat,
+                """INSERT INTO work_resume_updates(code,day,chat,message_id,posted,revision,starts,ends,retrospective_start)
+                   VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(code,day,starts) DO UPDATE SET chat=excluded.chat,
                    message_id=excluded.message_id,posted=excluded.posted,revision=excluded.revision,
-                   ends=excluded.ends""", (*key, chat, mid, posted, revision, begin, until))
+                   ends=excluded.ends,retrospective_start=excluded.retrospective_start""",
+                (*key, chat, mid, posted, revision, begin, max(begin, until), until if until < begin else None))
             return code
 
     def end_work_shift(self, chat_id, source_timestamp, code=None) -> str | None:
@@ -3269,9 +3314,11 @@ class BookingBot:
                 until, short = resume
                 reply = message.get("reply_to_message") or {}
                 reply_mid = reply.get("message_id") if reply.get("chat", {}).get("id") == chat else None
-                self.db.record_work_resume(chat, mid, message["date"], message.get("edit_date", message["date"]),
-                                           until, reply_mid=reply_mid, short=short)
-                return True
+                if short and reply_mid and _answers_shift_question(message, reply, text):
+                    short = False
+                if self.db.record_work_resume(chat, mid, message["date"], message.get("edit_date", message["date"]),
+                                              until, reply_mid=reply_mid, short=short):
+                    return True
         if edited and self.db.has_work_confirmation(chat, mid):
             self.reply(message, "这笔已登记。编辑消息不会改动预约，如需更改或取消请联系负责人。")
             return True
