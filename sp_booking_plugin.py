@@ -127,6 +127,15 @@ def parse_order(text: str, sent_at: datetime, *, allow_past: bool = False) -> Or
 _WORK_SHIFT_END = re.compile(
     rf"(?:(?P<code>{_CODE})(?:[ \t]*[:：][ \t]*|[ \t]+|(?=放工)))?"
     r"(?:我?(?:已经|已)?放工了?|off)[。.!！]*", _FLAGS)
+_SELF_OFF = re.compile(
+    r"(?:(?:brother|bro|boss|sorry|today|just now|now)[,!. \t]+)*"
+    r"(?:(?:i (?:have|got|feel|am)|my) [a-z][a-z ,.'\t-]{0,80}?[,. \t]+)?"
+    r"(?:so[, \t]+)?i(?:['’]m| am)?[ \t]+off(?:[ \t]+(?:now|today|for today))?"
+    r"(?:[ \t]+(?:na|ka|kha))*[ \t!！.。🙏🏻🏼🏽🏾🏿\ufe0f]*", _FLAGS)
+_UNCERTAIN_OFF = re.compile(
+    r"\b(?:not|never|no|if|when|whether|maybe|might|will|can|could|would|should|"
+    r"tomorrow|later|yesterday|next|after|ask(?:ed)?|say(?:s)?|said|told|wonder(?:ing)?)\b"
+    r"|n['’]t\b|[?？]", _FLAGS)
 _WORK_OVERNIGHT_ONLY = re.compile(
     r"(?:(?:today[, ]+)?(?:i (?:can |will )?)?(?:(?:work|do|take) )?"
     r"(?:only (?:ovn|overnight)|(?:ovn|overnight) only)(?: today)?(?: (?:na )?kh?a)?"
@@ -1278,6 +1287,27 @@ class Ledger:
                 db.execute("ALTER TABLE mirror_offers ADD COLUMN close_reason TEXT")
             if "closed_by" not in columns:
                 db.execute("ALTER TABLE mirror_offers ADD COLUMN closed_by INTEGER")
+            if "forwarded" not in columns:
+                db.execute("ALTER TABLE mirror_offers ADD COLUMN forwarded INTEGER NOT NULL DEFAULT 0")
+                # The origin key already contains the original Telegram timestamp. Only a
+                # user forward can arrive later than that timestamp in the stored format.
+                for row in db.execute("SELECT chat,mid,origin,posted FROM mirror_offers").fetchall():
+                    parts = row["origin"].split(":", 2)
+                    if len(parts) == 3 and parts[1].isdigit() and int(parts[1]) < row["posted"]:
+                        db.execute("UPDATE mirror_offers SET forwarded=1 WHERE chat=? AND mid=?",
+                                   (row["chat"], row["mid"]))
+            db.execute("CREATE INDEX IF NOT EXISTS mirror_by_origin ON mirror_offers(origin,forwarded)")
+            # A check-in settles the shared offer even after checkout. Keep its original
+            # second for historical queries. Identical native posts alone cannot link rooms.
+            db.execute("""CREATE VIEW IF NOT EXISTS mirror_candidate_status AS
+                SELECT o.*, (
+                    SELECT MIN(v.posted) FROM mirror_offers winner
+                    JOIN ordinary_visits v ON v.booking_id=winner.booking_id
+                    WHERE winner.origin=o.origin AND (winner.chat<>o.chat OR winner.mid<>o.mid)
+                      AND (o.forwarded=1 OR winner.forwarded=1)
+                      AND NOT EXISTS (SELECT 1 FROM mirror_offers native
+                          WHERE native.origin=o.origin AND native.forwarded=0 LIMIT 1 OFFSET 1)
+                ) AS peer_checkin FROM mirror_offers o""")
             columns = {row["name"] for row in db.execute("PRAGMA table_info(room_requests)")}
             if "minutes" not in columns:
                 db.execute("ALTER TABLE room_requests ADD COLUMN minutes INTEGER")
@@ -1894,9 +1924,10 @@ class Ledger:
         stamp = _timestamp(at_datetime)
         with self._lock:
             return {r[0] for r in self._db.execute("""
-                SELECT DISTINCT o.code FROM mirror_offers o JOIN routes r ON r.code=o.code AND r.target=o.chat
-                WHERE o.day=? AND o.posted<=? AND (o.closed IS NULL OR o.closed>?)""",
-                (duty_day(at_datetime).isoformat(), stamp, stamp))}
+                SELECT DISTINCT o.code FROM mirror_candidate_status o JOIN routes r ON r.code=o.code AND r.target=o.chat
+                WHERE o.day=? AND o.posted<=? AND (o.closed IS NULL OR o.closed>?)
+                  AND (o.peer_checkin IS NULL OR o.peer_checkin>?)""",
+                (duty_day(at_datetime).isoformat(), stamp, stamp, stamp))}
 
     def register_mirror_offer(self, message, offer):
         codes, minutes, amount, origin = offer
@@ -1908,8 +1939,13 @@ class Ledger:
             if (len(bound) != 1 or bound[0] not in codes or self.is_roster_feed(chat)
                     or self.is_ovn_source(chat, source_topic(message))):
                 return False
-            db.execute("""INSERT OR IGNORE INTO mirror_offers(chat,mid,code,topic,day,posted,origin,amount,minutes)
-                          VALUES (?,?,?,?,?,?,?,?,?)""", (chat,mid,bound[0],topic,day,posted,origin,amount,minutes))
+            forwarded = any(k.startswith("forward_") for k in message)
+            db.execute("""INSERT INTO mirror_offers(chat,mid,code,topic,day,posted,origin,amount,minutes,forwarded)
+                          VALUES (?,?,?,?,?,?,?,?,?,?)
+                          ON CONFLICT(chat,mid) DO UPDATE SET forwarded=1
+                              WHERE excluded.forwarded=1 AND mirror_offers.origin=excluded.origin
+                          ON CONFLICT(chat,topic,origin) DO NOTHING""",
+                       (chat,mid,bound[0],topic,day,posted,origin,amount,minutes,forwarded))
             row = db.execute("SELECT mid,booking_id FROM mirror_offers WHERE chat=? AND topic=? AND origin=?",
                              (chat,topic,origin)).fetchone()
             if row:
@@ -1920,7 +1956,7 @@ class Ledger:
 
     def mirror_copy(self, chat, mid, topic):
         with self._lock:
-            return self._db.execute("""SELECT o.* FROM mirror_copies c JOIN mirror_offers o
+            return self._db.execute("""SELECT o.* FROM mirror_copies c JOIN mirror_candidate_status o
                          ON o.chat=c.chat AND o.mid=c.original WHERE c.chat=? AND c.mid=? AND o.topic=?""",
                          (chat,mid,topic or 0)).fetchone()
 
@@ -1936,7 +1972,8 @@ class Ledger:
             if len(codes) != 1 or self.is_ovn_source(chat, source_topic(message)) or self.is_roster_feed(chat):
                 return False
             ref = reply.get("message_id")
-            rows = db.execute("""SELECT o.mid FROM mirror_offers o WHERE o.chat=? AND o.topic=? AND o.day=?
+            rows = db.execute("""SELECT o.mid FROM mirror_candidate_status o WHERE o.chat=? AND o.topic=? AND o.day=?
+                    AND o.peer_checkin IS NULL
                     AND o.code=? AND o.close_reason='declined' AND o.booking_id IS NULL AND o.closed_by=?
                     AND o.close_mid<? AND o.closed<=? AND (? IS NULL OR o.close_mid=? OR EXISTS (
                         SELECT 1 FROM mirror_copies c WHERE c.chat=o.chat AND c.original=o.mid AND c.mid=?))
@@ -1983,8 +2020,9 @@ class Ledger:
                 if cancel:
                     return "unmatched"
                 evidence_mid, evidence_time = (reference,reply["date"]) if payment_reply else (mid,posted)
-                offers = db.execute("""SELECT o.* FROM mirror_offers o LEFT JOIN mirror_return_signals s
+                offers = db.execute("""SELECT o.* FROM mirror_candidate_status o LEFT JOIN mirror_return_signals s
                          ON s.chat=o.chat AND s.original=o.mid WHERE o.chat=? AND o.topic=? AND o.code=? AND o.day=?
+                         AND o.peer_checkin IS NULL
                          AND o.mid<? AND o.posted<=? AND (? IS NULL OR o.amount=?) AND (o.closed IS NULL OR
                              (? AND ? IS NOT NULL AND o.close_reason='declined' AND o.booking_id IS NULL
                               AND s.sender=? AND s.mid<? AND s.posted<=?)) LIMIT 2""",
@@ -1994,8 +2032,8 @@ class Ledger:
                     return "ambiguous" if decline else "review"
                 offer = offers[0] if offers else None
             if not offer:
-                if not (decline or cancel) and db.execute("""SELECT 1 FROM mirror_offers WHERE chat=? AND topic=?
-                      AND code=? AND day=? AND close_mid<? AND closed<=? AND booking_id IS NULL
+                if not (decline or cancel) and db.execute("""SELECT 1 FROM mirror_candidate_status WHERE chat=? AND topic=?
+                      AND code=? AND day=? AND close_mid<? AND closed<=? AND booking_id IS NULL AND peer_checkin IS NULL
                       AND (close_reason='declined' OR close_reason IS NULL)
                       AND (? IS NULL OR amount=?) LIMIT 1""",
                       (chat,topic,code,day,mid,posted,amount,amount)).fetchone():
@@ -2008,6 +2046,8 @@ class Ledger:
                     return "unmatched"  # Preserve normal cancellation even across a shift boundary.
                 if offer["day"] != day:
                     return "observed"
+                if offer["peer_checkin"] is not None and offer["booking_id"] is None:
+                    return "observed" if decline or cancel else "review"
                 if offer["closed"] is not None:
                     if mid <= offer["close_mid"] or posted < offer["closed"] or decline:
                         return "observed"
@@ -3204,7 +3244,7 @@ def _passive_sp_order(message, text):
 
 HELP = (
     "在有本机器人的群或话题发 /now 查当班编号接下来一小时的空档，/now 2小时 查两小时。\n"
-    "收到多人 Mirror 单的编号会列在「Mirror 等待」。在对应编号群说 No see 解除等待，发 In 才开始计时。\n"
+    "多人 Mirror 单会列在「Mirror 等待」。本群说 No see 会解除本编号等待。一人确认 In 后开始计时，同一张单的其他编号自动解除等待。\n"
     "发 /times 9.30pm 查本营业日指定时间起一小时的空档，查两小时可发 /times 9.30pm 2h。\n"
     "发 /list 222 查看编号 222 本营业日的空档和预约时间。\n"
     "发 /ovn 查上午 11 点至次日凌晨 3 点前可以开单、连续有空 8 小时的当班编号。\n"
@@ -4214,8 +4254,10 @@ class BookingBot:
                         and not self.db.is_roster_feed(chat)):
                     self.db.flag_unbooked_review(chat, mid, message["date"], codes[0], "checkin", topic=topic)
         shift_end = _WORK_SHIFT_END.fullmatch(text)
-        if shift_end and not message.get("edit_date") and _direct_worker_author(message):
-            return self.db.end_work_shift(chat, message["date"], shift_end["code"]) is not None
+        self_off = _SELF_OFF.fullmatch(text) and not _UNCERTAIN_OFF.search(text)
+        if (self_off or shift_end) and not message.get("edit_date") and _direct_worker_author(message):
+            code = None if self_off else shift_end["code"]
+            return self.db.end_work_shift(chat, message["date"], code) is not None
         if (("\n" in text or text.lower().startswith("book ")) and _direct_worker_author(message)
                 and self.db.is_destination(chat)):
             try:
