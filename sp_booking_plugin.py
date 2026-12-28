@@ -1206,7 +1206,7 @@ class Ledger:
                 chat INTEGER NOT NULL, mid INTEGER NOT NULL, code TEXT NOT NULL, topic INTEGER NOT NULL,
                 day TEXT NOT NULL, posted INTEGER NOT NULL, origin TEXT NOT NULL,
                 amount TEXT NOT NULL, minutes INTEGER NOT NULL, closed INTEGER, close_mid INTEGER,
-                booking_id INTEGER REFERENCES bookings(id), PRIMARY KEY(chat,mid),
+                booking_id INTEGER REFERENCES bookings(id), close_reason TEXT, PRIMARY KEY(chat,mid),
                 UNIQUE(chat,topic,origin), UNIQUE(chat,close_mid)
             );
             CREATE TABLE IF NOT EXISTS mirror_copies (
@@ -1251,6 +1251,9 @@ class Ledger:
         """)
         # Existing databases predate tracking edits that change a roster's date.
         with self._write() as db:
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(mirror_offers)")}
+            if "close_reason" not in columns:
+                db.execute("ALTER TABLE mirror_offers ADD COLUMN close_reason TEXT")
             columns = {row["name"] for row in db.execute("PRAGMA table_info(room_requests)")}
             if "minutes" not in columns:
                 db.execute("ALTER TABLE room_requests ADD COLUMN minutes INTEGER")
@@ -1912,33 +1915,61 @@ class Ledger:
                 return "unmatched"
             code = codes[0]
             if db.execute("SELECT 1 FROM mirror_offers WHERE chat=? AND close_mid=?", (chat,mid)).fetchone():
+                # Old deployments did not distinguish No see from CC. Only the exact
+                # original closing event can establish the missing provenance on replay.
+                if decline or cancel:
+                    db.execute("""UPDATE mirror_offers SET close_reason=?
+                             WHERE chat=? AND code=? AND topic=? AND close_mid=? AND closed=?
+                               AND booking_id IS NULL AND close_reason IS NULL""",
+                               ("declined" if decline else "cancelled",chat,code,topic,mid,posted))
                 return "observed"
             if db.execute("SELECT 1 FROM work_order_reviews WHERE chat=? AND message_id=?", (chat,mid)).fetchone():
                 return "observed"
             if reply:
                 offer = self.mirror_copy(chat, reply.get("message_id"), topic)
-                if not offer:
-                    return "unmatched"
-                if offer["closed"] is not None:
-                    return "unmatched" if cancel and offer["booking_id"] else "observed"
-                if offer["day"] != day or offer["code"] != code or offer["mid"] >= mid or offer["posted"] > posted:
-                    return "observed"
-                if amount and amount != offer["amount"]:
-                    return "review"
             else:
                 if cancel:
                     return "unmatched"
                 offers = db.execute("""SELECT * FROM mirror_offers WHERE chat=? AND topic=? AND code=? AND day=?
                          AND mid<? AND posted<=? AND closed IS NULL AND (? IS NULL OR amount=?) LIMIT 2""",
                          (chat,topic,code,day,mid,posted,amount,amount)).fetchall()
-                if not offers:
-                    return "unmatched"
-                if len(offers) != 1:
+                if len(offers) > 1:
                     return "ambiguous" if decline else "review"
-                offer = offers[0]
+                offer = offers[0] if offers else None
+            if not offer:
+                if not (decline or cancel) and db.execute("""SELECT 1 FROM mirror_offers WHERE chat=? AND topic=?
+                      AND code=? AND day=? AND close_mid<? AND closed<=? AND booking_id IS NULL
+                      AND (close_reason='declined' OR close_reason IS NULL)
+                      AND (? IS NULL OR amount=?) LIMIT 1""",
+                      (chat,topic,code,day,mid,posted,amount,amount)).fetchone():
+                    return "possible_return"
+                return "unmatched"
+            if reply:
+                if offer["code"] != code or offer["mid"] >= mid or offer["posted"] > posted:
+                    return "observed"
+                if cancel and offer["booking_id"]:
+                    return "unmatched"  # Preserve normal cancellation even across a shift boundary.
+                if offer["day"] != day:
+                    return "observed"
+                if offer["closed"] is not None:
+                    if mid <= offer["close_mid"] or posted < offer["closed"] or decline:
+                        return "observed"
+                    if offer["booking_id"]:
+                        booking = self.get(offer["booking_id"])
+                        if booking.state == "cancelled" and not self.has_work_confirmation(chat,mid):
+                            return "review"
+                        return "observed"
+                    if cancel:
+                        db.execute("UPDATE mirror_offers SET close_reason='cancelled' WHERE chat=? AND mid=?",
+                                   (chat,offer["mid"]))
+                        return "released"
+                    if offer["close_reason"] != "declined":
+                        return "review"
+                if amount and amount != offer["amount"]:
+                    return "review"
             if decline or cancel:
-                db.execute("UPDATE mirror_offers SET closed=?,close_mid=? WHERE chat=? AND mid=?",
-                           (posted,mid,chat,offer["mid"]))
+                db.execute("UPDATE mirror_offers SET closed=?,close_mid=?,close_reason=? WHERE chat=? AND mid=?",
+                           (posted,mid,"declined" if decline else "cancelled",chat,offer["mid"]))
                 return "released"
             if not reply and db.execute("""
                 SELECT 1 FROM room_requests WHERE chat=:chat AND topic=:topic AND code=:code AND closed=0
@@ -1970,7 +2001,8 @@ class Ledger:
             bid = db.execute("""INSERT INTO bookings(source_chat,source_message,code,starts,ends,amount,
                                 target_chat,target_message,state) VALUES(?,?,?,?,?,?,?,?,'sent')""",
                              (chat,offer["mid"],code,stamp,end,offer["amount"],chat,offer["mid"])).lastrowid
-            db.execute("UPDATE mirror_offers SET closed=?,close_mid=?,booking_id=? WHERE chat=? AND mid=?",
+            db.execute("""UPDATE mirror_offers SET closed=COALESCE(closed,?), close_mid=COALESCE(close_mid,?),
+                          close_reason=COALESCE(close_reason,'started'), booking_id=? WHERE chat=? AND mid=?""",
                        (posted,mid,bid,chat,offer["mid"]))
             db.execute("""INSERT INTO ordinary_visits(chat,mid,topic,code,day,sender,job,posted,booking_id)
                           VALUES(?,?,?,?,?,?,?,?,?)""", (chat,mid,topic,code,day,sender,job or f"mirror:{mid}",posted,bid))
@@ -4025,6 +4057,8 @@ class BookingBot:
         amount = numbered["amount"] if numbered else (priced[1] or priced[2]) if priced else None
         result = self.db.mirror_response(message, decline=decline, cancel=cancel, amount=amount,
                                          job=numbered["job"] if numbered else None)
+        if result == "possible_return":
+            return result  # Let regular bookings, extensions and outcalls match this check-in first.
         if result == "review":
             chat = message["chat"]["id"]
             codes = self.db.work_codes(chat)
@@ -4041,7 +4075,8 @@ class BookingBot:
         self.observe_sp_overnight(message, edited=edited)
         chat, mid = message["chat"]["id"], message["message_id"]
         text = (message.get("text") or "").strip()
-        if not edited and not message.get("edit_date") and self.observe_mirror(message, text):
+        mirror = None if edited or message.get("edit_date") else self.observe_mirror(message, text)
+        if mirror and mirror != "possible_return":
             return True
         if text.lower() in ("cc", "取消"):
             if not edited and not message.get("edit_date"):
@@ -4101,6 +4136,11 @@ class BookingBot:
         if self.observe_extension(message, text):
             return True
         if self.db.ordinary_visit(message, text):
+            return True
+        if mirror == "possible_return":
+            codes = self.db.work_codes(chat)
+            if len(codes) == 1:
+                self.db.flag_unbooked_review(chat,mid,message["date"],codes[0],"checkin",topic=source_topic(message))
             return True
         if (text.lower().endswith(" #b") and _direct_worker_author(message)
                 and not message.get("edit_date") and message.get("date")):
