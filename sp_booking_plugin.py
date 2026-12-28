@@ -417,18 +417,49 @@ _WORK_TIME_FIRST = re.compile(
 _WORK_SESSIONS_LAST = re.compile(
     rf"(?P<code>{_CODE})[ \t]+(?P<clock>{_AM_PM_CLOCK}|\d{{1,2}}:\d{{2}})[ \t]+"
     rf"(?P<price>(?:rm[ \t]*)?[0-9]+)[ \t]+{_DURATION}[ \t]*[1-9]\d?[ \t]*s", _FLAGS)
-_WORK_ORDER_NOTE = re.compile(
-    r"cash|现金|現金|tng|duitnow|bank transfer|转账|轉賬|"
+_WORK_PAYMENT_NOTE = (
+    r"cash|现金|現金|tng|duitnow|bank transfer|转账|轉賬|轉帳|"
+    r"credit card|debit card|刷卡|e-?wallet|电子钱包|電子錢包"
+)
+_WORK_CLIENT_NOTE = (
     r"(?:(?:中国人|中國人|华人|華人)[ \t]*)?(?:熟客|老客人?|回头客|回頭客)|"
-    r"(?:regular|returning|repeat) customer", _FLAGS)
+    r"(?:regular|returning|repeat) customer"
+)
+_WORK_ORDER_NOTE = re.compile(rf"{_WORK_PAYMENT_NOTE}|{_WORK_CLIENT_NOTE}", _FLAGS)
+_WORK_LABELED_NOTE = re.compile(
+    r"(?:备注|備註|顾客(?:备注)?|顧客(?:備註)?|客户(?:备注)?|客戶(?:備註)?|付款(?:方式)?|"
+    r"notes?|remarks?|customer(?:[ \t]+notes?)?|payment(?:[ \t]+(?:method|mode))?)"
+    r"[ \t]*[:：][ \t]*(?P<value>[^\n]+)", _FLAGS)
+_WORK_NOTE_VALUE = re.compile(
+    rf"{_WORK_PAYMENT_NOTE}|{_WORK_CLIENT_NOTE}|regular|returning|repeat|"
+    r"(?:prefers|speaks)[ \t]+(?:english|mandarin|cantonese|thai|malay)|"
+    r"(?:讲|講|说|說)(?:英文|英语|英語|中文|华语|華語|泰语|泰語)", _FLAGS)
+
+
+def _is_work_order_note(line):
+    if _WORK_ORDER_NOTE.fullmatch(line):
+        return True
+    labeled = _WORK_LABELED_NOTE.fullmatch(line)
+    if not labeled:
+        return False
+    # Even a labeled remark may change the requested time or cancel the job.
+    # Every value must be a recognized piece of customer or payment information.
+    values = re.split(r"[，,、；;]|\band\b", labeled["value"], flags=_FLAGS)
+    return all(_WORK_NOTE_VALUE.fullmatch(value.strip()) for value in values)
 
 
 def _ordinary_work_line(text, *, allow_source=True):
     """Normalize an ordinary native work order for the shared booking parser."""
     lines = [line.strip() for line in text.splitlines() if line.strip()]
-    if lines and all(_WORK_ORDER_NOTE.fullmatch(note) for note in lines[1:]):
+    while len(lines) > 1 and _is_work_order_note(lines[-1]):
+        lines.pop()
+    if len(lines) == 1:
         line = lines[0]
-    elif (allow_source and len(lines) == 2 and lines[0].lower() != "cc" and re.fullmatch(r"[^\s/@?？]{1,64}", lines[0])
+    elif len(lines) == 2 and re.fullmatch(_WORK_PRICE_FIELD, lines[1], _FLAGS):
+        line = " ".join(lines)
+    elif (allow_source and len(lines) == 2 and not _WORK_LABELED_NOTE.fullmatch(lines[0])
+            and lines[0].casefold() not in {"cc", "hold", "off", "out", "no"}
+            and re.fullmatch(r"[^\s/@?？]{1,64}", lines[0])
             and not _NONBOOKING.search(lines[0])):
         line = lines[1]
     else:
@@ -968,6 +999,20 @@ class Ledger:
                 UNIQUE(chat, message_id)
             );
             CREATE INDEX IF NOT EXISTS work_reviews_day ON work_order_reviews(day,closed);
+            CREATE TABLE IF NOT EXISTS work_review_alerts (
+                case_id INTEGER PRIMARY KEY, topic INTEGER, retry_at INTEGER NOT NULL DEFAULT 0,
+                sent INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS work_review_alerts_due ON work_review_alerts(sent,retry_at);
+            CREATE VIEW IF NOT EXISTS pending_work_order_reviews AS
+                SELECT r.* FROM work_order_reviews r WHERE r.closed=0
+                AND NOT EXISTS (
+                    SELECT 1 FROM work_ovn_receipts p JOIN bookings b ON b.id=p.booking_id
+                    WHERE p.chat=r.chat AND p.message_id=r.message_id
+                      AND b.code=r.group_code AND b.target_chat=r.chat)
+                AND NOT EXISTS (
+                    SELECT 1 FROM bookings b WHERE b.source_chat=r.chat AND b.source_message=r.message_id
+                      AND b.code=r.group_code AND b.target_chat=r.chat);
             CREATE TABLE IF NOT EXISTS duty_days (day TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS duty_members (
                 day TEXT NOT NULL, code TEXT NOT NULL, PRIMARY KEY(day, code)
@@ -1136,6 +1181,9 @@ class Ledger:
         """)
         # Existing databases predate tracking edits that change a roster's date.
         with self._write() as db:
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(work_order_reviews)")}
+            if "reason" not in columns:
+                db.execute("ALTER TABLE work_order_reviews ADD COLUMN reason TEXT NOT NULL DEFAULT 'wrong_room'")
             columns = {row["name"] for row in db.execute("PRAGMA table_info(duty_update_cursor)")}
             if "source_chat" not in columns:
                 db.execute("ALTER TABLE duty_update_cursor ADD COLUMN source_chat INTEGER")
@@ -1301,26 +1349,90 @@ class Ledger:
             return [row["code"] for row in self._db.execute(
                 "SELECT code FROM routes WHERE target=? ORDER BY code", (chat_id,))]
 
-    def flag_order_review(self, chat, mid, posted, group_code, foreign_code):
+    def flag_order_review(self, chat, mid, posted, group_code, foreign_code, *, topic=None):
+        return self._record_order_review(chat, mid, posted, group_code, foreign_code, "wrong_room", topic)
+
+    def flag_unbooked_review(self, chat, mid, posted, group_code, reason, *, topic=None):
+        if reason not in {"unparsed", "conflict"}:
+            raise ValueError("Unknown booking review reason")
+        return self._record_order_review(chat, mid, posted, group_code, "", reason, topic)
+
+    def _record_order_review(self, chat, mid, posted, group_code, foreign_code, reason, topic):
         day = duty_day(datetime.fromtimestamp(posted, MYT)).isoformat()
         with self._write() as db:
-            return bool(db.execute(
-                """INSERT INTO work_order_reviews(chat,message_id,day,posted,group_code,foreign_code)
-                   VALUES (?,?,?,?,?,?) ON CONFLICT(chat,message_id) DO NOTHING""",
-                (chat, mid, day, posted, group_code, foreign_code)).rowcount)
+            if reason != "wrong_room" and db.execute("""
+                    SELECT 1 FROM bookings WHERE source_chat=? AND source_message=?
+                    UNION ALL SELECT 1 FROM work_ovn_receipts WHERE chat=? AND message_id=?
+                      AND (booking_id IS NOT NULL OR ?!='conflict') LIMIT 1""",
+                    (chat, mid, chat, mid, reason)).fetchone():
+                return False
+            inserted = db.execute(
+                """INSERT INTO work_order_reviews(chat,message_id,day,posted,group_code,foreign_code,reason)
+                   VALUES (?,?,?,?,?,?,?) ON CONFLICT(chat,message_id) DO NOTHING""",
+                (chat, mid, day, posted, group_code, foreign_code, reason))
+            if inserted.rowcount:
+                db.execute("INSERT INTO work_review_alerts(case_id,topic) VALUES(?,?)", (inserted.lastrowid, topic))
+            return bool(inserted.rowcount)
 
     def open_order_reviews(self, day):
         with self._lock:
-            return self._db.execute("""
-                SELECT r.* FROM work_order_reviews r WHERE r.day=? AND r.closed=0
-                AND NOT EXISTS (
-                    SELECT 1 FROM work_ovn_receipts p JOIN bookings b ON b.id=p.booking_id
-                    WHERE p.chat=r.chat AND p.message_id=r.message_id
-                      AND b.code=r.group_code AND b.target_chat=r.chat)
-                AND NOT EXISTS (
-                    SELECT 1 FROM bookings b WHERE b.source_chat=r.chat AND b.source_message=r.message_id
-                      AND b.code=r.group_code AND b.target_chat=r.chat)
-                ORDER BY r.posted, r.id""", (day.isoformat(),)).fetchall()
+            return self._db.execute("SELECT * FROM pending_work_order_reviews WHERE day=? ORDER BY posted,id",
+                                    (day.isoformat(),)).fetchall()
+
+    def link_reviewed_work_reply(self, message, order, owner):
+        """After a successful correction, let replies to either native message find the booking."""
+        original = message.get("reply_to_message") or {}
+        chat, mid = message["chat"]["id"], message["message_id"]
+        original_mid, posted = original.get("message_id"), original.get("date")
+        if (not _can_record_work_reply(message, owner) or not _direct_worker_author(original)
+                or original.get("edit_date") or message.get("edit_date")
+                or original.get("chat", {}).get("id") != chat
+                or type(original_mid) is not int or not 0 < original_mid < mid
+                or type(posted) is not int or not 0 < posted <= message["date"]
+                or source_topic(original) != source_topic(message)):
+            return
+        with self._write() as db:
+            case = db.execute("""
+                SELECT r.id FROM work_order_reviews r JOIN work_review_alerts a ON a.case_id=r.id
+                WHERE r.chat=? AND r.message_id=? AND r.posted=? AND r.group_code=?
+                  AND r.reason='unparsed' AND r.closed=0 AND a.topic IS ?""",
+                (chat, original_mid, posted, order.code, source_topic(message))).fetchone()
+            if not case or self.work_codes(chat) != [order.code]:
+                return
+            booking = self._routed_work_reply(self._work_reply_candidates(db, chat, mid), chat)
+            start = _timestamp(order.start)
+            if (not booking or booking["code"] != order.code or booking["state"] != "sent" or booking["overnight"]
+                    or booking["starts"] != start or booking["ends"] != start + (order.minutes or 60) * 60
+                    or not booking["amount"] or Decimal(booking["amount"]) != Decimal(order.amount)
+                    or self.lookup(chat, original_mid) or self._work_reply_candidates(db, chat, original_mid)):
+                return
+            linked = db.execute("""INSERT INTO work_ovn_receipts(chat,message_id,booking_id) VALUES(?,?,?)
+                                   ON CONFLICT(chat,message_id) DO NOTHING""", (chat, original_mid, booking["id"]))
+            if linked.rowcount:
+                db.execute("UPDATE work_order_reviews SET closed=1 WHERE id=?", (case["id"],))
+
+    def claim_review_alert(self, now):
+        stamp = _timestamp(now)
+        criteria = (stamp, duty_day(now).isoformat())
+        select = """SELECT r.*,a.topic FROM work_review_alerts a
+                    JOIN pending_work_order_reviews r ON r.id=a.case_id
+                    JOIN routes bound ON bound.code=r.group_code AND bound.target=r.chat
+                    WHERE a.sent=0 AND a.retry_at<=? AND r.day=?
+                      AND NOT EXISTS (SELECT 1 FROM routes other WHERE other.target=r.chat AND other.code!=bound.code)
+                    ORDER BY a.case_id LIMIT 1"""
+        with self._lock:
+            if not self._db.execute(select, criteria).fetchone():
+                return None
+            with self._write() as db:
+                row = db.execute(select, criteria).fetchone()
+                if row:
+                    db.execute("UPDATE work_review_alerts SET retry_at=? WHERE case_id=?", (stamp + 300, row["id"]))
+                return row
+
+    def finish_review_alert(self, row, *, retry_at=None):
+        with self._write() as db:
+            db.execute("UPDATE work_review_alerts SET sent=?,retry_at=? WHERE case_id=? AND sent=0",
+                       (int(retry_at is None), retry_at or 0, row["id"]))
 
     def close_order_review(self, case_id):
         with self._write() as db:
@@ -2688,7 +2800,7 @@ class Telegram:
         return updates
 
     def send(self, chat_id, text, reply_to=None, *, message_thread_id=None, preformatted=False,
-             reply_markup=None):
+             reply_markup=None, require_reply=False):
         payload = {"chat_id": chat_id, "text": text}
         if reply_markup is not None:
             payload["reply_markup"] = reply_markup
@@ -2700,7 +2812,7 @@ class Telegram:
         if reply_to is not None:
             payload["reply_parameters"] = {
                 "message_id": reply_to,
-                "allow_sending_without_reply": True,
+                "allow_sending_without_reply": not require_reply,
             }
         sent = self._call("sendMessage", payload)
         if not isinstance(sent, dict) or type(sent.get("message_id")) is not int:
@@ -2780,7 +2892,7 @@ HELP = (
     "发 /ovn 查上午 11 点至次日凌晨 3 点前可以开单、连续有空 8 小时的当班编号。\n"
     "授权账号也可以私聊发 /now 查当前空档，发 /ovn 查过夜空档，发 /ovnbook 查看本营业日已订过夜单，点「复制表格」复制。\n"
     "在工作编号群直接回复原预约「取消」或「cc」，即可释放该编号的时段。\n"
-    "私聊发 /review 查看本营业日编号对不上的原单。核实后用 /review done 加核对单号标记完成。\n"
+    "疑似漏单、撞期或编号对不上时，机器人会在收到原单的工作群回复提醒。私聊发 /review 可查本营业日的待核对原单。\n"
     "在新 SP 群的 JCIQ 话题发 /sp 开启 OVN 来源匹配，发 /unsp 解除本话题的单独绑定。\n"
     "在早班名单群中回复一份原名单，发 /rosterfeed。这个群里任何人发布的名单都能更新排班。\n"
     "负责人可用 /duty 查看当班名单，用 /duty 编号 编号 更新整份名单。\n"
@@ -3275,6 +3387,14 @@ class BookingBot:
         roster = "尚未录入" if codes is None else "、".join(codes) or "无人上班"
         self.reply(message, f"{day:%d/%m} 上班名单：{roster}")
 
+    @staticmethod
+    def review_reason(row):
+        if row["reason"] == "conflict":
+            return "这个时段已有预约，新单未登记。请核对两单的时间。"
+        if row["reason"] == "unparsed":
+            return "看到了编号、时间和金额，但未能登记。请原发单人或负责人直接回复原单，写「编号 时间 金额」，超过一小时请加时长。"
+        return f"原单写了 {row['foreign_code']}，与本群绑定不符。请核对编号。"
+
     def review_orders(self, message, args):
         if args:
             if len(args) != 2 or args[0].lower() != "done" or not re.fullmatch(r"[1-9][0-9]{0,17}", args[1]):
@@ -3285,14 +3405,14 @@ class BookingBot:
             return
         day = duty_day(self.now())
         rows = self.db.open_order_reviews(day)
-        heading = f"{day:%d/%m} · 编号待核对"
+        heading = f"{day:%d/%m} · 预约待核对"
         if not rows:
-            self.reply(message, heading + "\n本营业日暂无待核对的编号冲突。")
+            self.reply(message, heading + "\n本营业日暂无待核对的预约。")
             return
         lines = [heading]
         for row in rows:
             posted = _slot_time(datetime.fromtimestamp(row["posted"], MYT), day)
-            line = f"#{row['id']} · {posted} · {row['group_code']} 群原单写了 {row['foreign_code']}"
+            line = f"#{row['id']} · {posted} · {row['group_code']} 群\n{self.review_reason(row)}"
             chat = str(row["chat"])
             if re.fullmatch(r"-100[1-9][0-9]*", chat):
                 line += f"\nhttps://t.me/c/{chat[4:]}/{row['message_id']}"
@@ -3335,7 +3455,7 @@ class BookingBot:
         affected = codes.intersection(r["group_code"] for r in self.db.open_order_reviews(day))
         if not affected:
             return ""
-        return "\n\n待核对 · " + "、".join(sorted(affected)) + " 工作群有原单写了其他编号。发 /review 查看原消息。"
+        return "\n\n待核对 · " + "、".join(sorted(affected)) + " 工作群有待核对的原单。发 /review 查看原消息。"
 
     def reply_grouped_codes(self, message, heading, rows, *, later=(), note=""):
         if not rows and not later:
@@ -3581,10 +3701,6 @@ class BookingBot:
             if not isinstance(order, (Order, WorkOvernight)):
                 return  # A two-worker order can legitimately appear in either room.
         else:
-            lines = [part.strip() for part in text.splitlines() if part.strip()]
-            # A clock and amount can also be split across lines in a native post.
-            if len(lines) == 2 and re.fullmatch(_WORK_PRICE_FIELD, lines[1], _FLAGS):
-                text = " ".join(lines)
             line = _ordinary_work_line(text, allow_source=False)
             if line is None:
                 return
@@ -3601,7 +3717,54 @@ class BookingBot:
         codes = self.db.work_codes(chat)
         if (len(codes) == 1 and not self.db.is_ovn_source(chat, source_topic(message))
                 and not self.db.is_roster_feed(chat)):
-            self.db.flag_order_review(chat, message["message_id"], posted, codes[0], order.code)
+            self.db.flag_order_review(chat, message["message_id"], posted, codes[0], order.code,
+                                      topic=source_topic(message))
+            return True
+
+    def review_unbooked_work_order(self, message, text, reason):
+        """Keep one review case for an addressed ordinary order with no booking anchor."""
+        text = text or (message.get("caption") or "").strip()
+        posted = message.get("date")
+        if (type(posted) is not int or posted <= 0 or message.get("edit_date")
+                or not _direct_worker_author(message) or _NONBOOKING.search(text)
+                or re.search(r"(?m)^\s*/|→|改[时時]|改\s*\d|改[为為]|延至|延到|推[遲迟]到|"
+                             r"对账|對帳|结账|結帳|价目|價目|收支|報價|"
+                             r"\b(?:cc|reschedule|retime|chg|change[ds]?|moved?|can|could|is there|"
+                             r"how much|price list|roster|total|translation|overnight|ovn|outcall)\b", text, _FLAGS)):
+            return
+        # Only the author's own header is evidence. Extra lines can contain room details,
+        # questions, a second order, or payment notes; they must not become bookings here.
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
+        if not lines:
+            return
+        tail = lines[1:]
+        first = _ordinary_work_line(lines[0], allow_source=False)
+        if tail and re.fullmatch(_WORK_PRICE_FIELD, tail[0], _FLAGS):
+            first = _ordinary_work_line(lines[0] + " " + tail[0], allow_source=False)
+            tail = tail[1:]
+        elif tail and not _HEADER.fullmatch(first):
+            # The source can precede a native order on its own short line.
+            first = _ordinary_work_line("\n".join(lines[:2]))
+            tail = tail[1:]
+        header = _HEADER.fullmatch(first) if first else None
+        if not header:
+            return
+        body = _BODY.match(header["body"])
+        if (not body or not (body["ampm"] or body["minute"]) or Decimal(body["amount"].replace(",", "")) <= 0
+                or (body.end() < len(header["body"]) and not header["body"][body.end()].isspace())):
+            return
+        for extra in tail:
+            other = _HEADER.fullmatch(_ordinary_work_line(extra, allow_source=False))
+            if other and _LOOKS_LIKE_ORDER.match(other["body"]):
+                return  # A batch or list is not one addressable original.
+        chat, mid = message["chat"]["id"], message["message_id"]
+        code = header["code"].upper()
+        if (self.db.work_codes(chat) != [code] or self.db.is_ovn_source(chat, source_topic(message))
+                or self.db.is_roster_feed(chat) or self.db.has_work_confirmation(chat, mid)
+                or self.db.lookup(chat, mid)):
+            return
+        self.db.flag_unbooked_review(chat, mid, posted, code, reason, topic=source_topic(message))
+        return True
 
     def observe_work_order(self, message, *, edited=False):
         if not self.owner or not group(message):
@@ -3613,8 +3776,8 @@ class BookingBot:
             if not edited and not message.get("edit_date"):
                 self.cancel_work_order(message)
             return True
-        if not edited and not message.get("edit_date"):
-            self.review_wrong_room_order(message, text)
+        if not edited and not message.get("edit_date") and self.review_wrong_room_order(message, text):
+            return False  # Review owns the mismatch notice; allow normal translation.
         target = message.get("reply_to_message") or {}
         if (target.get("chat", {}).get("id") == chat and message.get("date")
                 and not edited and not message.get("edit_date") and _direct_worker_author(message, allow_quote=True)
@@ -3693,6 +3856,7 @@ class BookingBot:
         order_line = _ordinary_work_line(text)
         if order_line is None:
             self.observe_work_overnight(message)
+            self.review_unbooked_work_order(message, text, "unparsed")
             return False
         header = _HEADER.fullmatch(order_line)
         if not header or not _LOOKS_LIKE_ORDER.match(header["body"]) or re.search(r"\bOVN\b", header["body"], _FLAGS):
@@ -3709,11 +3873,14 @@ class BookingBot:
         try:
             order = parse_order(order_line, datetime.fromtimestamp(message["date"], MYT))
         except OrderError as error:
-            self.reply(message, str(error))
+            if not self.review_unbooked_work_order(message, text, "unparsed"):
+                self.reply(message, str(error))
             return True
         if order is not None and not order.overnight:
             result = self.db.reserve(chat, mid, order.code, order.start, order.minutes, order.amount, work_confirmed=True)
-            if result.status == "conflict":
+            if message.get("reply_to_message") and result.status in {"new", "matched", "duplicate", "observed"}:
+                self.db.link_reviewed_work_reply(message, order, self.owner)
+            if result.status == "conflict" and not self.review_unbooked_work_order(message, text, "conflict"):
                 self.reply(message, f"{order.code} 的这个时段已有预约，本条未新增。请负责人核对原单。")
         return True
 
@@ -3960,6 +4127,27 @@ def install(bot, owner_id=None):
 
     roster_content = ["text", "photo", "video", "animation", "document"]
 
+    def send_review_alerts():
+        # This runs outside the ordered database update and outside the write lock.
+        now = datetime.now(MYT)
+        for _ in range(4):
+            row = db.claim_review_alert(now)
+            if row is None:
+                return
+            text = f"⚠️ {row['group_code']} · 核对单 #{row['id']}\n{BookingBot.review_reason(row)}"
+            topic = row["topic"] if row["topic"] and row["topic"] > 1 else None
+            try:
+                client.send(row["chat"], text, reply_to=row["message_id"],
+                            message_thread_id=topic, require_reply=True)
+            except SendRejected as error:
+                delay = error.retry_after or (3600 if error.code in (400,403) else 60)
+                db.finish_review_alert(row, retry_at=_timestamp(now) + max(1, delay))
+                return
+            except SendUncertain:
+                # Keep the lease and the case. A later update can retry the same reference.
+                return
+            db.finish_review_alert(row)
+
     def observe_group_message(message, edited=False):
         try:
             handler = handler_for(message)
@@ -3969,6 +4157,9 @@ def install(bot, owner_id=None):
                 handler.observe_work_order(message.json, edited=edited)
             else:
                 prepared.flush(handler.tg)
+            data = message.json
+            if group(data) and not (data.get("text") or "").lstrip().startswith("/"):
+                send_review_alerts()
         except Exception as error:
             log.exception("群内登记同步失败（%s）。", type(error).__name__)
         # A roster may contain photos also needed by the existing forwarder.
