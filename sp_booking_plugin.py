@@ -238,6 +238,44 @@ _ROOM_REQUEST = re.compile(rf"(?P<code>{_CODE})\s+房[号號]\s+(?:rm\s*)?(?P<am
 _JOB_NUMBER = r"(?P<job>[1-9]\d?(?:\.\d{1,2})?)"
 _NUMBERED_IN = re.compile(rf"in\s*{_JOB_NUMBER}(?:(?:/|\s+)(?:rm\s*)?(?P<amount>[1-9]\d{{0,5}}))?", _FLAGS)
 _NUMBERED_OUT = re.compile(rf"out\s*{_JOB_NUMBER}(?:(?:/|\s+)(?:rm\s*)?(?P<amount>[1-9]\d{{0,5}}))?", _FLAGS)
+_MIRROR_HEADER = re.compile(
+    r"mirror[ \t]+now[ \t]+(?:rm[ \t]*)?([1-9]\d{0,5})[ \t]+"
+    r"([1-9]\d?)[ \t]*(?:h|hr|hrs|hour|hours)(?:[ \t]*[1-9]\d?[ \t]*s)?", _FLAGS)
+_MIRROR_DECLINE = re.compile(r"no[ \t]+(?:see|sse)(?:[ \t]+customer)?(?:[ \t]+(?:na|ka|kha))*[.!]?", _FLAGS)
+
+
+def _mirror_offer(message, text):
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) < 2 or not (header := _MIRROR_HEADER.fullmatch(lines[0])):
+        return None
+    codes = [line.upper() for line in lines[1:]]
+    if (len(set(codes)) != len(codes) or not all(valid_code(code) for code in codes)
+            or int(header[2]) > 24):
+        return None
+    # Native user forwards identify the sender and original timestamp, not the source mid.
+    # Exclude channels, hidden authors, bot resends and quotes from this narrow offer format.
+    direct = {k: v for k, v in message.items() if not k.startswith("forward_")}
+    if not _direct_worker_author(direct):
+        return None
+    posted = message.get("date")
+    if type(posted) is not int or posted <= 0:
+        return None
+    origin = message.get("forward_origin")
+    if origin:
+        if origin.get("type") != "user":
+            return None
+        sender, sent = origin.get("sender_user") or {}, origin.get("date")
+    elif any(k.startswith("forward_") for k in message):
+        sender, sent = message.get("forward_from") or {}, message.get("forward_date")
+    else:
+        sender, sent = message["from"], posted
+    if (not isinstance(sender.get("id"), int) or sender["id"] <= 0 or sender.get("is_bot")
+            or type(sent) is not int or not 0 < sent <= posted
+            or duty_day(datetime.fromtimestamp(sent, MYT)) != duty_day(datetime.fromtimestamp(posted, MYT))):
+        return None
+    minutes, amount = int(header[2])*60, header[1]
+    key = f"{sender['id']}:{sent}:{minutes}:{amount}:" + "/".join(sorted(codes))
+    return codes, minutes, amount, key
 _WORK_PACKAGE_CHANGE = re.compile(
     rf"(?P<worker>[\w@'-]{{1,40}})[ \t]+change[ \t]+{_DURATION}[ \t]*[1-9]\d?[ \t]*s"
     r"[ \t]+\([ \t]*rm[ \t]*(?P<amount>[1-9]\d{0,5})[ \t]*\)", re.IGNORECASE)
@@ -1164,6 +1202,18 @@ class Ledger:
                 posted INTEGER NOT NULL, amount TEXT NOT NULL, closed INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY(chat,mid)
             );
+            CREATE TABLE IF NOT EXISTS mirror_offers (
+                chat INTEGER NOT NULL, mid INTEGER NOT NULL, code TEXT NOT NULL, topic INTEGER NOT NULL,
+                day TEXT NOT NULL, posted INTEGER NOT NULL, origin TEXT NOT NULL,
+                amount TEXT NOT NULL, minutes INTEGER NOT NULL, closed INTEGER, close_mid INTEGER,
+                booking_id INTEGER REFERENCES bookings(id), PRIMARY KEY(chat,mid),
+                UNIQUE(chat,topic,origin), UNIQUE(chat,close_mid)
+            );
+            CREATE TABLE IF NOT EXISTS mirror_copies (
+                chat INTEGER NOT NULL, mid INTEGER NOT NULL, original INTEGER NOT NULL,
+                PRIMARY KEY(chat,mid), FOREIGN KEY(chat,original) REFERENCES mirror_offers(chat,mid)
+            );
+            CREATE INDEX IF NOT EXISTS mirror_wait_day ON mirror_offers(day,code,posted,closed);
             CREATE TABLE IF NOT EXISTS ordinary_visits (
                 chat INTEGER NOT NULL, mid INTEGER NOT NULL, topic INTEGER NOT NULL, code TEXT NOT NULL,
                 day TEXT NOT NULL, sender INTEGER NOT NULL, job TEXT NOT NULL, posted INTEGER NOT NULL,
@@ -1812,13 +1862,131 @@ class Ledger:
             )
             return "queued" if inserted.rowcount else "duplicate"
 
+    def mirror_waiting_codes(self, at_datetime):
+        """Return the exact local candidates still waiting as of this duty-day instant."""
+        stamp = _timestamp(at_datetime)
+        with self._lock:
+            return {r[0] for r in self._db.execute("""
+                SELECT DISTINCT o.code FROM mirror_offers o JOIN routes r ON r.code=o.code AND r.target=o.chat
+                WHERE o.day=? AND o.posted<=? AND (o.closed IS NULL OR o.closed>?)""",
+                (duty_day(at_datetime).isoformat(), stamp, stamp))}
+
+    def register_mirror_offer(self, message, offer):
+        codes, minutes, amount, origin = offer
+        chat, mid, posted = message["chat"]["id"], message["message_id"], message["date"]
+        topic = source_topic(message) or 0
+        day = duty_day(datetime.fromtimestamp(posted, MYT)).isoformat()
+        with self._write() as db:
+            bound = self.work_codes(chat)
+            if (len(bound) != 1 or bound[0] not in codes or self.is_roster_feed(chat)
+                    or self.is_ovn_source(chat, source_topic(message))):
+                return False
+            db.execute("""INSERT OR IGNORE INTO mirror_offers(chat,mid,code,topic,day,posted,origin,amount,minutes)
+                          VALUES (?,?,?,?,?,?,?,?,?)""", (chat,mid,bound[0],topic,day,posted,origin,amount,minutes))
+            row = db.execute("SELECT mid,booking_id FROM mirror_offers WHERE chat=? AND topic=? AND origin=?",
+                             (chat,topic,origin)).fetchone()
+            if row:
+                db.execute("INSERT OR IGNORE INTO mirror_copies VALUES(?,?,?)",(chat,mid,row["mid"]))
+                if row["booking_id"]:
+                    db.execute("INSERT OR IGNORE INTO work_ovn_receipts VALUES(?,?,?)",(chat,mid,row["booking_id"]))
+            return True
+
+    def mirror_copy(self, chat, mid, topic):
+        with self._lock:
+            return self._db.execute("""SELECT o.* FROM mirror_copies c JOIN mirror_offers o
+                         ON o.chat=c.chat AND o.mid=c.original WHERE c.chat=? AND c.mid=? AND o.topic=?""",
+                         (chat,mid,topic or 0)).fetchone()
+
+    def mirror_response(self, message, *, decline=False, cancel=False, amount=None, job=None):
+        """Apply a single local response, or leave the selection to a verified original reply."""
+        chat, mid, posted = message["chat"]["id"], message["message_id"], message["date"]
+        topic, sender = source_topic(message) or 0, message["from"]["id"]
+        day = duty_day(datetime.fromtimestamp(posted, MYT)).isoformat()
+        stamp = posted // 60 * 60
+        reply = message.get("reply_to_message") or {}
+        if reply and (reply.get("chat", {}).get("id") != chat or (source_topic(reply) or 0) != topic):
+            return "unmatched"
+        with self._write() as db:
+            codes = self.work_codes(chat)
+            if len(codes) != 1 or self.is_roster_feed(chat) or self.is_ovn_source(chat, source_topic(message)):
+                return "unmatched"
+            code = codes[0]
+            if db.execute("SELECT 1 FROM mirror_offers WHERE chat=? AND close_mid=?", (chat,mid)).fetchone():
+                return "observed"
+            if db.execute("SELECT 1 FROM work_order_reviews WHERE chat=? AND message_id=?", (chat,mid)).fetchone():
+                return "observed"
+            if reply:
+                offer = self.mirror_copy(chat, reply.get("message_id"), topic)
+                if not offer:
+                    return "unmatched"
+                if offer["closed"] is not None:
+                    return "unmatched" if cancel and offer["booking_id"] else "observed"
+                if offer["day"] != day or offer["code"] != code or offer["mid"] >= mid or offer["posted"] > posted:
+                    return "observed"
+                if amount and amount != offer["amount"]:
+                    return "review"
+            else:
+                if cancel:
+                    return "unmatched"
+                offers = db.execute("""SELECT * FROM mirror_offers WHERE chat=? AND topic=? AND code=? AND day=?
+                         AND mid<? AND posted<=? AND closed IS NULL AND (? IS NULL OR amount=?) LIMIT 2""",
+                         (chat,topic,code,day,mid,posted,amount,amount)).fetchall()
+                if not offers:
+                    return "unmatched"
+                if len(offers) != 1:
+                    return "ambiguous" if decline else "review"
+                offer = offers[0]
+            if decline or cancel:
+                db.execute("UPDATE mirror_offers SET closed=?,close_mid=? WHERE chat=? AND mid=?",
+                           (posted,mid,chat,offer["mid"]))
+                return "released"
+            if not reply and db.execute("""
+                SELECT 1 FROM room_requests WHERE chat=:chat AND topic=:topic AND code=:code AND closed=0
+                  AND mid<:mid AND posted BETWEEN :oldest AND :posted AND (:amount IS NULL OR amount=:amount)
+                UNION ALL SELECT 1 FROM work_extensions WHERE chat=:chat AND topic=:topic AND day=:day
+                  AND status='pending' AND message_id<:mid AND posted<=:posted
+                UNION ALL SELECT 1 FROM work_outcalls WHERE chat=:chat AND topic=:topic AND code=:code
+                  AND original<:mid AND departed IS NOT NULL AND closing>:posted AND booking_id IS NULL AND cancelled=0
+                UNION ALL SELECT 1 FROM bookings WHERE code=:code AND target_chat=:chat AND state='sent'
+                  AND starts<=:soon AND ends>:start AND (:amount IS NULL OR amount=:amount) LIMIT 1""",
+                {"chat":chat, "topic":topic, "code":code, "day":day, "mid":mid, "posted":posted,
+                 "oldest":posted-3600, "amount":amount, "soon":stamp+900, "start":stamp}).fetchone():
+                return "review"
+            if job and db.execute("""SELECT 1 FROM ordinary_visits WHERE chat=? AND topic=? AND day=?
+                                      AND code=? AND sender=? AND job=?""",
+                                  (chat,topic,day,code,sender,job)).fetchone():
+                return "observed"
+            end = stamp + offer["minutes"] * 60
+            if db.execute(f"""SELECT 1 FROM bookings b WHERE b.code=:code AND b.state IN {OCCUPIED}
+                             AND b.ends>:start AND (b.starts<:end OR (b.starts<:buffered AND {IS_OVERNIGHT_BOOKING}))
+                             UNION ALL SELECT 1 FROM outcall_travel WHERE code=:code AND starts<:end
+                               AND ends>:start LIMIT 1""",
+                          {"code":code, "start":stamp, "end":end, "buffered":end+OVERNIGHT_LEAD_SECONDS}).fetchone():
+                return "review"
+            if self.lookup(chat,offer["mid"]) or db.execute("""SELECT 1 FROM work_ovn_receipts WHERE chat=?
+                        AND (message_id=? OR message_id IN (SELECT mid FROM mirror_copies
+                            WHERE chat=? AND original=?)) LIMIT 1""",(chat,mid,chat,offer["mid"])).fetchone():
+                return "observed"
+            bid = db.execute("""INSERT INTO bookings(source_chat,source_message,code,starts,ends,amount,
+                                target_chat,target_message,state) VALUES(?,?,?,?,?,?,?,?,'sent')""",
+                             (chat,offer["mid"],code,stamp,end,offer["amount"],chat,offer["mid"])).lastrowid
+            db.execute("UPDATE mirror_offers SET closed=?,close_mid=?,booking_id=? WHERE chat=? AND mid=?",
+                       (posted,mid,bid,chat,offer["mid"]))
+            db.execute("""INSERT INTO ordinary_visits(chat,mid,topic,code,day,sender,job,posted,booking_id)
+                          VALUES(?,?,?,?,?,?,?,?,?)""", (chat,mid,topic,code,day,sender,job or f"mirror:{mid}",posted,bid))
+            db.execute("""INSERT INTO work_ovn_receipts SELECT chat,mid,? FROM mirror_copies
+                          WHERE chat=? AND original=?""", (bid,chat,offer["mid"]))
+            db.execute("INSERT INTO work_ovn_receipts VALUES(?,?,?)",(chat,mid,bid))
+            return "started"
+
     def ordinary_visit(self, message, text):
         request = _ROOM_REQUEST.fullmatch(text)
         package = _WORK_PACKAGE_CHANGE.fullmatch(text)
         visit_text = re.sub(r"[ \t]+#b$", "", text, flags=_FLAGS)
         arrived = _NUMBERED_IN.fullmatch(visit_text)
         departed = _NUMBERED_OUT.fullmatch(visit_text)
-        if not (request or package or arrived or departed) or not _direct_worker_author(message) or message.get("edit_date"):
+        bare_out = visit_text.lower() == "out" and message.get("reply_to_message")
+        if not (request or package or arrived or departed or bare_out) or not _direct_worker_author(message) or message.get("edit_date"):
             return False
         chat, mid, posted = message["chat"]["id"], message["message_id"], message["date"]
         topic, sender = source_topic(message) or 0, message["from"]["id"]
@@ -1851,14 +2019,20 @@ class Ledger:
                 db.execute("INSERT OR IGNORE INTO room_requests(chat,mid,topic,code,posted,amount) VALUES(?,?,?,?,?,?)",
                            (chat,mid,topic,code,posted,request["amount"]))
                 return True
-            job = (arrived or departed)["job"]
+            job = None if bare_out else (arrived or departed)["job"]
             visit = db.execute("""SELECT * FROM ordinary_visits WHERE chat=? AND topic=? AND code=?
                                   AND day=? AND sender=? AND job=?""", (chat,topic,code,day,sender,job)).fetchone()
-            if departed:
+            if departed or bare_out:
+                if not visit and reference:
+                    # A bare Mirror In has no job number; use its exact native reply anchor.
+                    visit = db.execute("""SELECT v.* FROM ordinary_visits v JOIN mirror_offers m
+                               ON m.booking_id=v.booking_id WHERE v.chat=? AND v.topic=? AND v.mid=?
+                               AND v.code=? AND v.sender=? AND (v.job LIKE 'mirror:%' OR ? IS NULL)""",
+                                       (chat,topic,reference,code,sender,job)).fetchone()
                 if (not visit or visit["checkout_mid"] or stamp <= visit["posted"] // 60 * 60
                         or mid <= visit["mid"] or reference is not None and reference != visit["mid"]):
                     return False
-                if departed["amount"] and self.get(visit["booking_id"]).amount != departed["amount"]:
+                if departed and departed["amount"] and self.get(visit["booking_id"]).amount != departed["amount"]:
                     return False
                 db.execute("UPDATE bookings SET ends=? WHERE id=? AND state='sent' AND starts<?",
                            (stamp,visit["booking_id"],stamp))
@@ -2941,6 +3115,7 @@ def _passive_sp_order(message, text):
 
 HELP = (
     "在有本机器人的群或话题发 /now 查当班编号接下来一小时的空档，/now 2小时 查两小时。\n"
+    "收到多人 Mirror 单的编号会列在「Mirror 等待」。在对应编号群说 No see 解除等待，发 In 才开始计时。\n"
     "发 /times 9.30pm 查本营业日指定时间起一小时的空档，查两小时可发 /times 9.30pm 2h。\n"
     "发 /list 222 查看编号 222 本营业日的空档和预约时间。\n"
     "发 /ovn 查上午 11 点至次日凌晨 3 点前可以开单、连续有空 8 小时的当班编号。\n"
@@ -3373,13 +3548,14 @@ class BookingBot:
         except OrderError as error:
             self.reply(message, str(error))
             return
-        start = self.now().astimezone(MYT).replace(second=0, microsecond=0)
+        queried = self.now().astimezone(MYT)
+        start = queried.replace(second=0, microsecond=0)
         shift_change = start.replace(hour=3, minute=0)
         minutes_left = int((shift_change - start).total_seconds()) // 60
         if not duration and 0 < minutes_left < minutes:
-            self.show_available(message, start, minutes_left, "Now", through_close=True)
+            self.show_available(message, start, minutes_left, "Now", through_close=True, mirror_at=queried)
         else:
-            self.show_available(message, start, minutes, "Now")
+            self.show_available(message, start, minutes, "Now", mirror_at=queried)
 
     def show_times(self, message, args):
         hint = "请指定本营业日的查询时间，例如 /times 9.30pm。查两小时可发 /times 9.30pm 2h。"
@@ -3409,12 +3585,13 @@ class BookingBot:
             heading += f" · {minutes // 60}h" if minutes % 60 == 0 else f" · {minutes}min"
         self.show_available(message, start, minutes, heading)
 
-    def show_available(self, message, start, minutes, heading, *, through_close=False):
+    def show_available(self, message, start, minutes, heading, *, through_close=False, mirror_at=None):
         starts = self.db.available_starts(start, minutes, through_close=through_close)
         if starts is None:
             self.reply_missing_roster(message, start, minutes)
             return
-        self.reply_available_starts(message, heading, start, starts)
+        waiting = self.db.mirror_waiting_codes(mirror_at) if mirror_at is not None else ()
+        self.reply_available_starts(message, heading, start, starts, waiting=waiting)
 
     def reply_missing_roster(self, message, start, minutes):
         end = start + timedelta(minutes=minutes)
@@ -3498,12 +3675,13 @@ class BookingBot:
             return
         self.reply_available_starts(message, "Ovn list", now, rows)
 
-    def reply_available_starts(self, message, heading, now, rows):
+    def reply_available_starts(self, message, heading, now, rows, *, waiting=()):
         current = _timestamp(now)
-        ready = [(code, flags) for code, flags, start in rows if start == current]
-        later = [(code, flags or "", start) for code, flags, start in rows if start > current]
+        ready = [(code, flags) for code, flags, start in rows if start == current and code not in waiting]
+        later = [(code, flags or "", start) for code, flags, start in rows if start > current and code not in waiting]
+        mirror = [(code, flags) for code, flags, _ in rows if code in waiting]
         note = self.private_review_note(message, duty_day(now), {code for code, _, _ in rows})
-        self.reply_grouped_codes(message, heading, ready, later=later, note=note)
+        self.reply_grouped_codes(message, heading, ready, later=later, mirror=mirror, note=note)
 
     def private_review_note(self, message, day, codes):
         if not codes or not can_view_overnight_orders(message, self.owner, self.report_user_id):
@@ -3513,13 +3691,10 @@ class BookingBot:
             return ""
         return "\n\n待核对 · " + "、".join(sorted(affected)) + " 工作群有待核对的原单。发 /review 查看原消息。"
 
-    def reply_grouped_codes(self, message, heading, rows, *, later=(), note=""):
-        if not rows and not later:
+    def reply_grouped_codes(self, message, heading, rows, *, later=(), mirror=(), note=""):
+        if not rows and not later and not mirror:
             self.reply(message, heading + "\n暂无")
             return
-        groups = {}
-        for code, flags in rows:
-            groups.setdefault(flags or "", []).append(code)
         ranks = {"": 6, "🇲🇾": 0, "🇻🇳": 2, "🇹🇭": 3, "🇮🇩": 4, "🇱🇦": 5}
         pages = [heading]
 
@@ -3535,18 +3710,28 @@ class BookingBot:
             else:
                 pages[-1] += part
 
-        for flags in sorted(groups, key=flag_key):
-            group_prefix = "\n" + (flags or "国旗未注明") + " "
-            separator = group_prefix
-            for code in sorted(groups[flags], key=natural_key):
-                append(separator + code, group_prefix + code)
-                separator = "/"
+        def append_groups(entries, section=""):
+            groups = {}
+            for code, flags in entries:
+                groups.setdefault(flags or "", []).append(code)
+            for flags in sorted(groups, key=flag_key):
+                group_prefix = "\n" + (flags or "国旗未注明") + " "
+                separator = group_prefix
+                for code in sorted(groups[flags], key=natural_key):
+                    append(separator + code, section + group_prefix + code)
+                    separator = "/"
+
+        append_groups(rows)
         for code, flags, start in sorted(later, key=lambda row: (row[2], flag_key(row[1]), natural_key(row[0]))):
             local = datetime.fromtimestamp(start, MYT)
             minute = f":{local.minute:02d}" if local.minute else ""
             clock = f"{local.hour % 12 or 12}{minute}{'am' if local.hour < 12 else 'pm'}"
             line = f"\n{flags or '国旗未注明'} {code}👉{clock}"
             append(line, line)
+        if mirror:
+            section = "\n\nMirror 等待"
+            append(section, section)
+            append_groups(mirror, section)
         if note:
             append(note, note)
         for page in pages:
@@ -3619,7 +3804,9 @@ class BookingBot:
         unknown = "没有核实到本群的这条原预约，未释放时段。请直接回复原订单。若刚登记，请稍后重试。"
         if (target.get("chat", {}).get("id") != chat or type(mid) is not int or mid <= 0
                 or mid >= message["message_id"] or target.get("is_automatic_forward")
-                or any(key.startswith("forward_") for key in target)):
+                or (any(key.startswith("forward_") for key in target)
+                    and (source_topic(target) != source_topic(message)
+                         or not self.db.mirror_copy(chat,mid,source_topic(message))))):
             self.reply(message, unknown)
             return
         order = _quoted_work_order(message, target)
@@ -3822,12 +4009,40 @@ class BookingBot:
         self.db.flag_unbooked_review(chat, mid, posted, code, reason, topic=source_topic(message))
         return True
 
+    def observe_mirror(self, message, text):
+        offer = _mirror_offer(message, text)
+        if offer:
+            return self.db.register_mirror_offer(message, offer)
+        if not _direct_worker_author(message, allow_quote=True) or not message.get("date"):
+            return False
+        checkin = re.sub(r"[ \t]+#b$", "", text, flags=_FLAGS)
+        numbered = _NUMBERED_IN.fullmatch(checkin)
+        priced = re.fullmatch(r"in[ \t]+(?:rm[ \t]*([1-9]\d{0,5})|([1-9]\d{2,5}))", checkin, _FLAGS)
+        decline = bool(_MIRROR_DECLINE.fullmatch(text))
+        cancel = text.casefold() in {"cc", "取消"} and bool(message.get("reply_to_message"))
+        if not (numbered or priced or checkin.casefold()=="in" or decline or cancel):
+            return False
+        amount = numbered["amount"] if numbered else (priced[1] or priced[2]) if priced else None
+        result = self.db.mirror_response(message, decline=decline, cancel=cancel, amount=amount,
+                                         job=numbered["job"] if numbered else None)
+        if result == "review":
+            chat = message["chat"]["id"]
+            codes = self.db.work_codes(chat)
+            if len(codes) == 1:
+                self.db.flag_unbooked_review(chat,message["message_id"],message["date"],codes[0],
+                                             "checkin",topic=source_topic(message))
+        elif result == "ambiguous":
+            self.reply(message, "本群有多条 Mirror 等待确认，请直接回复对应的原单。")
+        return result != "unmatched"
+
     def observe_work_order(self, message, *, edited=False):
         if not self.owner or not group(message):
             return False
         self.observe_sp_overnight(message, edited=edited)
         chat, mid = message["chat"]["id"], message["message_id"]
         text = (message.get("text") or "").strip()
+        if not edited and not message.get("edit_date") and self.observe_mirror(message, text):
+            return True
         if text.lower() in ("cc", "取消"):
             if not edited and not message.get("edit_date"):
                 self.cancel_work_order(message)
