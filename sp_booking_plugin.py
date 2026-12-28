@@ -957,6 +957,13 @@ class Ledger:
             CREATE TABLE IF NOT EXISTS routes (
                 code TEXT PRIMARY KEY, target INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS work_order_reviews (
+                id INTEGER PRIMARY KEY, chat INTEGER NOT NULL, message_id INTEGER NOT NULL,
+                day TEXT NOT NULL, posted INTEGER NOT NULL, group_code TEXT NOT NULL,
+                foreign_code TEXT NOT NULL, closed INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(chat, message_id)
+            );
+            CREATE INDEX IF NOT EXISTS work_reviews_day ON work_order_reviews(day,closed);
             CREATE TABLE IF NOT EXISTS duty_days (day TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS duty_members (
                 day TEXT NOT NULL, code TEXT NOT NULL, PRIMARY KEY(day, code)
@@ -1289,6 +1296,32 @@ class Ledger:
         with self._lock:
             return [row["code"] for row in self._db.execute(
                 "SELECT code FROM routes WHERE target=? ORDER BY code", (chat_id,))]
+
+    def flag_order_review(self, chat, mid, posted, group_code, foreign_code):
+        day = duty_day(datetime.fromtimestamp(posted, MYT)).isoformat()
+        with self._write() as db:
+            return bool(db.execute(
+                """INSERT INTO work_order_reviews(chat,message_id,day,posted,group_code,foreign_code)
+                   VALUES (?,?,?,?,?,?) ON CONFLICT(chat,message_id) DO NOTHING""",
+                (chat, mid, day, posted, group_code, foreign_code)).rowcount)
+
+    def open_order_reviews(self, day):
+        with self._lock:
+            return self._db.execute("""
+                SELECT r.* FROM work_order_reviews r WHERE r.day=? AND r.closed=0
+                AND NOT EXISTS (
+                    SELECT 1 FROM work_ovn_receipts p JOIN bookings b ON b.id=p.booking_id
+                    WHERE p.chat=r.chat AND p.message_id=r.message_id
+                      AND b.code=r.group_code AND b.target_chat=r.chat)
+                AND NOT EXISTS (
+                    SELECT 1 FROM bookings b WHERE b.source_chat=r.chat AND b.source_message=r.message_id
+                      AND b.code=r.group_code AND b.target_chat=r.chat)
+                ORDER BY r.posted, r.id""", (day.isoformat(),)).fetchall()
+
+    def close_order_review(self, case_id):
+        with self._write() as db:
+            return bool(db.execute("UPDATE work_order_reviews SET closed=1 WHERE id=? AND closed=0",
+                                   (case_id,)).rowcount)
 
     def is_destination(self, chat_id):
         with self._lock:
@@ -2743,6 +2776,7 @@ HELP = (
     "发 /ovn 查上午 11 点至次日凌晨 3 点前可以开单、连续有空 8 小时的当班编号。\n"
     "授权账号也可以私聊发 /now 查当前空档，发 /ovn 查过夜空档，发 /ovnbook 查看本营业日已订过夜单，点「复制表格」复制。\n"
     "在工作编号群直接回复原预约「取消」或「cc」，即可释放该编号的时段。\n"
+    "私聊发 /review 查看本营业日编号对不上的原单。核实后用 /review done 加核对单号标记完成。\n"
     "在新 SP 群的 JCIQ 话题发 /sp 开启 OVN 来源匹配，发 /unsp 解除本话题的单独绑定。\n"
     "在早班名单群中回复一份原名单，发 /rosterfeed。这个群里任何人发布的名单都能更新排班。\n"
     "负责人可用 /duty 查看当班名单，用 /duty 编号 编号 更新整份名单。\n"
@@ -2980,6 +3014,11 @@ class BookingBot:
         private = message["chat"]["type"] == "private"
         sender = message.get("from", {}).get("id")
         owner = bool(self.owner and self.owner == sender and not message.get("sender_chat"))
+        if command == "/review":
+            if (can_view_overnight_orders(message, self.owner, self.report_user_id)
+                    and _direct_worker_author(message) and not message.get("edit_date")):
+                self.review_orders(message, args)
+            return
         if command in {"/sp", "/unsp"}:
             if not owner or message.get("edit_date") or not _direct_worker_author(message):
                 return
@@ -3154,6 +3193,8 @@ class BookingBot:
                 self.reply(message, page)
                 page = heading
             page += "\n" + line
+        if schedule.status == "ok":
+            page += self.private_review_note(message, day, {code})
         self.reply(message, page)
 
     def show_now(self, message, duration):
@@ -3230,6 +3271,34 @@ class BookingBot:
         roster = "尚未录入" if codes is None else "、".join(codes) or "无人上班"
         self.reply(message, f"{day:%d/%m} 上班名单：{roster}")
 
+    def review_orders(self, message, args):
+        if args:
+            if len(args) != 2 or args[0].lower() != "done" or not re.fullmatch(r"[1-9][0-9]{0,17}", args[1]):
+                self.reply(message, "查看原单请发 /review。核实后发 /review done 加核对单号，例如 /review done 12。")
+                return
+            closed = self.db.close_order_review(int(args[1]))
+            self.reply(message, f"核对单 #{args[1]} 已标记完成。" if closed else "这条核对单已处理或不存在。")
+            return
+        day = duty_day(self.now())
+        rows = self.db.open_order_reviews(day)
+        heading = f"{day:%d/%m} · 编号待核对"
+        if not rows:
+            self.reply(message, heading + "\n本营业日暂无待核对的编号冲突。")
+            return
+        lines = [heading]
+        for row in rows:
+            posted = _slot_time(datetime.fromtimestamp(row["posted"], MYT), day)
+            line = f"#{row['id']} · {posted} · {row['group_code']} 群原单写了 {row['foreign_code']}"
+            chat = str(row["chat"])
+            if re.fullmatch(r"-100[1-9][0-9]*", chat):
+                line += f"\nhttps://t.me/c/{chat[4:]}/{row['message_id']}"
+            if sum(map(len, lines)) + len(lines) + len(line) > 3400:
+                self.reply(message, "\n".join(lines))
+                lines = [heading]
+            lines.append(line)
+        lines.append("核对并处理原单后，发 /review done 加核对单号。此操作只标记核对完成。")
+        self.reply(message, "\n".join(lines))
+
     def show_overnight_orders(self, message):
         day = duty_day(self.now())
         orders = self.db.overnight_orders(day)
@@ -3253,9 +3322,18 @@ class BookingBot:
         current = _timestamp(now)
         ready = [(code, flags) for code, flags, start in rows if start == current]
         later = [(code, flags or "", start) for code, flags, start in rows if start > current]
-        self.reply_grouped_codes(message, heading, ready, later=later)
+        note = self.private_review_note(message, duty_day(now), {code for code, _, _ in rows})
+        self.reply_grouped_codes(message, heading, ready, later=later, note=note)
 
-    def reply_grouped_codes(self, message, heading, rows, *, later=()):
+    def private_review_note(self, message, day, codes):
+        if not codes or not can_view_overnight_orders(message, self.owner, self.report_user_id):
+            return ""
+        affected = codes.intersection(r["group_code"] for r in self.db.open_order_reviews(day))
+        if not affected:
+            return ""
+        return "\n\n待核对 · " + "、".join(sorted(affected)) + " 工作群有原单写了其他编号。发 /review 查看原消息。"
+
+    def reply_grouped_codes(self, message, heading, rows, *, later=(), note=""):
         if not rows and not later:
             self.reply(message, heading + "\n暂无")
             return
@@ -3289,6 +3367,8 @@ class BookingBot:
             clock = f"{local.hour % 12 or 12}{minute}{'am' if local.hour < 12 else 'pm'}"
             line = f"\n{flags or '国旗未注明'} {code}👉{clock}"
             append(line, line)
+        if note:
+            append(note, note)
         for page in pages:
             self.reply(message, page)
 
@@ -3483,6 +3563,41 @@ class BookingBot:
                                          message.get("edit_date") or message["date"],
                                          _sp_source_title(chat.get("title") or ""), order, edited=edited)
 
+    def review_wrong_room_order(self, message, text):
+        """Record a fully parsed order for another bound worker, without assigning the job."""
+        posted = message.get("date")
+        if (type(posted) is not int or posted <= 0 or not _direct_worker_author(message)
+                or not text or text.startswith("/") or _NONBOOKING.search(text)):
+            return
+        sent = datetime.fromtimestamp(posted, MYT)
+        if re.search(r"\b(?:ovn|overnight|oc|outcall)\b", text, _FLAGS):
+            if text.splitlines()[0].strip().casefold() in {"cc", "no", "off", "hold", "out", "取消", "放工"}:
+                return
+            order = _sp_overnight_order(message, text)
+            if not isinstance(order, (Order, WorkOvernight)):
+                return  # A two-worker order can legitimately appear in either room.
+        else:
+            lines = [part.strip() for part in text.splitlines() if part.strip()]
+            if len(lines) != 1:
+                # A clock and amount can be split across lines in a native Telegram post.
+                if len(lines) != 2 or not re.fullmatch(_WORK_PRICE_FIELD, lines[1], _FLAGS):
+                    return
+            line = _ordinary_work_line(" ".join(lines))
+            try:
+                order = parse_order(line, sent)
+            except OrderError:
+                return
+            if not order or Decimal(order.amount) <= 0:
+                return
+        chat = message["chat"]["id"]
+        target = self.db.get_route(order.code)
+        if target is None or target == chat:
+            return
+        codes = self.db.work_codes(chat)
+        if (len(codes) == 1 and not self.db.is_ovn_source(chat, source_topic(message))
+                and not self.db.is_roster_feed(chat)):
+            self.db.flag_order_review(chat, message["message_id"], posted, codes[0], order.code)
+
     def observe_work_order(self, message, *, edited=False):
         if not self.owner or not group(message):
             return False
@@ -3493,6 +3608,8 @@ class BookingBot:
             if not edited and not message.get("edit_date"):
                 self.cancel_work_order(message)
             return True
+        if not edited and not message.get("edit_date"):
+            self.review_wrong_room_order(message, text)
         target = message.get("reply_to_message") or {}
         if (target.get("chat", {}).get("id") == chat and message.get("date")
                 and not edited and not message.get("edit_date") and _direct_worker_author(message, allow_quote=True)
@@ -3801,6 +3918,8 @@ def install(bot, owner_id=None):
                 return False
             if cmd in {"/sp", "/unsp"}:
                 return is_owner and _direct_worker_author(data)
+            if cmd == "/review":
+                return can_view_overnight_orders(data, owner, report_user_id) and _direct_worker_author(data)
             if cmd == "/ovnbook":
                 return can_view_overnight_orders(data, owner, report_user_id)
             if cmd in {"/now", "/ovn", "/times", "/list"}:
@@ -3880,7 +3999,7 @@ def install(bot, owner_id=None):
                 try:
                     read_cmd = (data.get("text") or "").lower().split("@", 1)[0].split()
                     query_clock = None
-                    if read_cmd and read_cmd[0] in ("/now", "/ovn", "/times", "/ovnbook", "/list"):
+                    if read_cmd and read_cmd[0] in ("/now", "/ovn", "/times", "/ovnbook", "/list", "/review"):
                         posted = datetime.fromtimestamp(data["date"], MYT)
                         query_clock = lambda when=posted: when
                     handler = BookingBot(db, prepared, owner, username, clock=query_clock, report_user_id=report_user_id)
