@@ -263,13 +263,16 @@ _COMPACT_DAY = re.compile(r"(\d{1,2})/(\d{1,2})(?:/(\d{4}))?(?:\s*\([A-Za-z]+\))
 _COMPACT_TIME = r"(?P<clock>\d{1,2}(?:[.:]\d{2})?\s*[ap]m|\d{1,2}:\d{2})"
 _COMPACT_HOURS = r"(?P<hours>[1-9]\d?)\s*(?:hours?|hrs?|h)"
 _COMPACT_MODE = r"(?P<mode>ic|incall|oc|outcall)"
-_COMPACT_OVN = r"(?:ovn|overnight)"
+_COMPACT_OVN = r"(?:ovn|overnight)\.?"
 _COMPACT_AMOUNT = rf"(?:rm\s*)?{_RM}"
 _COMPACT_PRICE = re.compile(rf"{_COMPACT_AMOUNT}\s*\+\s*{_COMPACT_AMOUNT}\s*=\s*{_COMPACT_AMOUNT}", _FLAGS)
+_COMPACT_BASE = r"(?:rm\s*)?(?P<price>\d{1,9}|\d{1,3}(?:,\d{3}){1,2})"
+_COMPACT_PACKAGE = rf"{_COMPACT_OVN}\s+(?:{_COMPACT_MODE}\s+)?{_COMPACT_HOURS}"
 _COMPACT_SINGLE = [
-    re.compile(rf"(?P<code>{_CODE})\s+{body}\s+(?:rm\s*)?(?P<price>\d{{1,9}})", _FLAGS)
-    for body in (rf"{_COMPACT_OVN}\s+{_COMPACT_HOURS}\s+{_COMPACT_TIME}",
-                 rf"{_COMPACT_TIME}\s+{_COMPACT_HOURS}\s+(?:{_COMPACT_MODE}\s+)?{_COMPACT_OVN}")
+    re.compile(rf"(?P<code>{_CODE})\s+{body}", _FLAGS)
+    for body in (rf"{_COMPACT_PACKAGE}\s+{_COMPACT_TIME}\s+{_COMPACT_BASE}",
+                 rf"{_COMPACT_PACKAGE}\s+{_COMPACT_BASE}\s+{_COMPACT_TIME}",
+                 rf"{_COMPACT_TIME}\s+{_COMPACT_HOURS}\s+(?:{_COMPACT_MODE}\s+)?{_COMPACT_OVN}\s+{_COMPACT_BASE}")
 ]
 _COMPACT_ARRIVAL = re.compile(
     rf"(?P<code>{_CODE})\s+{_COMPACT_HOURS}\s+(?:oc|outcall)\s+{_COMPACT_TIME}\s*(?:到|到达|到達|reach)", _FLAGS)
@@ -288,7 +291,7 @@ def parse_compact_overnight(text, posted):
         match = next((m for pattern in _COMPACT_SINGLE if (m := pattern.fullmatch(lines[0]))), None)
         if not match:
             return None
-        base = int(match["price"])
+        base = int(match["price"].replace(",", ""))
         kind = (match.groupdict().get("mode") or "").lower()
         mode = {"ic": "Incall", "incall": "Incall", "oc": "Outcall", "outcall": "Outcall"}.get(kind, "")
     elif len(lines) == 3:
