@@ -46,6 +46,7 @@ class CompactWorkOutcallTest(unittest.TestCase):
         booked, = self.rows()
         self.assertEqual((booked.id, booked.start, booked.end, booked.amount),
                          (interim.id, at(24, 16), at(26, 16), '600'))
+        self.assertNotIn('222', self.db.available_codes(at(24, 13), 1))
         self.assertFalse(self.db.overnight_orders(fixture.DAY))
         self.assertNotIn('222', self.query('/now', at(25, 20)))
         self.assertNotIn('222', self.query('/times 1.20am', at(25, 20)))
@@ -60,6 +61,7 @@ class CompactWorkOutcallTest(unittest.TestCase):
         self.driver_in(44, original)
         row, = self.rows()
         self.assertEqual((row.start, row.end), (at(24, 16), at(26, 16)))
+        self.assertNotIn('222', self.db.available_codes(at(24, 13), 1))
 
     def test_worker_checkout_matches_job_range_and_service_amount(self):
         original = self.order()
