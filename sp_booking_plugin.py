@@ -337,15 +337,43 @@ def _work_overnight_lines(text):
     return lines
 
 
+_WORK_TIME_LAST = re.compile(
+    rf"(?P<code>{_CODE})[ \t]+{_DURATION}(?:[ \t]*[1-9]\d?[ \t]*s)?[ \t]+"
+    r"(?P<price>(?:rm[ \t]*)?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)[ \t]+"
+    r"(?P<clock>\d{1,2}(?:[:.]\d{2}|\d{2})?[ \t]*[ap]m|\d{1,2}:\d{2})", _FLAGS)
+
+
 def _ordinary_work_line(text):
-    """Accept a single order, optionally preceded by a one-line agent tag."""
+    """Normalize an ordinary native work order for the shared booking parser."""
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if len(lines) == 1:
-        return lines[0]
-    if (len(lines) == 2 and lines[0].lower() != "cc" and re.fullmatch(r"[^\s/@?？]{1,64}", lines[0])
+        line = lines[0]
+    elif (len(lines) == 2 and lines[0].lower() != "cc" and re.fullmatch(r"[^\s/@?？]{1,64}", lines[0])
             and not _NONBOOKING.search(lines[0])):
-        return lines[1]
-    return None
+        line = lines[1]
+    else:
+        return None
+    match = _WORK_TIME_LAST.fullmatch(line)
+    if match:
+        return f"{match['code']} {match['clock']} {match['price']} {match['duration']}{match['unit']}"
+    return line
+
+
+def _quoted_work_order(message, original):
+    posted = original.get("date")
+    if (type(posted) is not int or type(message.get("date")) is not int or not 0 < posted <= message["date"]
+            or original.get("edit_date") or not _direct_worker_author(original)
+            or (source_topic(original) or 1) != (source_topic(message) or 1)):
+        return None
+    text = original.get("text") or ""
+    line = _ordinary_work_line(text)
+    if line and not _NONBOOKING.search(text):
+        try:
+            order = parse_order(line, datetime.fromtimestamp(posted, MYT))
+        except OrderError:
+            return None
+        if order and not order.overnight:
+            return order
 
 
 def parse_work_overnight(lines, sent_at):
@@ -1158,6 +1186,11 @@ class Ledger:
                 "SELECT target FROM routes WHERE code=?", (_code(code),)
             ).fetchone()
             return row["target"] if row else None
+
+    def work_codes(self, chat_id):
+        with self._lock:
+            return [row["code"] for row in self._db.execute(
+                "SELECT code FROM routes WHERE target=? ORDER BY code", (chat_id,))]
 
     def is_destination(self, chat_id):
         with self._lock:
@@ -2161,14 +2194,16 @@ class Ledger:
                 (booking_id,),
             ).rowcount == 1
 
-    def _work_reply_booking(self, db, chat, mid, *, include_retimes=False):
-        rows = db.execute(
+    def _work_reply_candidates(self, db, chat, mid, *, include_retimes=False):
+        return db.execute(
             f"""SELECT b.*, {IS_OVERNIGHT_BOOKING} AS overnight FROM bookings b WHERE b.id IN (
                 SELECT id FROM bookings WHERE target_chat=:chat AND target_message=:mid
                 UNION SELECT id FROM bookings WHERE source_chat=:chat AND source_message=:mid AND target_chat=:chat
                 UNION SELECT booking_id FROM work_ovn_receipts WHERE chat=:chat AND message_id=:mid
                 UNION SELECT booking_id FROM work_retime_events WHERE :include_retimes AND chat=:chat AND message_id=:mid
             ) LIMIT 2""", {"chat": chat, "mid": mid, "include_retimes": include_retimes}).fetchall()
+
+    def _routed_work_reply(self, rows, chat):
         if len(rows) == 1 and rows[0]["target_chat"] == chat and self.get_route(rows[0]["code"]) == chat:
             return rows[0]
 
@@ -2178,7 +2213,8 @@ class Ledger:
                 and type(posted) is int and (clock_time.hour >= 11 or clock_time.hour < 3)):
             return Result("unmatched")
         with self._write() as db:
-            anchor = self._work_reply_booking(db, chat, original_mid, include_retimes=True)
+            rows = self._work_reply_candidates(db, chat, original_mid, include_retimes=True)
+            anchor = self._routed_work_reply(rows, chat)
             if anchor is None:
                 return Result("unmatched")
             if not db.execute(
@@ -2223,10 +2259,10 @@ class Ledger:
             db.execute("UPDATE work_retime_events SET applied=1 WHERE chat=? AND message_id=?", (chat, mid))
             return Result("rescheduled", self.get(anchor["id"]))
 
-    def cancel_work_reply(self, chat, command_mid, original_mid):
+    def cancel_work_reply(self, chat, command_mid, original_mid, *, quoted_order=None):
         """Cancel exactly one currently routed member, based only on native message provenance."""
         if (type(command_mid) is not int or command_mid <= 0 or type(original_mid) is not int
-                or original_mid <= 0 or command_mid == original_mid):
+                or not 0 < original_mid < command_mid):
             return Result("unmatched")
         with self._write() as db:
             if not self.is_destination(chat):
@@ -2249,9 +2285,22 @@ class Ledger:
             )
             if trip.rowcount:
                 return Result("cancelled_outcall")
-            booking = _booking(self._work_reply_booking(db, chat, original_mid))
+            rows = self._work_reply_candidates(db, chat, original_mid)
+            booking = _booking(self._routed_work_reply(rows, chat))
             if booking is None:
-                return Result("unmatched")
+                if rows or not quoted_order:
+                    return Result("unmatched")
+                if self.get_route(quoted_order.code) != chat:
+                    return Result("wrong_code")
+                # This original has no booking anchor. Remember its withdrawal so a delayed
+                # Telegram update or /record cannot recreate it. Never cancel by price or time.
+                db.execute("INSERT OR IGNORE INTO work_ovn_receipts(chat,message_id) VALUES(?,?)",
+                           (chat, original_mid))
+                begin = _timestamp(quoted_order.start)
+                end = begin + (quoted_order.minutes or 60) * 60
+                overlaps = db.execute(f"SELECT 1 FROM bookings WHERE code=? AND {OVERLAPS_BOOKING} LIMIT 1",
+                                      (quoted_order.code, end, begin)).fetchone()
+                return Result("unbooked_overlap" if overlaps else "unbooked")
             changed = db.execute(f"UPDATE bookings SET state='cancelled' WHERE id=? AND state IN {OCCUPIED}",
                                  (booking.id,)).rowcount
             if not changed:
@@ -3056,6 +3105,10 @@ class BookingBot:
         else:
             self.reply(message, "这条原消息未新增预约。")
 
+    def explain_work_code(self, message, code, action):
+        bound = "/".join(self.db.work_codes(message["chat"]["id"]))
+        self.reply(message, f"原单编号 {code} 与本群绑定不符，本群编号为 {bound}。{action}")
+
     def cancel_work_order(self, message):
         target = message.get("reply_to_message")
         if not target or not _direct_worker_author(message, allow_quote=True):
@@ -3066,12 +3119,19 @@ class BookingBot:
             return
         unknown = "没有核实到本群的这条原预约，未释放时段。请直接回复原订单。若刚登记，请稍后重试。"
         if (target.get("chat", {}).get("id") != chat or type(mid) is not int or mid <= 0
-                or mid == message["message_id"] or target.get("is_automatic_forward")
+                or mid >= message["message_id"] or target.get("is_automatic_forward")
                 or any(key.startswith("forward_") for key in target)):
             self.reply(message, unknown)
             return
-        result = self.db.cancel_work_reply(chat, message["message_id"], mid)
-        if result.status == "unmatched":
+        order = _quoted_work_order(message, target)
+        result = self.db.cancel_work_reply(chat, message["message_id"], mid, quoted_order=order)
+        if result.status in {"unbooked", "unbooked_overlap"}:
+            slot = _slot_range(order.start, order.start + timedelta(minutes=order.minutes or 60), duty_day(order.start))
+            note = "这个时段另有预约，仍占用。" if result.status == "unbooked_overlap" else ""
+            self.reply(message, f"已记下取消。{order.code} 的这条原单没有占用 {slot}。{note}")
+        elif result.status == "wrong_code":
+            self.explain_work_code(message, order.code, "没有按这条原单登记预约，这次 CC 未释放其他预约。")
+        elif result.status == "unmatched":
             self.reply(message, unknown)
         elif result.status == "cancelled_outcall":
             self.reply(message, "已取消这笔外出单，并释放出发占用的时段。")
@@ -3262,9 +3322,10 @@ class BookingBot:
             return False
         target = self.db.get_route(header["code"])
         if target != chat:
-            if (_direct_worker_author(message) and target is not None and self.db.is_destination(chat)
-                    and not self.db.is_source(chat, source_topic(message)) and _BODY.fullmatch(header["body"])):
-                self.reply(message, "这条预约的编号与本工作群绑定不符，未登记。请核对编号或工作群。")
+            if ((target is not None or header["code"].isdigit()) and _direct_worker_author(message)
+                    and self.db.is_destination(chat) and not self.db.is_source(chat, source_topic(message))
+                    and not _NONBOOKING.search(text) and _BODY.fullmatch(header["body"])):
+                self.explain_work_code(message, header["code"].upper(), "这条预约未登记，请核对编号。")
             return False
         if not _direct_worker_author(message) or _NONBOOKING.search(text):
             return True
