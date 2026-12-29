@@ -823,6 +823,7 @@ _ROW = re.compile(
     r"(?P<code>[A-Z0-9][A-Z0-9_-]{0,31})\s*(?P<flags>(?:[🇦-🇿]{2}\s*)+)"
     r"(?:-|➖|–|—)\s*(?P<details>.+)", re.ASCII | re.I,
 )
+_OUT_STATUS = re.compile(r"^OUT(?:\s|[!！‼❗️])*\Z", re.I)
 _AWAY = re.compile(r"❌|📴|🈵|(?<![A-Z])(?:OFF(?:\s*DAY)?|FULL)(?![A-Z])", re.I)
 _NO_OVERNIGHT = re.compile(r"😪|(?<![A-Z])NO\s+(?:OVN|OVERNIGHT)(?=\s*(?:$|[/,;|，；、⭐]|RM\s*\d))", re.I)
 _CLOCK = re.compile(r"(\d{1,2})(?:[.:](\d{2}))?\s*([ap]m)?", re.ASCII | re.I)
@@ -900,7 +901,7 @@ def parse_hotel(text: str) -> HotelRoster | None:
             raise MorningFormatError(f"主名单编号 {code} 重复，请核对。", day)
         windows[code] = (opens, closes)
         overnight[code] = ("".join(row["flags"].split()), not _NO_OVERNIGHT.search(row["details"]))
-        if _AWAY.search(row["details"]):
+        if _OUT_STATUS.fullmatch(row["details"]) or _AWAY.search(row["details"]):
             excluded.add(code)
 
     late = [i for i in range(main_end + 1, len(lines)) if _LATE_HEADING.fullmatch(lines[i])]
@@ -915,6 +916,10 @@ def parse_hotel(text: str) -> HotelRoster | None:
             if not row:
                 raise MorningFormatError("晚开工行格式有误，请核对编号及时间。", day)
             code = row["code"].upper()
+            if _OUT_STATUS.fullmatch(row["details"]):
+                if code in windows:
+                    excluded.add(code)
+                continue
             if code not in windows or code in seen_late:
                 raise MorningFormatError(f"晚开工编号 {code} 与主名单不符或重复。", day)
             seen_late.add(code)
