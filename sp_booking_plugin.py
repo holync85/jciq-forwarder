@@ -253,6 +253,9 @@ _NUMBERED_OUT = re.compile(rf"out\s*{_JOB_NUMBER}(?:(?:/|\s+)(?:rm\s*)?(?P<amoun
 _MIRROR_HEADER = re.compile(
     r"mirror[ \t]+now[ \t]+(?:rm[ \t]*)?([1-9]\d{0,5})[ \t]+"
     r"([1-9]\d?)[ \t]*(?:h|hr|hrs|hour|hours)(?:[ \t]*[1-9]\d?[ \t]*s)?", _FLAGS)
+_MIRROR_SHORT = re.compile(r"(?:(rm)[ \t]*)?([1-9]\d{1,5})[ \t]+[1-9]\d?[ \t]*s[ \t]+mirror(?:[ \t]+r)?", _FLAGS)
+_MIRROR_QUESTION = re.compile(r"(?:saw (?:the )?customer|(?:did you )?see (?:the )?customer)\s*[?？]", _FLAGS)
+_MIRROR_NO = re.compile(r"no(?:[ \t]+(?:ka|kha|na))?[.!]?", _FLAGS)
 _MIRROR_DECLINE = re.compile(r"no[ \t]+(?:see|sse)(?:[ \t]+customer)?(?:[ \t]+(?:na|ka|kha))*[.!]?", _FLAGS)
 _MIRROR_RETURN = re.compile(r"(?:ลูกค้ากลับมา(?:แล้ว)?(?:ค่ะ|คะ)?|(?:the[ \t]+)?customer[ \t]+"
                             r"(?:returned|came back|is back)|(?:顾客|顧客|客人)回[来來]了)[.!。！]?", _FLAGS)
@@ -275,12 +278,20 @@ def _mirror_payment_reply(reply, username, worker):
 
 def _mirror_offer(message, text):
     lines = [line.strip() for line in text.splitlines() if line.strip()]
-    if len(lines) < 2 or not (header := _MIRROR_HEADER.fullmatch(lines[0])):
+    if not lines:
         return None
-    codes = [line.upper() for line in lines[1:]]
-    if (len(set(codes)) != len(codes) or not all(valid_code(code) for code in codes)
-            or int(header[2]) > 24):
-        return None
+    compact = _MIRROR_SHORT.fullmatch(lines[0]) if len(lines) == 1 else None
+    if compact:
+        # The leading number can also be a worker number. The room determines
+        # the candidate. Only RM or the actual check-in establishes the amount.
+        codes, minutes, amount = None, 60, compact[2] if compact[1] else ""
+    else:
+        header = _MIRROR_HEADER.fullmatch(lines[0])
+        codes = [line.upper() for line in lines[1:]]
+        if (not header or not codes or len(set(codes)) != len(codes)
+                or not all(valid_code(code) for code in codes) or int(header[2]) > 24):
+            return None
+        minutes, amount = int(header[2])*60, header[1]
     # Native user forwards identify the sender and original timestamp, not the source mid.
     # Exclude channels, hidden authors, bot resends and quotes from this narrow offer format.
     direct = {k: v for k, v in message.items() if not k.startswith("forward_")}
@@ -302,8 +313,10 @@ def _mirror_offer(message, text):
             or type(sent) is not int or not 0 < sent <= posted
             or duty_day(datetime.fromtimestamp(sent, MYT)) != duty_day(datetime.fromtimestamp(posted, MYT))):
         return None
-    minutes, amount = int(header[2])*60, header[1]
-    key = f"{sender['id']}:{sent}:{minutes}:{amount}:" + "/".join(sorted(codes))
+    label = "short:" + " ".join(lines[0].lower().split()) if compact else "/".join(sorted(codes))
+    key = f"{sender['id']}:{sent}:{minutes}:{amount}:" + label
+    if compact and not origin and not any(k.startswith("forward_") for k in message):
+        key += f":{message['chat']['id']}:{message['message_id']}"
     return codes, minutes, amount, key
 _WORK_PACKAGE_CHANGE = re.compile(
     rf"(?P<worker>[\w@'-]{{1,40}})[ \t]+change[ \t]+{_DURATION}[ \t]*[1-9]\d?[ \t]*s"
@@ -1435,6 +1448,11 @@ class Ledger:
                 chat INTEGER NOT NULL, mid INTEGER NOT NULL, original INTEGER NOT NULL,
                 PRIMARY KEY(chat,mid), FOREIGN KEY(chat,original) REFERENCES mirror_offers(chat,mid)
             );
+            CREATE TABLE IF NOT EXISTS mirror_questions (
+                chat INTEGER NOT NULL, mid INTEGER NOT NULL, original INTEGER NOT NULL,
+                posted INTEGER NOT NULL, sender INTEGER NOT NULL, PRIMARY KEY(chat,mid),
+                FOREIGN KEY(chat,original) REFERENCES mirror_offers(chat,mid)
+            );
             CREATE TABLE IF NOT EXISTS mirror_return_signals (
                 chat INTEGER NOT NULL, original INTEGER NOT NULL, mid INTEGER NOT NULL, posted INTEGER NOT NULL,
                 sender INTEGER NOT NULL, PRIMARY KEY(chat,original), UNIQUE(chat,mid),
@@ -2237,35 +2255,53 @@ class Ledger:
                 (duty_day(at_datetime).isoformat(), stamp, stamp, stamp))}
 
     def register_mirror_offer(self, message, offer):
+        with self._write() as db:
+            return self._register_mirror_offer(db, message, offer)
+
+    def _register_mirror_offer(self, db, message, offer):
         codes, minutes, amount, origin = offer
         chat, mid, posted = message["chat"]["id"], message["message_id"], message["date"]
         topic = source_topic(message) or 0
         day = duty_day(datetime.fromtimestamp(posted, MYT)).isoformat()
-        with self._write() as db:
-            bound = self.work_codes(chat)
-            if (len(bound) != 1 or bound[0] not in codes or self.is_roster_feed(chat)
-                    or self.is_ovn_source(chat, source_topic(message))):
-                return False
-            forwarded = any(k.startswith("forward_") for k in message)
-            db.execute("""INSERT INTO mirror_offers(chat,mid,code,topic,day,posted,origin,amount,minutes,forwarded)
-                          VALUES (?,?,?,?,?,?,?,?,?,?)
-                          ON CONFLICT(chat,mid) DO UPDATE SET forwarded=1
-                              WHERE excluded.forwarded=1 AND mirror_offers.origin=excluded.origin
-                          ON CONFLICT(chat,topic,origin) DO NOTHING""",
-                       (chat,mid,bound[0],topic,day,posted,origin,amount,minutes,forwarded))
-            row = db.execute("SELECT mid,booking_id FROM mirror_offers WHERE chat=? AND topic=? AND origin=?",
-                             (chat,topic,origin)).fetchone()
-            if row:
-                db.execute("INSERT OR IGNORE INTO mirror_copies VALUES(?,?,?)",(chat,mid,row["mid"]))
-                if row["booking_id"]:
-                    db.execute("INSERT OR IGNORE INTO work_ovn_receipts VALUES(?,?,?)",(chat,mid,row["booking_id"]))
-            return True
+        bound = self.work_codes(chat)
+        if (len(bound) != 1 or (codes is not None and bound[0] not in codes) or self.is_roster_feed(chat)
+                or self.is_ovn_source(chat, source_topic(message))):
+            return False
+        forwarded = any(k.startswith("forward_") for k in message)
+        db.execute("""INSERT INTO mirror_offers(chat,mid,code,topic,day,posted,origin,amount,minutes,forwarded)
+                      VALUES (?,?,?,?,?,?,?,?,?,?)
+                      ON CONFLICT(chat,mid) DO UPDATE SET forwarded=1
+                          WHERE excluded.forwarded=1 AND mirror_offers.origin=excluded.origin
+                      ON CONFLICT(chat,topic,origin) DO NOTHING""",
+                   (chat,mid,bound[0],topic,day,posted,origin,amount,minutes,forwarded))
+        row = db.execute("SELECT mid,booking_id FROM mirror_offers WHERE chat=? AND topic=? AND origin=?",
+                         (chat,topic,origin)).fetchone()
+        if row:
+            db.execute("INSERT OR IGNORE INTO mirror_copies VALUES(?,?,?)",(chat,mid,row["mid"]))
+            if row["booking_id"]:
+                db.execute("INSERT OR IGNORE INTO work_ovn_receipts VALUES(?,?,?)",(chat,mid,row["booking_id"]))
+        return True
 
     def mirror_copy(self, chat, mid, topic):
         with self._lock:
             return self._db.execute("""SELECT o.* FROM mirror_copies c JOIN mirror_candidate_status o
                          ON o.chat=c.chat AND o.mid=c.original WHERE c.chat=? AND c.mid=? AND o.topic=?""",
                          (chat,mid,topic or 0)).fetchone()
+
+    def record_mirror_question(self, message):
+        reply = message.get("reply_to_message") or {}
+        chat, mid = message["chat"]["id"], message["message_id"]
+        ref = reply.get("message_id")
+        if (reply.get("chat", {}).get("id") != chat or type(ref) is not int or not 0 < ref < mid
+                or source_topic(reply) != source_topic(message)):
+            return False
+        with self._write() as db:
+            offer = self.mirror_copy(chat, ref, source_topic(message))
+            if not offer or offer["closed"] is not None or offer["peer_checkin"] is not None:
+                return False
+            db.execute("INSERT OR IGNORE INTO mirror_questions VALUES(?,?,?,?,?)",
+                       (chat, mid, offer["mid"], message["date"], message["from"]["id"]))
+            return True
 
     def record_mirror_return(self, message):
         chat, mid, posted = message["chat"]["id"], message["message_id"], message["date"]
@@ -2291,7 +2327,7 @@ class Ledger:
                        (chat,rows[0]["mid"],mid,posted,sender))
             return True
 
-    def mirror_response(self, message, *, decline=False, cancel=False, amount=None, job=None, payment_reply=False):
+    def mirror_response(self, message, *, decline=False, cancel=False, amount=None, job=None, payment_reply=False, short_no=False):
         """Apply a single local response, or leave the selection to a verified original reply."""
         chat, mid, posted = message["chat"]["id"], message["message_id"], message["date"]
         topic, sender = source_topic(message) or 0, message["from"]["id"]
@@ -2321,6 +2357,25 @@ class Ledger:
             if db.execute("SELECT 1 FROM work_order_reviews WHERE chat=? AND message_id=?", (chat,mid)).fetchone():
                 return "observed"
             anchored = self.mirror_copy(chat, reference, topic) if reply else None
+            if short_no:
+                # Telegram strips nested replies. Persist the original referenced by
+                # the question. An unthreaded No must immediately follow that question.
+                prompt = db.execute("""SELECT original FROM mirror_questions WHERE chat=? AND mid=?
+                        AND mid<? AND sender<>? AND posted BETWEEN ? AND ?""",
+                        (chat,reference if reply else mid-1,mid,sender,posted-600,posted)).fetchone()
+                if not prompt:
+                    return "unmatched"
+                anchored = self.mirror_copy(chat,prompt[0],topic)
+                if not anchored:
+                    return "unmatched"
+            if cancel and not anchored and reply and type(reference) is int and 0 < reference < mid:
+                # CC can quote an offer posted before this version was installed.
+                original = _mirror_offer(reply, (reply.get("text") or "").strip())
+                if (original and reply["date"] <= posted
+                        and duty_day(datetime.fromtimestamp(reply["date"], MYT)).isoformat() == day
+                        and not self._work_reply_candidates(db,chat,reference)):
+                    self._register_mirror_offer(db, reply, original)
+                    anchored = self.mirror_copy(chat, reference, topic)
             if anchored or (reply and not payment_reply):
                 offer = anchored
             else:
@@ -2330,7 +2385,7 @@ class Ledger:
                 offers = db.execute("""SELECT o.* FROM mirror_candidate_status o LEFT JOIN mirror_return_signals s
                          ON s.chat=o.chat AND s.original=o.mid WHERE o.chat=? AND o.topic=? AND o.code=? AND o.day=?
                          AND o.peer_checkin IS NULL
-                         AND o.mid<? AND o.posted<=? AND (? IS NULL OR o.amount=?) AND (o.closed IS NULL OR
+                         AND o.mid<? AND o.posted<=? AND (? IS NULL OR o.amount='' OR o.amount=?) AND (o.closed IS NULL OR
                              (? AND ? IS NOT NULL AND o.close_reason='declined' AND o.booking_id IS NULL
                               AND s.sender=? AND s.mid<? AND s.posted<=?)) LIMIT 2""",
                          (chat,topic,code,day,evidence_mid,evidence_time,amount,amount,
@@ -2369,7 +2424,7 @@ class Ledger:
                         return "released"
                     if offer["close_reason"] != "declined":
                         return "review"
-                if amount and amount != offer["amount"]:
+                if amount and offer["amount"] and amount != offer["amount"]:
                     return "review"
             if decline or cancel:
                 db.execute("UPDATE mirror_offers SET closed=?,close_mid=?,close_reason=?,closed_by=? WHERE chat=? AND mid=?",
@@ -2404,7 +2459,7 @@ class Ledger:
                 return "observed"
             bid = db.execute("""INSERT INTO bookings(source_chat,source_message,code,starts,ends,amount,
                                 target_chat,target_message,state) VALUES(?,?,?,?,?,?,?,?,'sent')""",
-                             (chat,offer["mid"],code,stamp,end,offer["amount"],chat,offer["mid"])).lastrowid
+                             (chat,offer["mid"],code,stamp,end,amount or offer["amount"],chat,offer["mid"])).lastrowid
             db.execute("""UPDATE mirror_offers SET closed=COALESCE(closed,?), close_mid=COALESCE(close_mid,?),
                           close_reason=COALESCE(close_reason,'started'), booking_id=? WHERE chat=? AND mid=?""",
                        (posted,mid,bid,chat,offer["mid"]))
@@ -4606,13 +4661,17 @@ class BookingBot:
             return self.db.register_mirror_offer(message, offer)
         if not _direct_worker_author(message, allow_quote=True) or not message.get("date"):
             return False
+        if _MIRROR_QUESTION.fullmatch(text):
+            self.db.record_mirror_question(message)
+            return False  # Keep the existing translation path for the question.
         if _MIRROR_RETURN.fullmatch(text) and not message.get("quote"):
             return self.db.record_mirror_return(message)
         body = text or ((message.get("caption") or "").strip() if message.get("photo") else "")
         checkin = re.sub(r"[ \t]+(?:#bank|#b|#?cash)$", "", body, flags=_FLAGS)
         numbered = _numbered_checkin(body)
         priced = re.fullmatch(r"in[ \t]+(?:rm[ \t]*([1-9]\d{0,5})|([1-9]\d{2,5}))", checkin, _FLAGS)
-        decline = bool(_MIRROR_DECLINE.fullmatch(text))
+        short_no = bool(_MIRROR_NO.fullmatch(text))
+        decline = short_no or bool(_MIRROR_DECLINE.fullmatch(text))
         cancel = text.casefold() in {"cc", "取消"} and bool(message.get("reply_to_message"))
         if not (numbered or priced or checkin.casefold()=="in" or decline or cancel):
             return False
@@ -4620,7 +4679,7 @@ class BookingBot:
         payment_reply = not message.get("quote") and bool(amount) and _mirror_payment_reply(
             message.get("reply_to_message"), self.username, message["from"]["id"])
         result = self.db.mirror_response(message, decline=decline, cancel=cancel, amount=amount,
-                                         job=numbered["job"] if numbered else None, payment_reply=payment_reply)
+                                         job=numbered["job"] if numbered else None, payment_reply=payment_reply, short_no=short_no)
         if result == "possible_return":
             return result  # Let regular bookings, extensions and outcalls match this check-in first.
         if result == "review":

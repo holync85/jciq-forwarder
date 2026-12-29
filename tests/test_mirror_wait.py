@@ -40,6 +40,46 @@ class MirrorWaitTest(unittest.TestCase):
         immediate, _, waiting = text.partition('Mirror 等待')
         return set(re.findall(r'\b\d{3}\b', immediate)), set(re.findall(r'\b\d{3}\b', waiting))
 
+    def test_short_local_offer_question_no_and_cc_only_close_that_wait(self):
+        self.db.set_route('251', -1009000251)
+        self.db.set_route('280', -1009000280)
+        def post(mid, text, minute, sender=SOURCE, reply=None):
+            msg = dict(chat=dict(id=-1009000251, type='supergroup'), message_id=mid,
+                       date=int(at(15,minute).timestamp()), text=text, **{'from': sender})
+            if reply:
+                msg['reply_to_message'] = reply
+            self.bot.handle(msg)
+            return msg
+        first = post(10, '280 1s mirror R', 25)
+        self.assertEqual(self.db.mirror_waiting_codes(at(15,25)), {'251'})
+        post(11, 'Ok', 26, WORKER)
+        post(12, 'No ka', 27, WORKER)
+        self.assertEqual(self.db.mirror_waiting_codes(at(15,27)), {'251'})
+        post(13, 'Saw customer?', 31, reply=first)
+        post(14, 'No ka', 31, WORKER)
+        self.assertEqual(self.db.mirror_waiting_codes(at(15,31)), set())
+        other = post(15, '280 1s mirror R', 32)
+        self.wire.reset_mock()
+        post(16, 'Cc', 40, reply=first)
+        post(16, 'Cc', 40, reply=first)
+        self.wire.assert_not_called()
+        self.assertEqual(self.db.mirror_waiting_codes(at(15,40)), {'251'})
+        post(17, 'Cc', 41, reply=other)
+        self.assertEqual(self.db.mirror_waiting_codes(at(15,41)), set())
+        self.assertEqual(self.db.upcoming('280', at(11)), [])
+
+    def test_old_unseen_short_offer_cc_preserves_other_booking_and_replay(self):
+        self.post('299', 4, '299 8pm 250', at(15))
+        booked, = self.db.upcoming('299', at(11))
+        original = dict(chat=dict(id=ROOMS['299'], type='supergroup'), message_id=10,
+                        date=int(at(15,25).timestamp()), text='280 1s mirror R', **{'from': SOURCE})
+        self.wire.reset_mock()
+        self.post('299', 20, 'Cc', at(15,40), reply_to_message=original)
+        self.bot.handle(original)
+        self.wire.assert_not_called()
+        self.assertEqual(self.db.mirror_waiting_codes(at(15,41)), set())
+        self.assertEqual(self.db.upcoming('299', at(11)), [booked])
+
     def test_local_wait_no_see_and_duplicate_forward(self):
         forward = {'type': 'user', 'sender_user': SOURCE, 'date': int(at(18).timestamp())}
         self.post('299', 10, OFFER, at(18))
