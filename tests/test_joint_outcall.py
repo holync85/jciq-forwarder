@@ -106,6 +106,21 @@ class JointOutcallTest(unittest.TestCase):
             with self.subTest(original=original):
                 self.assertIsNone(booking._joint_outcall(self.package.replace(original,new),int(at(16).timestamp())))
 
+    def test_single_overnight_arrival_and_cash_total_use_actual_checkin(self):
+        self.db.add_source(self.sp)
+        body = '263 OC ovn\n11点 到\nTest Hall\n750+100=850\n8H 3S'
+        self.message(self.sp,11,body.replace('850\n8H 3S','850 8h3s'),at(21,54))
+        room = mirror.ROOMS['263']
+        self.message(room,12,body,at(21,55))
+        self.message(room,13,'in5.7/850',at(23,15))
+        self.message(room,13,'in5.7/850',at(23,15))
+        order, = self.db.overnight_orders(mirror.fixture.DAY)
+        self.assertEqual((order.start,order.end,order.agent,order.total),
+                         (int(at(23,15).timestamp()),int(at(31,15).timestamp()),'SIANG',850))
+        self.assertNotIn('263',self.db.available_codes(at(25,31),60))
+        self.assertNotIn('263',dict(self.db.overnight_codes(at(25,31))))
+        self.assertIsNone(booking._joint_outcall(body.replace('850','950'),int(at(21).timestamp())))
+
     def test_field_order_and_cross_room_wording_are_independent(self):
         from itertools import permutations
         sent = int(at(16).timestamp())

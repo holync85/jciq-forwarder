@@ -1269,8 +1269,16 @@ def _booking_time_fields(lines):
 
 
 def _joint_package_outcall(lines, posted):
+    # A Chinese arrival clock without AM/PM can be resolved only if exactly
+    # one reading permits the stated overnight to cross the business close.
+    zh_clock = re.compile(r"^(\d{1,2})\s*[点點](?:\s*(半|[0-5]?\d)\s*分?)?\s*(?:到|抵达|抵達)?$")
+    local_clocks = [m for line in lines if (m := zh_clock.fullmatch(line))]
+    if local_clocks:
+        if len(local_clocks) != 1:
+            return None
+        lines = [line for line in lines if not zh_clock.fullmatch(line)]
     clocks, terms, rest = _booking_time_fields(lines)
-    if len(clocks)!=1 or not terms:
+    if len(clocks)+len(local_clocks)!=1 or not terms:
         return None
     hours = {h for h,_ in terms}
     sessions = {s for _,s in terms if s}
@@ -1280,6 +1288,7 @@ def _joint_package_outcall(lines, posted):
     day = duty_day(datetime.fromtimestamp(posted, MYT))
     dates, venues, fees, totals, shares = [], [], [], [], {}
     groups, splits = [], []
+    explicit_ovn = any(re.search(r"\b(?:ovn|overnight)\b|过夜|過夜", line, _FLAGS) for line in lines)
     for line in rest:
         line = _FIELD_MODE.sub(" ", line).strip(" \t-–—:")
         if not line:
@@ -1295,6 +1304,8 @@ def _joint_package_outcall(lines, posted):
             splits.append([int(v.replace(",", "")) for v in re.findall(_FIELD_RM, line)])
         elif _FIELD_CODES.fullmatch(line):
             groups.append(re.split(r"\s*[,，+&、/]\s*", line.upper()))
+        elif explicit_ovn and re.fullmatch(r"(?:\d{2,4}|MM)", line, _FLAGS):
+            groups.append([line.upper()])
         elif share:
             code = share["code"].upper()
             if code in shares:
@@ -1315,7 +1326,7 @@ def _joint_package_outcall(lines, posted):
         shares = dict(zip(codes, amounts[:-2]))
         fees.append(amounts[-2])
         totals.append(amounts[-1])
-    if (not 2<=len(shares)<=8 or not all(shares.values()) or len(dates)>1 or len(venues)!=1
+    if (not (1 if explicit_ovn else 2)<=len(shares)<=8 or not all(shares.values()) or len(dates)>1 or len(venues)!=1
             or len(set(fees))!=1 or (totals and set(totals)!={sum(shares.values())+fees[0]})):
         return None
     try:
@@ -1323,12 +1334,25 @@ def _joint_package_outcall(lines, posted):
             d, m, y = dates[0].groups()
             year = int(y) + (2000 if len(y)==2 else 0) if y else day.year + (day.month==12 and int(m)==1) - (day.month==1 and int(m)==12)
             day = date(year,int(m),int(d))
-        clock = re.sub(r"^(\d{1,2})(\d{2})(?=[ap]m)", r"\1:\2", clocks.pop())
-        start = _hotel_clock(clock, day)
+        if local_clocks:
+            h, m = local_clocks[0].groups()
+            h, m = int(h), 30 if m=="半" else int(m or 0)
+            if h>23:
+                return None
+            candidates = [h%12,h%12+12] if 1<=h<=12 else [h]
+            possible = [datetime.combine(day+timedelta(days=v<3),time(v,m),MYT)
+                        for v in candidates if v>=11 or v<3]
+            possible = [v for v in possible if _crosses_duty_close(v,hours)]
+            if len(possible)!=1:
+                return None
+            start = possible[0]
+        else:
+            clock = re.sub(r"^(\d{1,2})(\d{2})(?=[ap]m)", r"\1:\2", clocks.pop())
+            start = _hotel_clock(clock, day)
+            if start.hour<3:
+                start += timedelta(days=1)
     except (ValueError, MorningFormatError):
         return None
-    if start.hour<3:
-        start += timedelta(days=1)
     if 3<=start.hour<11 or not _crosses_duty_close(start,hours):
         return None
     return JointOutcall(start,tuple(sorted(shares.items())),fees[0],hours,venues[0],next(iter(sessions),0))
@@ -3029,6 +3053,20 @@ class Ledger:
                     AND NOT EXISTS(SELECT 1 FROM work_extensions e WHERE e.chat=b.source_chat AND e.message_id=b.source_message)
                     LIMIT 2""", (code,chat,amount,bare_in and amount is None,stamp if requests and not minutes else stamp+900,stamp)).fetchall()
             quoted_mid = None
+            if not matches and not requests and arrived and amount:
+                # A single-worker outcall may report the total collected,
+                # including transport, while the member booking stores base pay.
+                matches = db.execute("""SELECT b.* FROM bookings b JOIN ovn_order_members m ON m.booking_id=b.id
+                    JOIN ovn_orders o ON o.order_key=m.order_key WHERE b.target_chat=? AND b.code=?
+                    AND b.state='sent' AND b.starts BETWEEN ? AND ? AND b.ends>?
+                    AND (b.amount=? OR (o.total_rm=CAST(? AS INTEGER) AND NOT EXISTS
+                        (SELECT 1 FROM ovn_order_members x WHERE x.order_key=m.order_key AND x.booking_id!=b.id)))
+                    AND EXISTS (SELECT 1 FROM work_ovn_receipts w WHERE w.chat=? AND w.booking_id=b.id
+                        AND (? IS NULL OR w.message_id=?))
+                    AND NOT EXISTS(SELECT 1 FROM ordinary_visits v WHERE v.booking_id=b.id) LIMIT 2""",
+                    (chat,code,stamp-3600,stamp+900,stamp,amount,amount,chat,reference,reference)).fetchall()
+                if len(matches)==1:
+                    minutes = (matches[0]["ends"]-matches[0]["starts"])//60
             if not matches and not requests and not reference and arrived and amount:
                 matches = db.execute(f"""SELECT DISTINCT b.* FROM ordinary_arrivals a
                     JOIN bookings b ON b.id=a.booking_id WHERE a.chat=? AND a.topic=? AND a.worker=?
