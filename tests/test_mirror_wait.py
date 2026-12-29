@@ -80,6 +80,37 @@ class MirrorWaitTest(unittest.TestCase):
         self.assertEqual(self.db.mirror_waiting_codes(at(15,41)), set())
         self.assertEqual(self.db.upcoming('299', at(11)), [booked])
 
+    def test_five_commands_follow_the_same_mirror_lifecycle(self):
+        offer = self.post('263', 10, '280 1s mirror R', at(15,25,45))
+        instant = at(15,25,48)
+        def answer(command, when):
+            self.post(None, 1000, command, when, sender={'id': fixture.OWNER})
+            return self.wire.call_args.args[1]['text']
+        for cmd in ('/now', '/times 3.25pm', '/ovn'):
+            text = answer(cmd, instant)
+            ready, _, pending = text.partition('Mirror 等待')
+            self.assertNotIn('263', ready)
+            self.assertIn('263', pending)
+        self.assertIn('Mirror 等待', answer('/list 263', instant))
+        self.assertNotIn('  free', answer('/list 263', instant))
+        self.assertFalse(self.db.overnight_orders(fixture.DAY))
+        self.post('263', 11, 'Cc', at(15,25,50), reply_to_message=offer)
+        for cmd in ('/now', '/times 3.25pm', '/ovn'):
+            text = answer(cmd, at(15,25,55))
+            self.assertNotIn('Mirror 等待', text)
+            self.assertIn('263', text)
+        self.assertIn('  free', answer('/list 263', at(15,25,55)))
+
+    def test_ovn_start_respects_confirmed_overnight_buffer(self):
+        self.db.reserve(fixture.DESK, 88, '263', at(23), 480, '750', overnight=True)
+        def ovn(when):
+            return {code for code, flag, ts in self.db.overnight_starts(when) if ts == int(when.timestamp())}
+        self.assertIn('263', ovn(at(14,45)))
+        self.assertNotIn('263', ovn(at(14,46)))
+        self.assertIn(('buffer', int(at(22,45).timestamp()), int(at(23).timestamp())),
+                      self.db.worker_schedule('263', fixture.DAY).slots)
+        self.assertEqual(self.db.overnight_orders(fixture.DAY)[0].codes, ('263',))
+
     def test_local_wait_no_see_and_duplicate_forward(self):
         forward = {'type': 'user', 'sender_user': SOURCE, 'date': int(at(18).timestamp())}
         self.post('299', 10, OFFER, at(18))

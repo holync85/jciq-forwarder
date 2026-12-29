@@ -99,6 +99,15 @@ class TestOvernightBook(unittest.TestCase):
         self.private(VIEWER)
         self.assertIn('暂无已登记过夜订单', self.wire.call_args.args[1]['text'])
 
+    def test_group_with_different_actual_end_times_shows_each_member_once(self):
+        first, second = self.grouped_order()
+        self.db._db.execute('UPDATE bookings SET ends=ends-3600 WHERE id=?', (second,))
+        self.private(VIEWER)
+        payload = self.wire.call_args.args[1]
+        for text in (payload['text'], payload['reply_markup']['inline_keyboard'][0][0]['copy_text']['text']):
+            self.assertIn('A2 11pm–次日 7am / A1 11pm–次日 6am', text)
+        self.assertIn('1 单 · 2 个编号 · RM120', payload['text'])
+
     def test_book_and_copy_show_each_members_flag_from_the_order_duty_day(self):
         for offset, flags in [
             (0, {'A2': '🇹🇭', 'A1': '🇲🇾🇹🇭', 'B1': '🇲🇾'}),

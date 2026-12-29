@@ -1120,6 +1120,7 @@ class OvernightOrder:
     total: Decimal | None
     status: str
     code_flags: tuple[str | None, ...] = ()
+    member_slots: tuple[tuple[int, int], ...] = ()
 
 
 def _code(value):
@@ -1172,7 +1173,7 @@ def _schedule_occupied(bookings, pauses, trips=()):
     for start, end, label in trips:
         if start < end:
             events.extend(((start, 1, label), (end, -1, label)))
-    counts = dict.fromkeys(("overnight", "booked", "travelling", "travel", "pause"), 0)
+    counts = dict.fromkeys(("overnight", "booked", "travelling", "travel", "pause", "mirror"), 0)
     active_from = kind = None
     for stamp, change, label in sorted(events):
         counts[label] += change
@@ -1531,6 +1532,12 @@ class Ledger:
                       AND NOT EXISTS (SELECT 1 FROM mirror_offers native
                           WHERE native.origin=o.origin AND native.forwarded=0 LIMIT 1 OFFSET 1)
                 ) AS peer_checkin FROM mirror_offers o""")
+            db.execute("""CREATE VIEW IF NOT EXISTS mirror_wait_intervals AS
+                SELECT o.code,o.day,o.posted AS starts,
+                    min(coalesce(o.closed,cutoff),coalesce(o.peer_checkin,cutoff),cutoff) AS ends
+                FROM (SELECT m.*,CAST(strftime('%s',m.day||'T03:00:00+08:00','+1 day') AS INTEGER) AS cutoff
+                      FROM mirror_candidate_status m) o
+                JOIN routes r ON r.code=o.code AND r.target=o.chat""")
             columns = {row["name"] for row in db.execute("PRAGMA table_info(room_requests)")}
             if "minutes" not in columns:
                 db.execute("ALTER TABLE room_requests ADD COLUMN minutes INTEGER")
@@ -1585,6 +1592,17 @@ class Ledger:
             stop_worker()
         with self._lock:
             self._db.close()
+
+    @contextmanager
+    def read_snapshot(self):
+        """Allow related schedule reads to share the same SQLite snapshot."""
+        with self._lock:
+            if self._db.in_transaction:
+                yield
+            else:
+                with self._db:
+                    self._db.execute("BEGIN")
+                    yield
 
     @contextmanager
     def _write(self):
@@ -2245,14 +2263,10 @@ class Ledger:
             return "queued" if inserted.rowcount else "duplicate"
 
     def mirror_waiting_codes(self, at_datetime):
-        """Return the exact local candidates still waiting as of this duty-day instant."""
         stamp = _timestamp(at_datetime)
         with self._lock:
-            return {r[0] for r in self._db.execute("""
-                SELECT DISTINCT o.code FROM mirror_candidate_status o JOIN routes r ON r.code=o.code AND r.target=o.chat
-                WHERE o.day=? AND o.posted<=? AND (o.closed IS NULL OR o.closed>?)
-                  AND (o.peer_checkin IS NULL OR o.peer_checkin>?)""",
-                (duty_day(at_datetime).isoformat(), stamp, stamp, stamp))}
+            return {r[0] for r in self._db.execute("""SELECT DISTINCT code FROM mirror_wait_intervals
+                    WHERE day=? AND starts<=? AND ends>?""", (duty_day(at_datetime).isoformat(),stamp,stamp))}
 
     def register_mirror_offer(self, message, offer):
         with self._write() as db:
@@ -3040,8 +3054,7 @@ class Ledger:
         begin = _timestamp(start)
         close = _timestamp(datetime.combine(day + timedelta(days=1), time(3), _LEDGER_MYT))
         # Evaluate the current list and all future starts against one ledger snapshot.
-        with self._lock, self._db:
-            self._db.execute("BEGIN")
+        with self.read_snapshot():
             ready = self.available_code_flags(start, minutes)
             if ready is None:
                 return None
@@ -3083,8 +3096,7 @@ class Ledger:
         key = _code(code)
         opening = _timestamp(datetime.combine(day, time(11), _LEDGER_MYT))
         closing = _timestamp(datetime.combine(day + timedelta(days=1), time(3), _LEDGER_MYT))
-        with self._lock, self._db:
-            self._db.execute("BEGIN")
+        with self.read_snapshot():
             shift = self._db.execute(
                 """SELECT r.code AS bound, d.day AS roster, m.code AS member,
                           min(w.starts,coalesce(a.opens,w.starts)) AS starts, w.ends, s.ended_at, o.flags,
@@ -3119,6 +3131,11 @@ class Ledger:
                 (key, opening, closing),
             ).fetchall()
 
+            mirrors = self._db.execute("""
+                SELECT starts,ends FROM mirror_wait_intervals
+                WHERE code=? AND day=? AND ends>starts AND ends>? AND starts<?""",
+                (key,day.isoformat(),opening,closing)).fetchall()
+
         status = "ok"
         if shift["roster"] is None:
             status = "missing_roster"
@@ -3151,7 +3168,8 @@ class Ledger:
 
         visible_pauses = ((max(p["starts"], cursor), min(p["ends"], shift_end)) for p in pauses)
         visible_trips = ((max(t["starts"], opening), min(t["ends"], closing), t["kind"]) for t in trips)
-        for kind, starts, ends in _schedule_occupied(bookings, visible_pauses, visible_trips):
+        waits = ((max(m["starts"], cursor), min(m["ends"], shift_end), "mirror") for m in mirrors)
+        for kind, starts, ends in _schedule_occupied(bookings, visible_pauses, (*visible_trips, *waits)):
             add_gap(cursor, min(starts, shift_end))
             if starts < closing:
                 slots.append((kind, starts, ends))
@@ -3239,7 +3257,8 @@ class Ledger:
                                    agent, first["origin"] or "", tuple(r["code"] for r in active),
                                    service, *(Decimal(str(first[k])) if first[k] is not None else None
                                               for k in ("base", "supplement", "total")), "、".join(notes),
-                                   code_flags=tuple(r["flags"] for r in active))
+                                   code_flags=tuple(r["flags"] for r in active),
+                                   member_slots=tuple((r["starts"],r["ends"]) for r in active))
             ordered.append((order.start, first["id"], order))
         return [order for _, _, order in sorted(ordered, key=itemgetter(0, 1))]
 
@@ -3260,13 +3279,14 @@ class Ledger:
                 f"""WITH roster AS (
                         SELECT m.code, o.flags, o.eligible, max(min(o.opens,coalesce(a.opens,o.opens)),?) AS first,
                                min(o.closes,?) AS closing, s.ended_at
-                        FROM duty_members m LEFT JOIN duty_overnight o USING (day,code)
+                        FROM duty_members m JOIN routes USING (code) LEFT JOIN duty_overnight o USING (day,code)
                         LEFT JOIN duty_shift_ends s USING (day,code)
                         LEFT JOIN reported_starts a USING (day,code)
                         WHERE m.day=? AND (s.ended_at IS NULL OR s.ended_at>=?)
                     ), busy AS (
-                        SELECT b.code,b.starts,b.ends FROM bookings b JOIN roster r USING (code)
-                        WHERE b.state IN {OCCUPIED} AND b.ends>r.first AND b.starts<r.closing+?
+                        SELECT b.code,CASE WHEN {IS_OVERNIGHT_BOOKING} THEN b.starts-{OVERNIGHT_LEAD_SECONDS}
+                                           ELSE b.starts END AS starts,b.ends FROM bookings b JOIN roster r USING (code)
+                        WHERE b.state IN {OCCUPIED} AND b.ends>r.first AND b.starts<r.closing+?+{OVERNIGHT_LEAD_SECONDS}
                         UNION ALL
                         SELECT p.code,p.starts,p.ends FROM availability_blocks p JOIN roster r USING (code)
                         WHERE p.ends>r.first AND p.starts<r.closing+?
@@ -3821,6 +3841,9 @@ def _report_rows(day, orders):
         if order.code_flags:
             labels = tuple(f"{flags} {code}" if flags else code
                            for code, flags in zip(order.codes, order.code_flags, strict=True))
+        if len(set(order.member_slots)) > 1:
+            slot = " / ".join(f"{label} {_slot_range(datetime.fromtimestamp(a, MYT), datetime.fromtimestamp(b, MYT), day)}"
+                              for label, (a, b) in zip(labels, order.member_slots, strict=True))
         row = "\n".join((" + ".join(labels) + " · " + source,
                          slot, service, price))
         compact = _csv_row((slot, _report_cell(source),
@@ -4134,7 +4157,11 @@ class BookingBot:
                   "pause": "暂停接单", "travel": "外出途中", "ovn_only": "只接 OVN"}
         lines = []
         for kind, start, end in schedule.slots:
-            if end <= cutoff:
+            if end <= _timestamp(posted):
+                continue
+            if kind == "mirror":
+                begin = datetime.fromtimestamp(max(start, cutoff), MYT)
+                lines.append((max(start, cutoff), f"{_slot_time(begin, day)}  Mirror 等待"))
                 continue
             if kind == "travelling" and start < cutoff:
                 lines.append((cutoff, "外出途中，等待确认开单时间"))
@@ -4192,12 +4219,7 @@ class BookingBot:
     def render_now(self, message, duration, minutes):
         queried = self.now().astimezone(MYT)
         start = queried.replace(second=0, microsecond=0)
-        shift_change = start.replace(hour=3, minute=0)
-        minutes_left = int((shift_change - start).total_seconds()) // 60
-        if not duration and 0 < minutes_left < minutes:
-            self.show_available(message, start, minutes_left, "Now", through_close=True, mirror_at=queried)
-        else:
-            self.show_available(message, start, minutes, "Now", mirror_at=queried)
+        self.show_available(message, start, minutes, "Now", default_duration=not duration, mirror_at=queried)
 
     def show_times(self, message, args):
         hint = "请指定本营业日的查询时间，例如 /times 9.30pm。查两小时可发 /times 9.30pm 2h。"
@@ -4207,8 +4229,9 @@ class BookingBot:
         clock, *duration = args
         if duration and duration[0].lower() in ("am", "pm"):
             clock += duration.pop(0)
+        queried = self.now().astimezone(MYT)
         try:
-            start = _hotel_clock(clock, duty_day(self.now()))
+            start = _hotel_clock(clock, duty_day(queried))
             minutes = query_minutes(" ".join(duration), hint=hint)
         except MorningFormatError:
             self.reply(message, hint)
@@ -4225,14 +4248,22 @@ class BookingBot:
         heading = f"Times {start.hour % 12 or 12}{minute}{'am' if start.hour < 12 else 'pm'}"
         if minutes != 60:
             heading += f" · {minutes // 60}h" if minutes % 60 == 0 else f" · {minutes}min"
-        self.show_available(message, start, minutes, heading)
+        same_minute = start == queried.replace(second=0, microsecond=0)
+        self.show_available(message, start, minutes, heading, default_duration=not duration,
+                            mirror_at=queried if same_minute else start)
 
-    def show_available(self, message, start, minutes, heading, *, through_close=False, mirror_at=None):
-        starts = self.db.available_starts(start, minutes, through_close=through_close)
+    def show_available(self, message, start, minutes, heading, *, default_duration=False, mirror_at=None):
+        close = datetime.combine(duty_day(start) + timedelta(days=1), time(3), MYT)
+        remaining = int((close - start).total_seconds() // 60)
+        through_close = default_duration and 0 < remaining < minutes
+        if through_close:
+            minutes = remaining
+        with self.db.read_snapshot():
+            starts = self.db.available_starts(start, minutes, through_close=through_close)
+            waiting = self.db.mirror_waiting_codes(mirror_at or start)
         if starts is None:
             self.reply_missing_roster(message, start, minutes)
             return
-        waiting = self.db.mirror_waiting_codes(mirror_at) if mirror_at is not None else ()
         self.reply_available_starts(message, heading, start, starts, waiting=waiting)
 
     def reply_missing_roster(self, message, start, minutes):
@@ -4320,18 +4351,28 @@ class BookingBot:
         self.show_board(message, "ovn")
 
     def render_overnight(self, message):
-        now = self.now().astimezone(MYT).replace(second=0, microsecond=0)
-        rows = self.db.overnight_starts(now)
+        queried = self.now().astimezone(MYT)
+        now = queried.replace(second=0, microsecond=0)
+        with self.db.read_snapshot():
+            rows = self.db.overnight_starts(now)
+            waiting = self.db.mirror_waiting_codes(queried)
         if rows is None:
             self.reply(message, "今晚的完整上班名单或过夜资料尚未录入。")
             return
-        self.reply_available_starts(message, "Ovn list", now, rows)
+        self.reply_available_starts(message, "Ovn list", now, rows, waiting=waiting)
 
     def reply_available_starts(self, message, heading, now, rows, *, waiting=()):
         current = _timestamp(now)
         ready = [(code, flags) for code, flags, start in rows if start == current and code not in waiting]
         later = [(code, flags or "", start) for code, flags, start in rows if start > current and code not in waiting]
-        mirror = [(code, flags) for code, flags, _ in rows if code in waiting]
+        mirror = []
+        for code, flags, start in rows:
+            if code in waiting:
+                if start > current:
+                    clock = datetime.fromtimestamp(start, MYT)
+                    when = _slot_time(clock, duty_day(now)).replace(".", ":")
+                    code = f"{code}👉{when}（仍待确认）"
+                mirror.append((code, flags))
         self.reply_grouped_codes(message, heading, ready, later=later, mirror=mirror)
 
     def reply_grouped_codes(self, message, heading, rows, *, later=(), mirror=()):
