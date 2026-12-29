@@ -1235,48 +1235,118 @@ def _crosses_duty_close(start, hours):
     return start < closing < start+timedelta(hours=hours)
 
 
-_JOINT_PACKAGE_HEAD = re.compile(
-    rf"{_WORK_CLOCK_FIELD}\s*[-–—]\s*(?:OVN\s*)?(?P<hours>6|8|12)\s*(?:hours?|hrs?|h|jam|小时|小時)"
-    r"\s*(?P<sessions>[1-9]\d?)\s*s", _FLAGS)
-_JOINT_AMOUNT = r"\s*[-:–—]\s*(?:RM\s*)?(?P<rm>\d{1,3}(?:,\d{3}){1,2}|\d{1,7})"
-_JOINT_SHARE = re.compile(rf"(?P<code>{_CODE}){_JOINT_AMOUNT}", _FLAGS)
-_JOINT_FEE = re.compile(rf"(?:drive[r]?\s*fee|transport\s*fee|车费|車費){_JOINT_AMOUNT}", _FLAGS)
-_JOINT_TOTAL = re.compile(rf"(?:total|总计|合计|總計|合計){_JOINT_AMOUNT}", _FLAGS)
+# Recognize independent booking fields before assigning a meaning to leftover numbers.
+_FIELD_CLOCK = re.compile(rf"(?<![\w.:]){_WORK_CLOCK_FIELD}(?![\w.:])", _FLAGS)
+_FIELD_TERM = re.compile(r"(?<![\w.])(?P<hours>\d{1,2}(?:\.\d{1,2})?)\s*(?:hours?|hrs?|h|jam|小时|小時)"
+                         r"(?:\s*(?P<sessions>[1-9]\d?)\s*s)?(?!\w)", _FLAGS)
+_FIELD_RM = r"(?:\d{1,3}(?:,\d{3})+|\d{1,7})"
+_FIELD_PRICE = rf"(?:rm\s*)?(?P<rm>{_FIELD_RM})"
+_FIELD_DIVIDER = r"(?:\s*[-=:–—]\s*|\s+)"
+_FIELD_SHARE = re.compile(rf"(?P<code>{_CODE}){_FIELD_DIVIDER}{_FIELD_PRICE}", _FLAGS)
+_FIELD_FEE = re.compile(rf"(?:drive[r]?\s*fee|(?:transport|car)\s*fee|车费|車費){_FIELD_DIVIDER}{_FIELD_PRICE}", _FLAGS)
+_FIELD_TOTAL = re.compile(rf"(?:total|总计|合计|總計|合計){_FIELD_DIVIDER}{_FIELD_PRICE}", _FLAGS)
+_FIELD_CODES = re.compile(rf"{_CODE}(?:\s*[,，+&、/]\s*{_CODE}){{1,7}}", _FLAGS)
+_FIELD_SPLIT = re.compile(rf"(?:RM\s*)?{_FIELD_RM}(?:\s*\+\s*(?:RM\s*)?{_FIELD_RM})+\s*=\s*(?:RM\s*)?{_FIELD_RM}", _FLAGS)
+_FIELD_DATE = re.compile(r"(\d{1,2})/(\d{1,2})(?:/(\d{2}|\d{4}))?(?:\s*(?:星期|周)[一二三四五六日天])?")
+_FIELD_MODE = re.compile(r"(?<!\w)(?:overnight|outcall|ovn|oc|reach|arrive)(?!\w)|过夜|過夜", _FLAGS)
 
 
-def _joint_package_outcall(lines, heading, posted):
-    if not 6 <= len(lines) <= 12:
+def _booking_time_fields(lines):
+    clocks, terms, rest = set(), set(), []
+    for line in lines:
+        clocks.update(re.sub(r"\s+", "", m["clock"]).lower() for m in _FIELD_CLOCK.finditer(line))
+        terms.update((Decimal(m["hours"]),int(m["sessions"] or 0)) for m in _FIELD_TERM.finditer(line))
+        line = _FIELD_TERM.sub(" ", _FIELD_CLOCK.sub(" ", line)).strip()
+        if line:
+            rest.append(line)
+    return clocks, terms, rest
+
+
+def _joint_package_outcall(lines, posted):
+    clocks, terms, rest = _booking_time_fields(lines)
+    if len(clocks)!=1 or not terms:
         return None
-    fee = _JOINT_FEE.fullmatch(lines[-3])
-    total = _JOINT_TOTAL.fullmatch(lines[-2])
-    venue = lines[-1]
-    if not fee or not total or len(venue)>160 or not any(c.isalpha() for c in venue):
+    hours = {h for h,_ in terms}
+    sessions = {s for _,s in terms if s}
+    if len(hours)!=1 or len(sessions)>1 or not hours <= {6,8,12}:
         return None
-    shares = {}
-    for line in lines[1:-3]:
-        row = _JOINT_SHARE.fullmatch(line)
-        if not row or _JOINT_FEE.fullmatch(line) or _JOINT_TOTAL.fullmatch(line):
-            return None
-        code = row["code"].upper()
-        amount = int(row["rm"].replace(",", ""))
-        if not amount or code in shares:
-            return None
-        shares[code] = amount
-    transport = int(fee["rm"].replace(",", ""))
-    if sum(shares.values()) + transport != int(total["rm"].replace(",", "")):
-        return None
+    hours = int(hours.pop())
     day = duty_day(datetime.fromtimestamp(posted, MYT))
-    clock = re.sub(r"^(\d{1,2})(\d{2})(?=\s*[ap]m)", r"\1:\2", heading["clock"], flags=_FLAGS)
+    dates, venues, fees, totals, shares = [], [], [], [], {}
+    groups, splits = [], []
+    for line in rest:
+        line = _FIELD_MODE.sub(" ", line).strip(" \t-–—:")
+        if not line:
+            continue
+        stamp = _FIELD_DATE.fullmatch(line)
+        fee, total = _FIELD_FEE.fullmatch(line), _FIELD_TOTAL.fullmatch(line)
+        share = _FIELD_SHARE.fullmatch(line)
+        if stamp:
+            dates.append(stamp)
+        elif fee or total:
+            (fees if fee else totals).append(int((fee or total)["rm"].replace(",", "")))
+        elif _FIELD_SPLIT.fullmatch(line):
+            splits.append([int(v.replace(",", "")) for v in re.findall(_FIELD_RM, line)])
+        elif _FIELD_CODES.fullmatch(line):
+            groups.append(re.split(r"\s*[,，+&、/]\s*", line.upper()))
+        elif share:
+            code = share["code"].upper()
+            if code in shares:
+                return None
+            shares[code] = int(share["rm"].replace(",", ""))
+        else:
+            venue = re.sub(r"^(?:location|venue|地址|地点|地點)\s*[:：]\s*", "", line, flags=_FLAGS)
+            if (len(venue)>160 or not any(c.isalpha() for c in venue) or
+                    re.search(r"\b(?:cc|hold|tomorrow|yesterday|no|instead|change|how|much)\b|明天|明晚|改|暂|暫|待定",venue,_FLAGS)):
+                return None
+            venues.append(venue)
+    if groups or splits:
+        if shares or len(groups)!=1 or len(splits)!=1:
+            return None
+        codes, amounts = groups[0], splits[0]
+        if len(codes)!=len(set(codes)) or len(amounts)!=len(codes)+2:
+            return None
+        shares = dict(zip(codes, amounts[:-2]))
+        fees.append(amounts[-2])
+        totals.append(amounts[-1])
+    if (not 2<=len(shares)<=8 or not all(shares.values()) or len(dates)>1 or len(venues)!=1
+            or len(set(fees))!=1 or (totals and set(totals)!={sum(shares.values())+fees[0]})):
+        return None
     try:
+        if dates:
+            d, m, y = dates[0].groups()
+            year = int(y) + (2000 if len(y)==2 else 0) if y else day.year + (day.month==12 and int(m)==1) - (day.month==1 and int(m)==12)
+            day = date(year,int(m),int(d))
+        clock = re.sub(r"^(\d{1,2})(\d{2})(?=[ap]m)", r"\1:\2", clocks.pop())
         start = _hotel_clock(clock, day)
-    except MorningFormatError:
+    except (ValueError, MorningFormatError):
         return None
-    if start.hour < 3:
+    if start.hour<3:
         start += timedelta(days=1)
-    hours = int(heading["hours"])
-    if 3 <= start.hour < 11 or not _crosses_duty_close(start, hours):
+    if 3<=start.hour<11 or not _crosses_duty_close(start,hours):
         return None
-    return JointOutcall(start, tuple(sorted(shares.items())), transport, hours, venue, int(heading["sessions"]))
+    return JointOutcall(start,tuple(sorted(shares.items())),fees[0],hours,venues[0],next(iter(sessions),0))
+
+
+def _room_booking_fields(body, code):
+    """Resolve a short ordinary order in any field order using its bound room as the worker anchor."""
+    if len(body)>240 or _NONBOOKING.search(body) or _REVIEW_QUESTION.search(body):
+        return None
+    lines = [line.strip() for line in unicodedata.normalize("NFKC",body).splitlines() if line.strip()]
+    clocks, terms, rest = _booking_time_fields(lines)
+    if len(clocks)!=1 or len(terms)>1:
+        return None
+    residue = " ".join(rest).strip()
+    anchor = re.compile(rf"(?<![\w]){re.escape(code)}(?![\w])",_FLAGS)
+    if len(anchor.findall(residue))!=1:
+        return None
+    amount = re.fullmatch(_FIELD_PRICE,anchor.sub(" ",residue).strip(),_FLAGS)
+    if not amount or not int(amount["rm"].replace(",", "")):
+        return None
+    hours = next(iter(terms))[0] if terms else 1
+    if not 0<hours<6:
+        return None
+    return f"{code} {clocks.pop()} {amount['rm'].replace(',', '')} {hours}h"
 
 
 def _joint_outcall(text, posted):
@@ -1286,9 +1356,9 @@ def _joint_outcall(text, posted):
     lines = [s.strip() for s in text.splitlines() if s.strip()]
     if len(lines) < 4:
         return None
-    package = _JOINT_PACKAGE_HEAD.fullmatch(unicodedata.normalize("NFKC", lines[0]))
-    if package:
-        return _joint_package_outcall([unicodedata.normalize("NFKC", line) for line in lines], package, posted)
+    fields = _joint_package_outcall([unicodedata.normalize("NFKC", line) for line in lines], posted)
+    if fields:
+        return fields
     date_text = re.sub(r"\s*(?:星期|周)[一二三四五六日天]$", "", lines[0])
     heading = _COMPACT_DAY.fullmatch(date_text)
     codes = re.split(r"[\s+/、]+", lines[1].upper())
@@ -4940,7 +5010,7 @@ class BookingBot:
         cancel = text.casefold() in {"cc","取消"}
         labelled = _JOINT_HOURS.fullmatch(text)
         detail = labelled or _JOINT_DURATION.fullmatch(text)
-        package = _JOINT_PACKAGE_HEAD.fullmatch(unicodedata.normalize("NFKC", text.partition("\n")[0].strip()))
+        package = "\n" in text and len(text)<=1300 and _FIELD_TERM.search(unicodedata.normalize("NFKC", text))
         if not (edited or package or "outcall" in text.lower() or re.search(r"\boc\b",text,_FLAGS) or (original and (detail or cancel))):
             return
         chat = message["chat"]["id"]
@@ -5224,6 +5294,11 @@ class BookingBot:
                 self.db.note_possible_checkin(message, code, *personal)
         return observed
 
+    @staticmethod
+    def _ordinary_fields_complete(line):
+        fields = _HEADER.fullmatch(line)
+        return fields and _BODY.fullmatch(fields["body"])
+
     def _apply_work_order(self, message, *, edited):
         self.observe_joint_outcall(message, edited=edited)
         self.observe_sp_overnight(message, edited=edited)
@@ -5348,6 +5423,12 @@ class BookingBot:
         order_line = _ordinary_work_line(text, posted=message.get("date"))
         body = text or ((message.get("caption") or "").strip() if message.get("photo") else "")
         explicit = _EXPLICIT_BOOKING.fullmatch(body) if len(body) <= 200 else None
+        if (body and not explicit and not edited and _direct_worker_author(message)
+                and (not order_line or not self._ordinary_fields_complete(order_line))
+                and not self.db.is_roster_feed(chat) and not self.db.is_ovn_source(chat,source_topic(message))):
+            bound = self.db.work_codes(chat)
+            if len(bound)==1:
+                order_line = _room_booking_fields(body,bound[0]) or order_line
         review_text = text
         if (explicit and _direct_worker_author(message) and self.db.work_codes(chat) == [explicit["code"].upper()]
                 and not self.db.is_roster_feed(chat) and not self.db.is_ovn_source(chat, source_topic(message))):

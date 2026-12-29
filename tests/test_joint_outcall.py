@@ -105,3 +105,38 @@ class JointOutcallTest(unittest.TestCase):
         for original, new in [('2180','2170'), ('283 -','263 -'), ('9pm','12pm'), ('Total','Maybe total')]:
             with self.subTest(original=original):
                 self.assertIsNone(booking._joint_outcall(self.package.replace(original,new),int(at(16).timestamp())))
+
+    def test_field_order_and_cross_room_wording_are_independent(self):
+        from itertools import permutations
+        sent = int(at(16).timestamp())
+        want = booking._joint_outcall(self.package, sent)
+        for lines in permutations(self.package.splitlines()):
+            self.assertEqual(booking._joint_outcall('\n'.join(lines),sent), want, lines)
+        written_per_worker = ('North Tower\n283 12h 4s RM1050\n263 12h 4s RM1050\n'
+                              '车费 RM80\n9.00PM\nTotal ：RM2180')
+        combined = '283 & 263\nOutcall Overnight 12hrs4s\n9pm reach North Tower\n1050+1050+80=2180'
+        for body in (written_per_worker, combined, '10/2/28 星期四\n'+written_per_worker,
+                     written_per_worker.partition('\nTotal')[0]):
+            self.assertEqual(booking._joint_outcall(body, sent),want)
+        self.db.add_source(self.sp)
+        self.message(self.sp,14,combined,at(16))
+        self.message(mirror.ROOMS['283'],9,written_per_worker,at(16))
+        order, = self.db.overnight_orders(mirror.fixture.DAY)
+        self.assertCountEqual(order.codes,['263','283'])
+        self.assertEqual((order.service,order.total),('Outcall OVN 12H 4S；North Tower',2180))
+        for body in [written_per_worker.replace('263 12h','263 8h'), combined+'\n10pm',
+                     self.package+'\nhow much', self.package+'\nTomorrow', combined.replace('=2180','=2150')]:
+            self.assertIsNone(booking._joint_outcall(body,sent))
+
+    def test_ordinary_order_fields_in_any_order_and_photo_caption(self):
+        from itertools import permutations
+        for terms in permutations(['263','7pm','RM250','2h1s']):
+            self.assertEqual(booking._room_booking_fields(' '.join(terms),'263'),'263 7pm 250 2h')
+        self.bot.observe_work_order(dict(chat=dict(id=mirror.ROOMS['263'],type='supergroup'), message_id=80,
+                                date=int(at(16).timestamp()),caption='RM250\n2h1s\n7pm\n263',photo=[{}],
+                                **{'from':mirror.SOURCE}))
+        row, = self.db.upcoming('263',at(16))
+        self.assertEqual((row.start,row.end,row.amount),(at(19),at(21),'250'))
+        for body in ('RM250 7pm 283', '263 yesterday 7pm RM250','263 RM250 7pm or 8pm',
+                     '263 RM250 7pm 8h','263 7pm RM250 CC','263 7pm RM250?'):
+            self.assertIsNone(booking._room_booking_fields(body,'263'))
