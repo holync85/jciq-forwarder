@@ -631,6 +631,9 @@ _WORK_TIME_LAST = re.compile(
     rf"(?P<code>{_CODE})[ \t]+{_WORK_PACKAGE_FIELD}[ \t]+{_WORK_PRICE_FIELD}[ \t]+{_WORK_CLOCK_FIELD}", _FLAGS)
 _WORK_TIME_FIRST = re.compile(
     rf"{_WORK_CLOCK_FIELD}[ \t]+(?P<code>{_CODE})[ \t]+{_WORK_PACKAGE_FIELD}[ \t]+{_WORK_PRICE_FIELD}", _FLAGS)
+_WORK_SESSIONS_PRICE = re.compile(
+    rf"(?P<code>{_CODE})[ \t]+{_WORK_CLOCK_FIELD}\s+"
+    rf"(?:{_DURATION}[ \t]*)?[1-9]\d?[ \t]*s[ \t]+{_WORK_PRICE_FIELD}", _FLAGS)
 _WORK_SESSIONS_LAST = re.compile(
     rf"(?P<code>{_CODE})[ \t]+(?P<clock>{_AM_PM_CLOCK}|\d{{1,2}}:\d{{2}})[ \t]+"
     rf"(?P<price>(?:rm[ \t]*)?[0-9]+)[ \t]+{_DURATION}[ \t]*[1-9]\d?[ \t]*s", _FLAGS)
@@ -670,6 +673,11 @@ def _ordinary_work_line(text, *, allow_source=True):
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     while len(lines) > 1 and _is_work_order_note(lines[-1]):
         lines.pop()
+    # A session count describes the package. Only a separate time unit sets its duration.
+    sessions = _WORK_SESSIONS_PRICE.fullmatch("\n".join(lines))
+    if sessions:
+        duration = f" {sessions['duration']}{sessions['unit']}" if sessions['duration'] else ""
+        return f"{sessions['code']} {sessions['clock']} {sessions['price']}{duration}"
     if len(lines) == 1:
         line = lines[0]
     elif len(lines) == 2 and re.fullmatch(_WORK_PRICE_FIELD, lines[1], _FLAGS):
@@ -844,7 +852,7 @@ _RETIME_ACTION = (r"(?:change(?:d)?|chg|move(?:d)?|reschedule(?:d)?)(?:\s+(?:tim
                   r"|(?:预约|預約)?(?:时间|時間)?(?:改到|改成|改为|改為|改时间到?|改時間到?|延到|延至|推迟到|推遲到)\s*")
 _RETIME_REACH = r"(?:reach|arrive|到|到场|到場|到达|到達|送到)"
 _RETIME_DAY = r"(?:(?P<next_day>次日)\s*)?(?:凌晨(?=\s*[0-9:.]+\s*am)\s*)?"
-_RETIME_CHANGE = re.compile(rf"(?:{_RETIME_ACTION}){_RETIME_DAY}{_RESUME_CLOCK}(?:\s*(?:{_RETIME_REACH}|开始|開始))?", _FLAGS)
+_RETIME_CHANGE = re.compile(rf"(?:{_RETIME_ACTION}){_RETIME_DAY}{_RESUME_CLOCK}(?:\s*(?:{_RETIME_REACH}|开始|開始))?(?:[ \t]+l)?", _FLAGS)
 _RETIME_ARRIVAL = re.compile(rf"{_RETIME_DAY}{_RESUME_CLOCK}\s*{_RETIME_REACH}", _FLAGS)
 
 

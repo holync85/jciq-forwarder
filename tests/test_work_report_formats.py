@@ -81,3 +81,22 @@ class WorkReportFormatsTest(unittest.TestCase):
         self.db.numeric_checkin_scopes = {('222', fixture.ROOMS['263'], fixture.WORKER['id'])}
         self.post('263', 10, '1/345', at(12), sender=fixture.WORKER)
         self.assertFalse(self.db.open_order_reviews(fixture.fixture.DAY))
+
+    def test_session_price_order_and_replied_time_change_match_early_checkin(self):
+        original = self.post('263', 41, '263 4.45pm\n1s 315', at(16, 10))
+        item, = self.db.upcoming('263', at(16))
+        self.assertEqual((item.start, item.end), (at(16,45), at(17,45)))
+        self.post('263', 42, 'Change 5pm l', at(16, 36), reply_to_message=original)
+        self.assertEqual(self.db.get(item.id).start, at(17))
+        self.post('263', 43, 'In2/315', at(16,52), sender=fixture.WORKER)
+        current, = self.db.upcoming('263', at(16))
+        self.assertEqual((current.id, current.start, current.end), (item.id, at(16,52), at(17,52)))
+        self.assertFalse(self.db.open_order_reviews(fixture.fixture.DAY))
+        self.post('263', 44, 'Out 2', at(17,20), sender=fixture.WORKER)
+        self.assertEqual(self.db.get(item.id).end, at(17,20))
+
+    def test_session_count_is_independent_of_duration(self):
+        for form, minutes in [('263 4.45pm 3s 315', None), ('263 4:45pm\n2h3s RM315', 120)]:
+            parsed = booking.parse_order(booking._ordinary_work_line(form), at(16))
+            self.assertEqual((parsed.minutes, parsed.amount, parsed.start), (minutes, '315', at(16,45)))
+        self.assertIsNone(booking._retime_clock({'text':'Change 5pm later?', 'date':int(at(16).timestamp())}))
