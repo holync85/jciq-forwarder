@@ -1292,6 +1292,11 @@ class Ledger:
                 booking_id INTEGER NOT NULL UNIQUE REFERENCES bookings(id), checkout_mid INTEGER,
                 PRIMARY KEY(chat,mid), UNIQUE(chat,topic,code,day,sender,job), UNIQUE(chat,checkout_mid)
             );
+            CREATE TABLE IF NOT EXISTS cc_trials (
+                chat INTEGER NOT NULL, mid INTEGER NOT NULL, posted INTEGER NOT NULL, code TEXT NOT NULL,
+                candidates TEXT NOT NULL, proposed INTEGER, quoted INTEGER, had_reply INTEGER NOT NULL,
+                decision TEXT NOT NULL, resolved TEXT, PRIMARY KEY(chat,mid)
+            );
             CREATE TABLE IF NOT EXISTS work_cancel_events (
                 chat INTEGER NOT NULL, message_id INTEGER NOT NULL, PRIMARY KEY(chat, message_id)
             );
@@ -3059,6 +3064,84 @@ class Ledger:
             db.execute("UPDATE work_retime_events SET applied=1 WHERE chat=? AND message_id=?", (chat, mid))
             return Result("rescheduled", self.get(anchor["id"]))
 
+    def trial_cancel(self, message, clock):
+        """Freeze the evidence before an ordinary cancellation changes it."""
+        chat, mid, posted = message["chat"]["id"], message["message_id"], message["date"]
+        local = datetime.fromtimestamp(posted, MYT)
+        day = duty_day(local)
+        closes = _timestamp(datetime.combine(day + timedelta(days=1), time(3), MYT))
+        params = dict(chat=chat, mid=mid, posted=posted, day=day.isoformat(), closes=closes)
+        with self._write() as db:
+            codes = self.work_codes(chat)
+            if len(codes) != 1 or self.has_source(chat) or self.is_roster_feed(chat) or source_topic(message):
+                return
+            if db.execute("SELECT 1 FROM cc_trials WHERE chat=? AND mid=?", (chat, mid)).fetchone():
+                return
+            rows = db.execute(f"""SELECT id, starts, ends, state FROM bookings WHERE target_chat=:chat
+                    AND code=:code AND state IN {OCCUPIED} AND ends>:posted AND starts<:closes
+                    ORDER BY starts,id""", dict(params,code=codes[0])).fetchall()
+            other = db.execute("""SELECT 1 FROM mirror_candidate_status WHERE chat=:chat AND day=:day
+                    AND closed IS NULL AND peer_checkin IS NULL
+                UNION ALL SELECT 1 FROM work_extensions WHERE chat=:chat AND day=:day AND status='pending'
+                UNION ALL SELECT 1 FROM work_outcalls WHERE chat=:chat AND closing>:posted AND cancelled=0 AND booking_id IS NULL
+                UNION ALL SELECT 1 FROM room_requests WHERE chat=:chat AND closed=0 AND posted>=:opens LIMIT 1""",
+                dict(params, opens=closes-86400)).fetchone()
+            matching = rows if clock is None else [
+                r for r in rows if datetime.fromtimestamp(r["starts"], MYT).time() in clock]
+            proposed = None
+            decision = 'review'
+            if not other and len(matching)==1:
+                row = matching[0]
+                if row["state"]=="sent" and row["starts"]>posted:
+                    proposed, decision = row["id"], 'candidate'
+            if not other and not matching:
+                decision = 'no_match'
+            reply = message.get("reply_to_message") or {}
+            quoted = None
+            if reply.get("chat", {}).get("id")==chat and type(reply.get("message_id")) is int:
+                anchor = self._routed_work_reply(self._work_reply_candidates(db,chat,reply["message_id"]),chat)
+                if anchor is not None:
+                    quoted = anchor["id"]
+            snapshots = [(r["id"],r["starts"],r["ends"]) for r in matching if r["state"]=="sent" and r["starts"]>posted]
+            cur = db.execute("INSERT INTO cc_trials(chat,mid,posted,code,candidates,proposed,quoted,had_reply,decision) "
+                             "VALUES(?,?,?,?,?,?,?,?,?)", (chat,mid,posted,codes[0],json.dumps(snapshots),proposed,
+                                                          quoted,int(bool(reply)),decision))
+            if not reply:
+                return cur.lastrowid, codes[0], snapshots
+
+    def resolve_cc_trial(self, case, choice, now):
+        with self._write() as db:
+            row = db.execute("SELECT * FROM cc_trials WHERE rowid=?", (case,)).fetchone()
+            if row is None or row["resolved"] is not None or row["had_reply"]:
+                return "此项已处理或已失效。"
+            if choice:
+                if self.work_codes(row["chat"]) != [row["code"]]:
+                    return "编号群绑定已有变化，请重新核对。"
+                slots = {i:(a,b) for i,a,b in json.loads(row["candidates"])}
+                if choice not in slots:
+                    return "此单不在当时的候选名单中。"
+                start,end = slots[choice]
+                if (_timestamp(now)>=start or duty_day(now)!=duty_day(datetime.fromtimestamp(row["posted"],MYT))
+                        or not db.execute("""UPDATE bookings SET state='cancelled' WHERE id=? AND code=? AND target_chat=?
+                              AND starts=? AND ends=? AND state='sent'""",
+                              (choice,row["code"],row["chat"],start,end)).rowcount):
+                    return "此单的时间或状态已变，请核对当前预约。"
+            db.execute("UPDATE cc_trials SET resolved=? WHERE rowid=?", (str(choice),case))
+            return f"已取消 {row['code']} 的预约 #{choice}。" if choice else "已保留全部预约。"
+
+    def cc_trial_report(self, day):
+        start = _timestamp(datetime.combine(day,time(3),MYT))
+        with self._lock:
+            rows = self._db.execute("SELECT * FROM cc_trials WHERE posted>=? AND posted<?",
+                                    (start,start+86400)).fetchall()
+        predictions = [r for r in rows if r["proposed"] is not None]
+        checked = [r for r in predictions if r["quoted"] is not None or r["resolved"] is not None]
+        correct = sum((r["quoted"] if r["quoted"] is not None else int(r["resolved"]))==r["proposed"] for r in checked)
+        return (f"{day:%d/%m} CC 试跑 · 共 {len(rows)} 条，未引用 {sum(not r['had_reply'] for r in rows)} 条。"
+                f"\n唯一候选 {len(predictions)}，需核对或没有匹配 {len(rows)-len(predictions)}。"
+                f"\n与引用或负责人选择一致 {correct}，不一致 {len(checked)-correct}，候选尚无对照 {len(predictions)-len(checked)}。"
+                "\n试跑只记录判断，不会自动取消。")
+
     def cancel_work_reply(self, chat, command_mid, original_mid, *, quoted_order=None):
         """Cancel exactly one currently routed member, based only on native message provenance."""
         if (type(command_mid) is not int or command_mid <= 0 or type(original_mid) is not int
@@ -3547,6 +3630,9 @@ class BookingBot:
         private = message["chat"]["type"] == "private"
         sender = message.get("from", {}).get("id")
         owner = bool(self.owner and self.owner == sender and not message.get("sender_chat"))
+        if command == "/cctest" and private and owner:
+            self.reply(message,self.db.cc_trial_report(duty_day(self.now())))
+            return
         if command == "/review":
             if (can_view_overnight_orders(message, self.owner, self.report_user_id)
                     and _direct_worker_author(message) and not message.get("edit_date")):
@@ -4276,6 +4362,26 @@ class BookingBot:
         self.observe_sp_overnight(message, edited=edited)
         chat, mid = message["chat"]["id"], message["message_id"]
         text = (message.get("text") or "").strip()
+        if (not edited and not message.get("edit_date") and message.get("date")
+                and _direct_worker_author(message, allow_quote=True)):
+            trial = re.fullmatch(r"(?:(?P<h>\d{1,2})(?:[.:](?P<m>\d{2}))?\s*(?P<p>am|pm|点|點)(?:那单|那單)?\s*)?(?:cc|取消)", text, _FLAGS)
+            if trial:
+                hours = None
+                if trial["h"] is not None:
+                    h, m = int(trial["h"]), int(trial["m"] or 0)
+                    if not 1 <= h <= 12 or m >= 60:
+                        return False
+                    periods = {"am": (0,), "pm": (12,)}.get(trial["p"].lower(), (0,12))
+                    hours = {time(h%12+offset,m) for offset in periods}
+                case = self.db.trial_cancel(message, hours)
+                if case:
+                    case_id, code, slots = case
+                    buttons = [[{"text": f"取消 #{i} · {_slot_time(datetime.fromtimestamp(a,MYT),duty_day(datetime.fromtimestamp(message['date'],MYT)))}",
+                                 "callback_data": f"cc:{case_id}:{i}"}] for i,a,b in slots[:30]]
+                    buttons.append([{"text": "全部保留", "callback_data": f"cc:{case_id}:0"}])
+                    link = f"\nhttps://t.me/c/{str(chat)[4:]}/{mid}" if str(chat).startswith("-100") else ""
+                    self.tg.send(self.owner, f"{code} 群收到「{text}」。已保留占位，请核对原消息。{link}",
+                                 reply_markup={"inline_keyboard": buttons})
         mirror = None if edited or message.get("edit_date") else self.observe_mirror(message, text)
         if mirror and mirror != "possible_return":
             return True
@@ -4589,6 +4695,19 @@ def install(bot, owner_id=None):
         log.warning("预约未启用，无法打开预约数据库。请核对持久磁盘的挂载路径和写入权限。")
         return None
 
+    if callable(getattr(bot,"callback_query_handler",None)):
+        @bot.callback_query_handler(func=lambda q: bool(re.fullmatch(r"cc:\d+:\d+",q.data or "")))
+        def confirm_cc(query):
+            msg = query.message
+            if not (msg and msg.chat.type=="private" and msg.chat.id==owner and query.from_user.id==owner):
+                bot.answer_callback_query(query.id,"仅负责人可处理。")
+                return
+            _,case,choice = query.data.split(":")
+            result = db.resolve_cc_trial(int(case),int(choice),datetime.now(MYT))
+            bot.answer_callback_query(query.id,result)
+            if result.startswith(("已取消","已保留")):
+                bot.edit_message_text(result,chat_id=owner,message_id=msg.message_id)
+
     def match(message, edited=False):
         prepared = getattr(message, "_prepared_booking", None)
         if prepared is not None:
@@ -4616,6 +4735,8 @@ def install(bot, owner_id=None):
                 return False
             if cmd in {"/sp", "/unsp"}:
                 return is_owner and _direct_worker_author(data)
+            if cmd == "/cctest":
+                return private and is_owner
             if cmd == "/review":
                 return can_view_overnight_orders(data, owner, report_user_id) and _direct_worker_author(data)
             if cmd == "/ovnbook":
