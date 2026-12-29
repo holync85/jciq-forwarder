@@ -1198,9 +1198,35 @@ def _overnight_match_fields(order):
             order.minutes, amount, mode, venue, sessions[1] if sessions else None, price_split)
 
 
+_CHECKIN_SCOPE_FILE = Path("/etc/secrets/checkin-history.json")
+_NUMERIC_WORK_START = re.compile(r"([1-9]\d?)\s*/\s*([1-9]\d{2,3})(?:\s*/?\s*tf)?", _FLAGS)
+
+
+def _load_numeric_checkin_scopes(path):
+    try:
+        rows = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(rows, list):
+            raise ValueError
+        scopes = set()
+        for row in rows:
+            if (not isinstance(row, dict) or set(row) != {"code", "chat", "sender"}
+                    or not re.fullmatch(r"[0-9]{1,6}", str(row["code"]))
+                    or not re.fullmatch(r"-[1-9][0-9]{0,18}", str(row["chat"]))
+                    or not re.fullmatch(r"[1-9][0-9]{0,18}", str(row["sender"]))):
+                raise ValueError
+            scopes.add((str(row["code"]), int(row["chat"]), int(row["sender"])))
+        return scopes
+    except FileNotFoundError:
+        return set()
+    except (OSError, ValueError):
+        logging.warning("无法读取纯数字签到的私有配置，已暂停此格式。")
+        return set()
+
+
 class Ledger:
     def __init__(self, path):
         self._lock = threading.RLock()
+        self.numeric_checkin_scopes = _load_numeric_checkin_scopes(_CHECKIN_SCOPE_FILE)
         self._closing = False
         self._stop_review_worker = None
         self._db = sqlite3.connect(
@@ -4649,13 +4675,16 @@ class BookingBot:
         feedback = message.get("reply_to_message") and (
             body.casefold() in {"in", "是签到", "是簽到", "confirm in"} or _NUMBERED_OUT.fullmatch(body))
         code = None
-        if signal is not None or personal or feedback:
+        numeric = _NUMERIC_WORK_START.fullmatch(_checkin_text(body)) if self.db.numeric_checkin_scopes else None
+        if signal is not None or personal or feedback or numeric:
             chat = message["chat"]["id"]
             codes = self.db.work_codes(chat)
             if (not edited and not message.get("edit_date") and message.get("date")
                     and _direct_worker_author(message, allow_quote=True) and len(codes) == 1
                     and not self.db.is_ovn_source(chat, source_topic(message)) and not self.db.is_roster_feed(chat)):
                 code = codes[0]
+                if numeric and (code, chat, message["from"]["id"]) in self.db.numeric_checkin_scopes:
+                    signal = f"in{numeric[1]}/{numeric[2]}"
                 if feedback and self.personal_checkin_feedback(message, body, code):
                     return True
                 if personal and self.db.checkin_alias_known(chat, code, message["from"]["id"], *personal, message["message_id"]):
@@ -5212,5 +5241,8 @@ def install(bot, owner_id=None):
             return process_updates(updates)
         bot.process_new_updates = ordered_updates
 
+    if db.numeric_checkin_scopes:
+        bound = sum(db.work_codes(chat) == [code] for code, chat, _ in db.numeric_checkin_scopes)
+        print(f"纯数字签到：已匹配 {bound}/{len(db.numeric_checkin_scopes)} 条私有绑定", flush=True)
     print("预约模块已启用 /now", flush=True)
     return db

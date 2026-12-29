@@ -54,3 +54,30 @@ class WorkReportFormatsTest(unittest.TestCase):
         self.post('263', 12, 'W:7/615', at(12), sender={'id':4,'is_bot':True})
         self.post('263', 13, 'W:7/615', at(12), edit_date=1)
         self.assertIn('263', self.db.available_codes(at(12, 1), 60))
+
+    def test_private_numeric_checkin_requires_matching_room_sender_and_binding(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        room = fixture.ROOMS['263']
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / 'scopes.json'
+            self.assertFalse(booking._load_numeric_checkin_scopes(path))
+            path.write_text(json.dumps([dict(code="263", chat=str(room), sender=str(fixture.WORKER['id']))]))
+            self.db.numeric_checkin_scopes = booking._load_numeric_checkin_scopes(path)
+        self.post('263', 10, '1/345/Tf', at(12), sender=fixture.SOURCE)
+        self.post('222', 11, '1/345/Tf', at(12), sender=fixture.WORKER)
+        self.post('263', 12, '1/345/Tf', at(12), sender=fixture.WORKER, forward_origin={'type':'user'})
+        self.post('263', 13, '1/345/Tf', at(12), sender=fixture.WORKER, edit_date=1)
+        self.assertTrue({'222','263'}.issubset(self.db.available_codes(at(12),60)))
+        for mid, text in enumerate(('1/345/Tf','2/345tf','3/345'), 20):
+            self.post('263', mid, text, at(13, mid), sender=fixture.WORKER)
+            case = self.db.open_order_reviews(fixture.fixture.DAY)[-1]
+            self.assertEqual(case['hold_ends'],int(at(14,mid).timestamp()))
+        self.post('263', 30, 'Out 3', at(13, 50), sender=fixture.WORKER)
+        self.assertEqual(self.db.open_order_reviews(fixture.fixture.DAY)[-1]['hold_ends'],int(at(13,50).timestamp()))
+
+    def test_wrong_code_cannot_use_private_numeric_format(self):
+        self.db.numeric_checkin_scopes = {('222', fixture.ROOMS['263'], fixture.WORKER['id'])}
+        self.post('263', 10, '1/345', at(12), sender=fixture.WORKER)
+        self.assertFalse(self.db.open_order_reviews(fixture.fixture.DAY))
