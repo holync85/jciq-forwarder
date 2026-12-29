@@ -30,7 +30,8 @@ class TestWorkExtension(unittest.TestCase):
         return self.host.dispatch(text, chat=chat, mid=mid, **fields)
 
     def query(self, command, when):
-        self.assertTrue(self.send(command, 100, when, chat=fixture.DESK))
+        self.query_mid = getattr(self, 'query_mid', 100) + 1
+        self.assertTrue(self.send(command, self.query_mid, when, chat=fixture.DESK))
         return self.wire.call_args.args[1]['text']
 
     def test_screenshot_extension_starts_on_later_human_checkin(self):

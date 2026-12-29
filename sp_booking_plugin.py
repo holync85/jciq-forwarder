@@ -1227,6 +1227,7 @@ class Ledger:
     def __init__(self, path):
         self._lock = threading.RLock()
         self.numeric_checkin_scopes = _load_numeric_checkin_scopes(_CHECKIN_SCOPE_FILE)
+        self.availability_changed = threading.Event()
         self._closing = False
         self._stop_review_worker = None
         self._db = sqlite3.connect(
@@ -1234,6 +1235,10 @@ class Ledger:
         )
         self._db.row_factory = sqlite3.Row
         self._db.executescript("""
+            CREATE TABLE IF NOT EXISTS live_now (
+                chat INTEGER NOT NULL, topic INTEGER NOT NULL, command_mid INTEGER NOT NULL,
+                duration TEXT NOT NULL, pages TEXT NOT NULL, PRIMARY KEY(chat,topic)
+            );
             CREATE TABLE IF NOT EXISTS sources (chat INTEGER PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS source_topics (
                 chat INTEGER NOT NULL, topic INTEGER NOT NULL CHECK(topic > 0),
@@ -1550,8 +1555,11 @@ class Ledger:
         with self._lock:
             self._db.execute("BEGIN IMMEDIATE")
             try:
+                before = self._db.total_changes
                 yield self._db
                 self._db.commit()
+                if self._db.total_changes != before:
+                    self.availability_changed.set()
             except BaseException:
                 self._db.rollback()
                 raise
@@ -3511,6 +3519,9 @@ class Telegram:
                 retry = params.get("retry_after") if isinstance(params, dict) else None
                 if type(retry) is not int or retry < 0:
                     retry = None
+                description = str(body.get("description", "")).lower()
+                if method == "editMessageText" and code == 400 and "message is not modified" in description:
+                    return True
                 raise SendRejected(f"{method} 被 Telegram 拒绝（{code}）", code, retry)
         raise SendUncertain(f"{method} 未返回有效结果（HTTP {status}）")
 
@@ -3857,7 +3868,9 @@ class BookingBot:
         text = (message.get("text") or "").strip()
         if not text or message.get("from", {}).get("is_bot") and not message.get("sender_chat"):
             return
-        if text.startswith("/"):
+        if text == "更新" and _replied_now_board(message, self.username):
+            self.show_now(message, "")
+        elif text.startswith("/"):
             self.command(message, text)
         elif self.owner and group(message) and self.db.is_source(message["chat"]["id"], source_topic(message)):
             self.order(message, text)
@@ -4080,6 +4093,19 @@ class BookingBot:
         except OrderError as error:
             self.reply(message, str(error))
             return
+        if group(message) and hasattr(self.tg, "publish_now"):
+            self.tg.publish_now(duration, self.now_pages(message, duration, minutes))
+            return
+        self.render_now(message, duration, minutes)
+
+    def now_pages(self, message, duration, minutes):
+        output = _PreparedBookingUpdate()
+        renderer = BookingBot(self.db, output, self.owner, self.username, self.now,
+                              report_user_id=self.report_user_id)
+        renderer.render_now(message, duration, minutes)
+        return [text for _, text, _ in output.replies]
+
+    def render_now(self, message, duration, minutes):
         queried = self.now().astimezone(MYT)
         start = queried.replace(second=0, microsecond=0)
         shift_change = start.replace(hour=3, minute=0)
@@ -4972,12 +4998,143 @@ OWNER_GROUP = {"/source", "/unsource", "/bind", "/unbind", "/rosterfeed"}
 OWNER_PRIVATE = {"/duration", "/release", "/delivered"}
 
 
+def _replied_now_board(message, username):
+    previous = message.get("reply_to_message") or {}
+    author = previous.get("from") or {}
+    return (group(message) and previous.get("chat", {}).get("id") == message["chat"]["id"]
+            and source_topic(previous) == source_topic(message)
+            and author.get("is_bot") and author.get("username", "").lower() == username
+            and not any(k.startswith("forward_") for k in previous)
+            and previous.get("text", "").splitlines()[:1] == ["Now"])
+
+
+class _LiveNowBoards:
+    """Maintain the bot's latest /now reply in each group or forum topic."""
+    def __init__(self, db, client, owner, username):
+        self.db = db
+        self.client = client
+        self.owner = owner
+        self.username = username
+        self.lock = threading.Lock()
+        self.retry_at = {}
+        self.flood_until = 0
+
+    def _save(self, key, command, duration, pages):
+        with self.db._lock:
+            self.db._db.execute("INSERT OR REPLACE INTO live_now VALUES (?,?,?,?,?)",
+                                (*key, command, duration, json.dumps(pages, ensure_ascii=False)))
+
+    def publish(self, message, duration, texts):
+        key = (message["chat"]["id"], source_topic(message) or 0)
+        command = message["message_id"]
+        with self.lock:
+            with self.db._lock:
+                current = self.db._db.execute("SELECT command_mid FROM live_now WHERE chat=? AND topic=?",
+                                              key).fetchone()
+            if current and current[0] >= command:
+                return
+            # Replying /now to an old board can adopt it after upgrading. Only
+            # adopt our own original group reply in the same topic.
+            previous = message.get("reply_to_message") or {}
+            if current and message.get("text", "").strip() == "更新":
+                self.db.availability_changed.set()
+                return
+            if not current and _replied_now_board(message, self.username):
+                pages = [[previous["message_id"], previous["text"]]]
+            else:
+                options = {"message_thread_id": key[1]} if key[1] > 1 else {}
+                mid = self.client.send(key[0], texts[0], reply_to=command, **options)
+                if type(mid) is not int:
+                    return
+                pages = [[mid, texts[0]]]
+            self._save(key, command, duration, pages)
+            self.retry_at.pop(key, None)
+            self.db.availability_changed.set()
+            self._sync(key, command, duration, pages, texts)
+
+    def _sync(self, key, command, duration, pages, texts):
+        for index in range(max(len(pages), len(texts))):
+            # Keep a spare continuation editable even after Telegram's deletion window.
+            text = texts[index] if index < len(texts) else "Now · 本页已并入前页。"
+            if index == len(pages):
+                options = {"message_thread_id": key[1]} if key[1] > 1 else {}
+                mid = self.client.send(key[0], text, reply_to=command, **options)
+                pages.append([mid, text])
+            else:
+                mid, old = pages[index]
+                if old == text:
+                    continue
+                self.client._call("editMessageText", {"chat_id": key[0], "message_id": mid, "text": text})
+                pages[index][1] = text
+            self._save(key, command, duration, pages)
+
+    def refresh(self, now, stopped=None):
+        timestamp = now.timestamp()
+        if timestamp < self.flood_until:
+            return
+        with self.db._lock:
+            keys = self.db._db.execute("SELECT chat, topic FROM live_now ORDER BY chat,topic").fetchall()
+        rendered = {}
+        for chat, topic in keys:
+            key = chat, topic
+            if stopped and stopped.is_set():
+                return
+            if timestamp < self.retry_at.get(key, 0):
+                continue
+            with self.lock:
+                with self.db._lock:
+                    board = self.db._db.execute("SELECT * FROM live_now WHERE chat=? AND topic=?", key).fetchone()
+                if board is None:
+                    continue
+                duration = board["duration"]
+                if duration not in rendered:
+                    message = {"chat": {"id": chat, "type": "supergroup"}, "message_id": board["command_mid"]}
+                    bot = BookingBot(self.db, self.client, self.owner, self.username, clock=lambda: now)
+                    rendered[duration] = bot.now_pages(message, duration, query_minutes(duration))
+                try:
+                    self._sync(key, board["command_mid"], duration, json.loads(board["pages"]), rendered[duration])
+                    self.retry_at.pop(key, None)
+                except SendRejected as exc:
+                    if exc.code == 429:
+                        self.flood_until = datetime.now(MYT).timestamp() + max(1, exc.retry_after or 5)
+                        return
+                    if exc.code in (400, 403):
+                        with self.db._lock:
+                            self.db._db.execute("DELETE FROM live_now WHERE chat=? AND topic=?", key)
+                        self.retry_at.pop(key, None)
+                    else:
+                        self.retry_at[key] = timestamp + 10
+                except SendUncertain:
+                    self.retry_at[key] = timestamp + 10
+
+    def run(self, stopped):
+        wake = self.db.availability_changed
+        print("群内 Now 名单自动更新已启动", flush=True)
+        while not stopped.is_set():
+            wake.clear()
+            try:
+                self.refresh(datetime.now(MYT), stopped)
+            except Exception:
+                log.exception("群内 Now 名单刷新失败，将重试。")
+            now = datetime.now(MYT).timestamp()
+            deadlines = [60 - now % 60]
+            with self.lock:
+                deadlines.extend(t - now for t in (*self.retry_at.values(), self.flood_until) if t > now)
+            if not stopped.is_set():
+                wake.wait(max(0.2, min(deadlines)))
+
+
 class _MessageSender:
     """Route replies to their forum topic without changing the target work group."""
-    def __init__(self, client, message):
+    def __init__(self, client, message, boards):
+        self.message = message
+        self.boards = boards
         self.client = client
         self.chat = message["chat"]["id"]
         self.topic = message.get("message_thread_id") if message.get("is_topic_message") else None
+
+    def publish_now(self, duration, texts):
+        self.boards.publish(self.message, duration, texts)
 
     def send(self, chat_id, text, reply_to=None, *, preformatted=False, reply_markup=None):
         options = {}
@@ -4994,12 +5151,19 @@ class _PreparedBookingUpdate:
     """Replies and handler ownership for a Telegram update processed in order."""
     def __init__(self):
         self.consume = False
+        self.board = None
         self.replies = []
 
     def send(self, chat_id, text, **options):
         self.replies.append((chat_id, text, options))
 
+    def publish_now(self, duration, texts):
+        self.board = (duration, texts)
+
     def flush(self, sender):
+        if self.board is not None:
+            board, self.board = self.board, None
+            sender.publish_now(*board)
         replies, self.replies = self.replies, []
         for chat_id, text, options in replies:
             try:
@@ -5060,6 +5224,8 @@ def install(bot, owner_id=None):
         text = (data.get("text") or "").strip()
         if not text or data.get("from", {}).get("is_bot") and not data.get("sender_chat"):
             return False
+        if not edited and text == "更新" and _replied_now_board(data, username):
+            return True
         if text.lower() in ("cc", "取消"):
             return False  # The work observer handles replies; let the translator see the message.
         chat = data["chat"]
@@ -5112,8 +5278,10 @@ def install(bot, owner_id=None):
             target = db.get_route(text.split(None, 1)[0])
             return target is not None and target != chat["id"]
 
+    boards = _LiveNowBoards(db, client, owner, username)
+
     def handler_for(message):
-        return BookingBot(db, _MessageSender(client, message.json), owner, username,
+        return BookingBot(db, _MessageSender(client, message.json, boards), owner, username,
                           report_user_id=report_user_id)
 
     roster_content = ["text", "photo", "video", "animation", "document"]
@@ -5158,14 +5326,19 @@ def install(bot, owner_id=None):
 
             thread = threading.Thread(target=retry_alerts, name="booking-review-alerts", daemon=True)
 
+            live_thread = threading.Thread(target=boards.run, args=(stopped,), name="booking-now-boards", daemon=True)
+
             def stop_worker():
                 stopped.set()
+                db.availability_changed.set()
                 thread.join()
+                live_thread.join()
 
             with db._lock:
                 if db._closing:
                     raise RuntimeError("预约数据库已关闭。")
                 thread.start()
+                live_thread.start()
                 db._stop_review_worker = stop_worker
             try:
                 return polling(*args, **kwargs)
