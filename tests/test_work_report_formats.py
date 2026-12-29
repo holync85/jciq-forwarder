@@ -122,3 +122,18 @@ class WorkReportFormatsTest(unittest.TestCase):
         case, = self.db._db.execute("SELECT closed,automatic_outcome,hold_ends FROM work_order_reviews")
         self.assertEqual((case['closed'],case['automatic_outcome']), (1,'checkin_hold'))
         self.assertIsNotNone(case['hold_ends'])
+
+    def test_arrival_reply_links_early_visit_and_its_changed_price_checkout(self):
+        order = self.post('263', 10, '263 6.30pm 315', at(14))
+        self.post('263', 11, 'R Nami', at(17,47), reply_to_message=order,
+                  entities=[{'type':'text_mention','offset':2,'length':4,'user':fixture.WORKER}])
+        self.post('263', 12, 'W:1/315', at(17,59), sender=fixture.WORKER)
+        self.post('263', 13, 'F:1/325', at(18,17), sender=fixture.WORKER)
+        row, = self.db.upcoming('263', at(17))
+        self.assertEqual((row.start,row.end,row.amount), (at(17,59),at(18,17),'315'))
+        self.post('263', 14, 'W:2/360', at(18,25), sender=fixture.WORKER)
+        self.post('263', 15, 'F:2/330', at(18,44))
+        self.assertNotIn('263', self.db.available_codes(at(18,45),60))
+        self.post('263', 16, 'F:2/330', at(18,46), sender=fixture.WORKER)
+        self.assertIn('263', self.db.available_codes(at(18,46),60))
+        self.assertEqual(booking._historical_work_signal('Out 3/2/320'), ('out3/320',None))

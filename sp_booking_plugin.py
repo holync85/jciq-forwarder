@@ -545,6 +545,7 @@ def _historical_work_signal(text):
     body = re.sub(r"(?<=\d)\.3p(?=/|$)", "", body)
     # In3/2s/320 reports job 3, two sessions and RM320. Only hours set duration.
     body = re.sub(r"(?<=\d)\s*/\s*[1-9]\d?\s*s\s*/\s*(?=(?:rm\s*)?[1-9]\d{1,5}$)", "/", body)
+    body = re.sub(r"^(out\s*\d+)\s*/\s*[1-9]\s*/\s*(?=(?:rm\s*)?\d{2,6}$)", r"\1/", body)
     match = _HISTORY_PREFIX.fullmatch(body) or _HISTORY_POSTFIX.fullmatch(body)
     if not match:
         return None
@@ -1705,6 +1706,11 @@ class Ledger:
                 day TEXT NOT NULL, sender INTEGER NOT NULL, job TEXT NOT NULL, posted INTEGER NOT NULL,
                 booking_id INTEGER NOT NULL UNIQUE REFERENCES bookings(id), checkout_mid INTEGER,
                 PRIMARY KEY(chat,mid), UNIQUE(chat,topic,code,day,sender,job), UNIQUE(chat,checkout_mid)
+            );
+            CREATE TABLE IF NOT EXISTS ordinary_arrivals (
+                chat INTEGER NOT NULL, topic INTEGER NOT NULL, mid INTEGER NOT NULL, posted INTEGER NOT NULL,
+                worker INTEGER NOT NULL, booking_id INTEGER NOT NULL REFERENCES bookings(id),
+                PRIMARY KEY(chat,mid)
             );
             CREATE TABLE IF NOT EXISTS cc_trials (
                 chat INTEGER NOT NULL, mid INTEGER NOT NULL, posted INTEGER NOT NULL, code TEXT NOT NULL,
@@ -2961,7 +2967,7 @@ class Ledger:
                     AND NOT EXISTS (SELECT 1 FROM work_ovn_receipts p JOIN bookings b ON b.id=p.booking_id
                         WHERE p.chat=r.chat AND p.message_id=r.message_id AND b.code=r.group_code AND b.target_chat=r.chat)
                     AND (? IS NULL OR r.message_id=?) AND (? IS NULL OR v.job=?)
-                    AND (? IS NULL OR v.amount IS NULL OR v.amount=?) LIMIT 2""",
+                    AND (v.job IS NOT NULL OR ? IS NULL OR v.amount IS NULL OR v.amount=?) LIMIT 2""",
                     (chat,code,day,sender,topic,mid,posted,stamp,reference,reference,job,job,price,price)).fetchall()
                 # A later confirmed visit for this sender and job supersedes an
                 # older mismatched signal when interpreting an unquoted checkout.
@@ -2976,8 +2982,6 @@ class Ledger:
                     return True
                 if (not visit or visit["checkout_mid"] or stamp <= visit["posted"] // 60 * 60
                         or mid <= visit["mid"] or reference is not None and reference != visit["mid"]):
-                    return False
-                if departed and departed["amount"] and self.get(visit["booking_id"]).amount != departed["amount"]:
                     return False
                 db.execute("UPDATE bookings SET ends=? WHERE id=? AND state='sent' AND starts<?",
                            (stamp,visit["booking_id"],stamp))
@@ -3018,6 +3022,16 @@ class Ledger:
                     AND NOT EXISTS(SELECT 1 FROM work_extensions e WHERE e.chat=b.source_chat AND e.message_id=b.source_message)
                     LIMIT 2""", (code,chat,amount,bare_in and amount is None,stamp if requests and not minutes else stamp+900,stamp)).fetchall()
             quoted_mid = None
+            if not matches and not requests and not reference and arrived and amount:
+                matches = db.execute(f"""SELECT DISTINCT b.* FROM ordinary_arrivals a
+                    JOIN bookings b ON b.id=a.booking_id WHERE a.chat=? AND a.topic=? AND a.worker=?
+                    AND a.mid<? AND a.posted BETWEEN ? AND ? AND b.target_chat=a.chat AND b.code=?
+                    AND b.amount=? AND b.starts BETWEEN ? AND ? AND b.state='sent'
+                    AND NOT {IS_OVERNIGHT_BOOKING}
+                    AND NOT EXISTS(SELECT 1 FROM ordinary_visits v WHERE v.booking_id=b.id) LIMIT 2""",
+                    (chat,topic,sender,mid,posted-3600,posted,code,amount,stamp,stamp+3600)).fetchall()
+                if len(matches) == 1:
+                    minutes = (matches[0]["ends"]-matches[0]["starts"])//60
             if not matches and not requests and reference and not choices and 0 < reference < mid:
                 # A native check-in replying to a missed original can recover it
                 # atomically, using the same parser and arrival window as a known order.
@@ -3785,6 +3799,22 @@ class Ledger:
     def _routed_work_reply(self, rows, chat):
         if len(rows) == 1 and rows[0]["target_chat"] == chat and self.get_route(rows[0]["code"]) == chat:
             return rows[0]
+
+    def note_ordinary_arrival(self, message, target):
+        """Keep the exact booking and worker from a desk's native arrival reply."""
+        chat = message["chat"]["id"]
+        topic = source_topic(message) or 0
+        mid, ref = message["message_id"], target.get("message_id", 0)
+        mentions = [e.get("user", {}).get("id") for e in message.get("entities", ())
+                    if e.get("type") == "text_mention"]
+        if (len(mentions) != 1 or type(mentions[0]) is not int or mentions[0] <= 0
+                or not 0 < ref < mid or (source_topic(target) or 0) != topic):
+            return
+        with self._write() as db:
+            row = self._routed_work_reply(self._work_reply_candidates(db, chat, ref, include_retimes=True), chat)
+            if row and row["state"] == "sent" and not row["overnight"]:
+                db.execute("INSERT OR IGNORE INTO ordinary_arrivals VALUES(?,?,?,?,?,?)",
+                           (chat, topic, mid, message["date"], mentions[0], row["id"]))
 
     def reschedule_work_reply(self, chat, mid, original_mid, clock_time, posted):
         """Move the original appointment and its active co-booked workers in one transaction."""
@@ -5340,6 +5370,8 @@ class BookingBot:
                 and not edited and not message.get("edit_date") and _direct_worker_author(message, allow_quote=True)
                 and not target.get("is_automatic_forward") and not any(k.startswith("forward_") for k in target)
                 and self.db.is_destination(chat)):
+            if re.fullmatch(r"r\s+[^?？\n]{1,64}", text, _FLAGS):
+                self.db.note_ordinary_arrival(message, target)
             clock = _retime_clock(message)
             if clock is not None:
                 result = self.db.reschedule_work_reply(chat, mid, target.get("message_id"), clock, message["date"])
