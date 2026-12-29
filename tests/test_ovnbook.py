@@ -58,9 +58,15 @@ class TestOvernightBook(unittest.TestCase):
             bid = reserved.booking.id
             self.db.claim(bid)
             self.db.mark_sent(bid, 90+bid)
+            self.confirm_checkin(bid)
             self.db._db.execute('INSERT INTO ovn_order_members VALUES (?,?)', (bid, header[0]))
             result.append(bid)
         return result
+
+    def confirm_checkin(self, bid):
+        row = self.db.get(bid)
+        self.db._db.execute("INSERT INTO booking_attendance VALUES(?,?,?,?)",
+                            (bid, ROOM, 200+bid, int(row.start.timestamp())))
 
     def test_pair_is_one_order_and_amount_once_even_with_an_explicit_tag(self):
         first, second = self.grouped_order()
@@ -170,6 +176,7 @@ class TestOvernightBook(unittest.TestCase):
         self.assertEqual([r.codes for r in result], [('B1',), ('A1',)])
         self.assertEqual([r.total for r in result], [Decimal('190'), Decimal('125.50')])
         self.assertEqual([r.origin for r in result], ['Night 🐼 desk', 'Night 🐼 desk'])
+        self.confirm_checkin(self.db.lookup(DESK,21).id)
         self.assertTrue(self.private(VIEWER))
         text = self.wire.call_args.args[1]['text']
         self.assertIn('Night 🐼 desk', text)
@@ -182,7 +189,7 @@ class TestOvernightBook(unittest.TestCase):
         evening = CLOCK.replace(hour=21, minute=10) - timedelta(days=1)
         midnight = CLOCK.replace(hour=0, minute=0)
         for mid, code, start, minutes in [(30, 'A1', evening, 170), (31, 'B1', midnight, 720)]:
-            self.db.reserve(DESK, mid, code, start, minutes, '10', overnight=True)
+            self.confirm_checkin(self.db.reserve(DESK, mid, code, start, minutes, '10', overnight=True).booking.id)
         self.assertTrue(self.private(VIEWER))
         report = self.wire.call_args.args[1]
         intervals = ['9.10pm–次日 12am', '次日 12am–12pm']

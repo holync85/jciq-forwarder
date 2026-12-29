@@ -29,6 +29,44 @@ class LiveNowTest(unittest.TestCase):
         return [(payload['message_id'], payload['text']) for method, payload in
                 (call.args for call in self.wire.call_args_list) if method == 'editMessageText']
 
+    def test_midnight_no_show_releases_at_deadline_and_survives_restart(self):
+        self.post('275', 40, '275 1am 315', at(23,48))
+        item, = self.db.upcoming('275',at(23))
+        self.boards.refresh(at(25,14,59))
+        self.assertEqual(self.db.get(item.id).state,'sent')
+        self.boards.refresh(at(25,15))
+        self.assertEqual(self.db.get(item.id).state,'cancelled')
+        reopened = booking.Ledger(os.environ['BOOKING_DB'])
+        self.addCleanup(reopened.close)
+        self.assertEqual(reopened.release_no_shows(at(25,31)),0)
+        row, = reopened._db.execute("SELECT booking_id,deadline FROM no_show_releases")
+        self.assertEqual(tuple(row),(item.id,int(at(25,15).timestamp())))
+        self.assertIn('275',reopened.available_codes(at(25,31),60))
+
+    def test_retime_restarts_grace_and_checkin_ends_it(self):
+        order = self.post('275', 30, '275 1pm 315', at(12))
+        self.post('275',31,'Change 2pm',at(13,12),reply_to_message=order)
+        item, = self.db.upcoming('275',at(12))
+        self.assertEqual(self.db.release_no_shows(at(14,14)),0)
+        self.post('275',32,'W:3/315',at(14,14),sender=fixture.WORKER)
+        self.assertEqual(self.db.release_no_shows(at(14,40)),0)
+        self.assertEqual(self.db.get(item.id).end,at(15,14))
+
+    def test_itemized_receipt_confirms_only_its_overnight_order(self):
+        self.db.add_source(fixture.fixture.DESK)
+        text = '9pm - 12hrs4s\n263 - 1050\n283 - 1050\nDrivefee - 80\nTotal - 2180\nNorth Tower'
+        self.bot.observe_work_order(dict(chat=dict(id=fixture.fixture.DESK,type='supergroup',title='Test desk'),
+                                         message_id=10,date=int(at(16).timestamp()),text=text,
+                                         **{'from':fixture.SOURCE}))
+        self.post('263',11,text,at(16))
+        self.post('275',12,'275 9pm 250',at(17))
+        day = fixture.fixture.DAY
+        receipt = f'{day.day}/{day.month}\n283 263 in\n1050+1050+80\nBank 2180'
+        self.post('263',21,receipt,at(21,9))
+        self.assertEqual(self.db.release_no_shows(at(21,15)),1)
+        current, = self.db.overnight_orders(day)
+        self.assertCountEqual(current.codes,['263','283'])
+
     def test_latest_original_in_each_topic_updates_on_checkin_checkout_and_restart(self):
         self.query('/now', 10, 101)
         self.query('/now', 11, 102)

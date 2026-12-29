@@ -1096,6 +1096,7 @@ _LEDGER_MYT = timezone(timedelta(hours=8))
 OCCUPIED = "('held', 'sending', 'sent', 'uncertain')"
 OVERLAPS_BOOKING = f"state IN {OCCUPIED} AND starts < ? AND ends > ?"
 OVERNIGHT_LEAD_SECONDS = 15 * 60
+CHECKIN_GRACE_SECONDS = 15 * 60
 IS_OVERNIGHT_BOOKING = """(
     EXISTS (SELECT 1 FROM ovn_booking_tags t WHERE t.booking_id=b.id)
     OR EXISTS (SELECT 1 FROM ovn_order_members m WHERE m.booking_id=b.id)
@@ -1740,6 +1741,17 @@ class Ledger:
                 chat INTEGER NOT NULL, topic INTEGER NOT NULL, mid INTEGER NOT NULL, posted INTEGER NOT NULL,
                 worker INTEGER NOT NULL, booking_id INTEGER NOT NULL REFERENCES bookings(id),
                 PRIMARY KEY(chat,mid)
+            );
+            CREATE TABLE IF NOT EXISTS booking_attendance (
+                booking_id INTEGER PRIMARY KEY REFERENCES bookings(id), chat INTEGER NOT NULL,
+                mid INTEGER NOT NULL, posted INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS no_show_releases (
+                booking_id INTEGER PRIMARY KEY REFERENCES bookings(id), deadline INTEGER NOT NULL,
+                released_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS no_show_policy (
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1), enabled_at INTEGER NOT NULL
             );
             CREATE TABLE IF NOT EXISTS cc_trials (
                 chat INTEGER NOT NULL, mid INTEGER NOT NULL, posted INTEGER NOT NULL, code TEXT NOT NULL,
@@ -3037,8 +3049,6 @@ class Ledger:
                 return False
             if requests:
                 amount = requests[0]["amount"]
-            elif not bare_in and not amount and reference is None:
-                return False
             minutes = message.get("_work_minutes") or (requests[0]["minutes"] if requests else None)
             if reference is not None and not requests:
                 choices = self._work_reply_candidates(db,chat,reference)
@@ -3051,20 +3061,21 @@ class Ledger:
                     AND b.state='sent' AND (b.amount=? OR ?) AND b.starts<=? AND b.ends>? AND NOT {IS_OVERNIGHT_BOOKING}
                     AND NOT EXISTS(SELECT 1 FROM work_outcalls o WHERE o.booking_id=b.id)
                     AND NOT EXISTS(SELECT 1 FROM work_extensions e WHERE e.chat=b.source_chat AND e.message_id=b.source_message)
-                    LIMIT 2""", (code,chat,amount,bare_in and amount is None,stamp if requests and not minutes else stamp+900,stamp)).fetchall()
+                    LIMIT 2""", (code,chat,amount,amount is None,stamp if requests and not minutes else stamp+900,stamp)).fetchall()
             quoted_mid = None
-            if not matches and not requests and arrived and amount:
+            if not matches and not requests and (arrived or bare_in):
                 # A single-worker outcall may report the total collected,
                 # including transport, while the member booking stores base pay.
-                matches = db.execute("""SELECT b.* FROM bookings b JOIN ovn_order_members m ON m.booking_id=b.id
-                    JOIN ovn_orders o ON o.order_key=m.order_key WHERE b.target_chat=? AND b.code=?
+                matches = db.execute(f"""SELECT b.* FROM bookings b LEFT JOIN ovn_order_members m ON m.booking_id=b.id
+                    LEFT JOIN ovn_orders o ON o.order_key=m.order_key WHERE b.target_chat=? AND b.code=?
+                    AND {IS_OVERNIGHT_BOOKING}
                     AND b.state='sent' AND b.starts BETWEEN ? AND ? AND b.ends>?
-                    AND (b.amount=? OR (o.total_rm=CAST(? AS INTEGER) AND NOT EXISTS
+                    AND (? IS NULL OR b.amount=? OR (o.total_rm=CAST(? AS INTEGER) AND NOT EXISTS
                         (SELECT 1 FROM ovn_order_members x WHERE x.order_key=m.order_key AND x.booking_id!=b.id)))
-                    AND EXISTS (SELECT 1 FROM work_ovn_receipts w WHERE w.chat=? AND w.booking_id=b.id
-                        AND (? IS NULL OR w.message_id=?))
+                    AND (? IS NULL OR EXISTS (SELECT 1 FROM work_ovn_receipts w WHERE w.chat=? AND w.booking_id=b.id
+                        AND w.message_id=?))
                     AND NOT EXISTS(SELECT 1 FROM ordinary_visits v WHERE v.booking_id=b.id) LIMIT 2""",
-                    (chat,code,stamp-3600,stamp+900,stamp,amount,amount,chat,reference,reference)).fetchall()
+                    (chat,code,stamp-3600,stamp+900,stamp,amount,amount,amount,reference,chat,reference)).fetchall()
                 if len(matches)==1:
                     minutes = (matches[0]["ends"]-matches[0]["starts"])//60
             if not matches and not requests and not reference and arrived and amount:
@@ -4059,6 +4070,66 @@ class Ledger:
                 (booking_id,),
             ).rowcount == 1
 
+    def release_no_shows(self, now):
+        """Expire an active reservation against its current start in the same transaction as the audit."""
+        stamp = _timestamp(now)
+        with self._write() as db:
+            db.execute("INSERT OR IGNORE INTO no_show_policy VALUES(1,?)", (stamp,))
+            rows = db.execute(f"""SELECT b.id,b.starts FROM bookings b
+                WHERE b.state IN {OCCUPIED} AND b.starts<=?
+                  AND b.ends>(SELECT enabled_at FROM no_show_policy WHERE singleton=1)
+                  AND NOT EXISTS (SELECT 1 FROM ordinary_visits v WHERE v.booking_id=b.id)
+                  AND NOT EXISTS (SELECT 1 FROM booking_attendance a WHERE a.booking_id=b.id)
+                  AND NOT EXISTS (SELECT 1 FROM work_outcalls o WHERE o.booking_id=b.id)
+                  AND NOT EXISTS (SELECT 1 FROM work_extensions e WHERE e.chat=b.source_chat
+                                  AND e.message_id=b.source_message AND e.status='started')
+                """, (stamp-CHECKIN_GRACE_SECONDS,)).fetchall()
+            for row in rows:
+                db.execute("INSERT INTO no_show_releases VALUES(?,?,?)",
+                           (row["id"],row["starts"]+CHECKIN_GRACE_SECONDS,stamp))
+                db.execute("UPDATE bookings SET state='cancelled' WHERE id=?", (row["id"],))
+            return len(rows)
+
+    def record_group_checkin(self, message, text):
+        """An itemized cash/bank IN receipt can confirm several members of one overnight."""
+        if len(text)>500 or not _direct_worker_author(message) or message.get("edit_date"):
+            return
+        lines = [s.strip() for s in text.splitlines() if s.strip()]
+        if len(lines)!=4 or not _FIELD_DATE.fullmatch(lines[0]):
+            return
+        codes = re.fullmatch(r"((?:[\w-]+[ +/]+)*[\w-]+)\s+in",lines[1],_FLAGS)
+        paid = re.fullmatch(r"(?:cash|bank|transfer|duitnow|tng|gx)\s+(?:RM\s*)?([\d,]+)\s*[✅✔️]*",lines[3],_FLAGS)
+        if not codes or not paid or not re.fullmatch(r"\d+(?:\s*\+\s*\d+)+",lines[2]):
+            return
+        members = re.split(r"[ +/]+",codes[1].upper())
+        parts = [int(i) for i in lines[2].split("+")]
+        if len(set(members))!=len(members) or len(parts)!=len(members)+1 or sum(parts)!=int(paid[1].replace(",","") or 0):
+            return
+        stamp,chat = message["date"],message["chat"]["id"]
+        day = duty_day(datetime.fromtimestamp(stamp,MYT))
+        date_fields = _FIELD_DATE.fullmatch(lines[0])
+        d,m,y = date_fields.groups()
+        if (int(d),int(m))!=(day.day,day.month) or y and int(y) not in (day.year,day.year%100):
+            return
+        with self._write() as db:
+            local = self.work_codes(chat)
+            if len(local)!=1 or local[0] not in members:
+                return
+            rows = db.execute("""SELECT b.id,b.code,b.amount,b.state,o.order_key FROM ovn_orders o
+                JOIN ovn_order_members m USING(order_key) JOIN bookings b ON b.id=m.booking_id
+                WHERE o.duty_day=? AND o.total_rm=? AND o.supplement_rm=? AND EXISTS
+                  (SELECT 1 FROM ovn_order_members x JOIN bookings z ON z.id=x.booking_id
+                   WHERE x.order_key=o.order_key AND z.target_chat=? AND z.starts BETWEEN ? AND ?)""",
+                (day.isoformat(),sum(parts),parts[-1],chat,stamp-3600,stamp+3600)).fetchall()
+            wanted = dict(zip(members, map(str,parts[:-1])))
+            orders = {}
+            for row in rows:
+                orders.setdefault(row["order_key"], []).append(row)
+            matches = [group for group in orders.values() if {r["code"]:r["amount"] for r in group}==wanted]
+            if len(matches)==1:
+                db.executemany("INSERT OR IGNORE INTO booking_attendance VALUES(?,?,?,?)",
+                               [(r["id"],chat,message["message_id"],stamp) for r in matches[0] if r["state"]=="sent"])
+
 
 # Small synchronous Telegram Bot API client. Never retries sendMessage implicitly.
 
@@ -4488,6 +4559,8 @@ class BookingBot:
         private = message["chat"]["type"] == "private"
         sender = message.get("from", {}).get("id")
         owner = bool(self.owner and self.owner == sender and not message.get("sender_chat"))
+        if command in {"/now","/ovn","/times","/list","/ovnbook"} and self.owner:
+            self.db.release_no_shows(self.now())
         if command == "/cctest" and can_view_overnight_orders(message, self.owner, self.report_user_id):
             self.reply(message,self.db.cc_trial_report(duty_day(self.now())))
             return
@@ -5375,6 +5448,8 @@ class BookingBot:
         return fields and _BODY.fullmatch(fields["body"])
 
     def _apply_work_order(self, message, *, edited):
+        if not edited and message.get("date"):
+            self.db.record_group_checkin(message, message.get("text") or message.get("caption") or "")
         self.observe_joint_outcall(message, edited=edited)
         self.observe_sp_overnight(message, edited=edited)
         chat, mid = message["chat"]["id"], message["message_id"]
@@ -5812,6 +5887,7 @@ class _LiveAvailabilityBoards:
             self._deliver(key,command,duration,pages,private,index,body)
 
     def refresh(self, now, stopped=None):
+        self.db.release_no_shows(now)
         timestamp = now.timestamp()
         if timestamp < self.flood_until:
             return
@@ -6113,6 +6189,8 @@ def install(bot, owner_id=None):
                 data = message.json
                 prepared = _PreparedBookingUpdate()
                 try:
+                    if not edited and group(data) and data.get("date"):
+                        db.release_no_shows(datetime.fromtimestamp(data["date"], MYT))
                     read_cmd = (data.get("text") or "").lower().split("@", 1)[0].split()
                     query_clock = None
                     if read_cmd and read_cmd[0] in ("/now", "/ovn", "/times", "/ovnbook", "/list", "/review", "/cctest"):
