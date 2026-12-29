@@ -9,6 +9,7 @@ import re
 import sqlite3
 import sys
 import threading
+import unicodedata
 from bisect import bisect_right
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -471,15 +472,53 @@ def _numbered_checkin(text):
     return _NUMBERED_IN.fullmatch(body)
 
 
+def _checkin_text(text):
+    if not text or len(text) > 100 or len(text.splitlines()) != 1:
+        return ""
+    text = unicodedata.normalize("NFKC", text).casefold().strip()
+    return " ".join(text.rstrip("!.。✅✔️ ").split())
+
+
+_START_PHRASE = re.compile(
+    r"(?:(?:already )?started(?: now| already)?|start(?: now)?|in|w|checked[ -]?in|check[ -]in"
+    r"|(?:the )?(?:job|session)(?: has)?(?: already)? started"
+    r"|(?:i'm|i am|i’m) with (?:the )?(?:customer|client)(?: now)?"
+    r"|(?:the )?(?:customer|client|guest)(?: is| already)? (?:in|checked in)"
+    r"|(?:已经|已經|已)?(?:开始了|開始了|开单了|開單了|签到|簽到)"
+    r"|(?:客人|顾客|顧客)(?:已经|已經|已)?(?:进房了|進房了)"
+    r"|(?:sesi )?(?:dah|sudah) (?:mula|start)"
+    r"|เริ่มแล้ว(?:ค่ะ|ครับ|นะคะ)?|ลูกค้าเข้าห้องแล้ว(?:ค่ะ|ครับ)?"
+    r"|đã bắt đầu|khách đã vào phòng)"
+)
+
+
 def _canonical_work_checkin(text):
-    """Recognize a complete worker signal, including job/price and payment tags."""
-    match = re.fullmatch(r"(?:in|start|w)([ \t0-9./#a-z]*)", text, _FLAGS)
+    """Map an affirmative whole message to the existing booking grammar."""
+    match = _START_PHRASE.match(_checkin_text(text))
     if not match:
         return None
-    body = re.sub(r"[ \t]+#?(?:bank|cash|b|trf|transfer)$", "", "in" + match[1], flags=_FLAGS)
+    suffix = match.string[match.end():]
+    body = re.sub(r"[ \t]+#?(?:bank|cash|b|trf|transfer)$", "", "in" + suffix, flags=_FLAGS)
     if body == "in" or _NUMBERED_IN.fullmatch(body) or _REVIEW_CHECKIN.fullmatch(body):
         return body
     return None
+
+
+def _personal_checkin(text):
+    """Split a short personal expression from an optional job/price pair."""
+    body = _checkin_text(text)
+    if not body or _canonical_work_checkin(body):
+        return None
+    priced = re.search(r"\s*([1-9]\d?(?:\.\d{1,2})?)\s*/\s*(?:rm\s*)?([1-9]\d{0,5})$", body)
+    phrase = body[:priced.start()].strip() if priced else body
+    if not 1 <= len(phrase) <= 24 or len(phrase.split()) > 3 or not all(
+            ch == " " or unicodedata.category(ch)[0] in "LM" for ch in phrase):
+        return None
+    if re.search(r"\b(?:no|not|never|wait\w*|later|out|off|cancel\w*|cc|done|stop|finish\w*|"
+                 r"ok(?:ay)?|cash|bank|paid|tips?|transfer|book\w*|mirror|extend|room|work|when|will|can|belum|tunggu)\b"
+                 r"|还没|還沒|没有|沒有|未|不|等|吗|嗎|取消|结束|結束|放工|下班|ยังไม่|รอ|ยกเลิก|chưa", phrase):
+        return None
+    return phrase, f"in{priced[1]}/{priced[2]}" if priced else "in"
 
 
 def _can_record_work_reply(message, owner):
@@ -1133,6 +1172,16 @@ class Ledger:
             CREATE TABLE IF NOT EXISTS routes (
                 code TEXT PRIMARY KEY, target INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS worker_checkin_aliases (
+                chat INTEGER NOT NULL, code TEXT NOT NULL, sender INTEGER NOT NULL, phrase TEXT NOT NULL,
+                learned_mid INTEGER NOT NULL, bare_ok INTEGER NOT NULL, PRIMARY KEY(chat,code,sender,phrase)
+            );
+            CREATE TABLE IF NOT EXISTS worker_checkin_prompts (
+                chat INTEGER NOT NULL, mid INTEGER NOT NULL, code TEXT NOT NULL, topic INTEGER NOT NULL,
+                sender INTEGER NOT NULL, phrase TEXT NOT NULL, signal TEXT NOT NULL, posted INTEGER NOT NULL,
+                original_ref INTEGER, checked_out INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(chat,mid)
+            );
+            CREATE INDEX IF NOT EXISTS checkin_prompts_time ON worker_checkin_prompts(posted);
             CREATE TABLE IF NOT EXISTS work_order_reviews (
                 id INTEGER PRIMARY KEY, chat INTEGER NOT NULL, message_id INTEGER NOT NULL,
                 day TEXT NOT NULL, posted INTEGER NOT NULL, group_code TEXT NOT NULL,
@@ -1568,6 +1617,60 @@ class Ledger:
         with self._lock:
             return [row["code"] for row in self._db.execute(
                 "SELECT code FROM routes WHERE target=? ORDER BY code", (chat_id,))]
+
+    def checkin_alias_known(self, chat, code, sender, phrase, signal, mid):
+        with self._lock:
+            return self._db.execute("""SELECT 1 FROM worker_checkin_aliases
+                WHERE chat=? AND code=? AND sender=? AND phrase=? AND learned_mid<? AND (bare_ok OR ?!='in')""",
+                (chat,code,sender,phrase,mid,signal)).fetchone() is not None
+
+    def note_possible_checkin(self, message, code, phrase, signal):
+        chat, mid, posted = message["chat"]["id"], message["message_id"], message["date"]
+        sender, topic = message["from"]["id"], source_topic(message) or 0
+        reply = message.get("reply_to_message") or {}
+        ref = reply.get("message_id") if reply.get("chat", {}).get("id") == chat and (source_topic(reply) or 0) == topic else None
+        with self._write() as db:
+            # A price-shaped report, a native reply to an active reservation, or an
+            # imminent ordinary booking gives a short unknown word booking context.
+            if signal == "in":
+                if ref:
+                    if not any(r["state"] == "sent" and r["code"] == code and r["ends"] > posted
+                               for r in self._work_reply_candidates(db, chat, ref)):
+                        return False
+                elif not db.execute("""SELECT 1 FROM bookings b WHERE b.target_chat=? AND b.code=?
+                        AND b.state='sent' AND b.starts BETWEEN ? AND ? AND b.ends>?
+                        AND NOT EXISTS (SELECT 1 FROM ordinary_visits v WHERE v.booking_id=b.id) LIMIT 1""",
+                        (chat,code,posted-900,posted+900,posted)).fetchone():
+                    return False
+            db.execute("DELETE FROM worker_checkin_prompts WHERE posted<?", (posted-30*86400,))
+            recent = db.execute("""SELECT 1 FROM worker_checkin_prompts WHERE chat=? AND code=? AND sender=?
+                AND phrase=? AND posted BETWEEN ? AND ? LIMIT 1""", (chat,code,sender,phrase,posted-600,posted)).fetchone()
+            added = db.execute("""INSERT OR IGNORE INTO worker_checkin_prompts
+                (chat,mid,code,topic,sender,phrase,signal,posted,original_ref) VALUES(?,?,?,?,?,?,?,?,?)""",
+                (chat,mid,code,topic,sender,phrase,signal,posted,ref)).rowcount
+            return bool(added and not recent)
+
+    def verify_personal_checkin(self, message, original, code, phrase, signal, *, checkout=False, explicit=False):
+        chat, sender = message["chat"]["id"], message["from"]["id"]
+        mid, posted = original["message_id"], original["date"]
+        with self._write() as db:
+            prompt = db.execute("""SELECT * FROM worker_checkin_prompts WHERE chat=? AND mid=? AND code=?
+                AND sender=? AND topic=? AND phrase=? AND signal=? AND posted=?""",
+                (chat,mid,code,sender,source_topic(message) or 0,phrase,signal,posted)).fetchone()
+            if not prompt and not explicit:
+                return None
+            if checkout:
+                db.execute("UPDATE worker_checkin_prompts SET checked_out=1 WHERE chat=? AND mid=?", (chat,mid))
+                corroborated = db.execute("""SELECT 1 FROM worker_checkin_prompts WHERE chat=? AND code=? AND sender=?
+                    AND phrase=? AND checked_out=1 AND posted BETWEEN ? AND ?
+                    GROUP BY chat HAVING COUNT(DISTINCT signal)>=2 OR COUNT(DISTINCT date(posted,'unixepoch','+5 hours'))>=2""", (chat,code,sender,phrase,posted-30*86400,posted)).fetchone()
+                if not corroborated:
+                    return None
+            db.execute("""INSERT INTO worker_checkin_aliases(chat,code,sender,phrase,learned_mid,bare_ok)
+                VALUES(?,?,?,?,?,?) ON CONFLICT(chat,code,sender,phrase) DO UPDATE
+                SET bare_ok=MAX(bare_ok,excluded.bare_ok)""",
+                (chat,code,sender,phrase,message["message_id"],not checkout))
+            return {"reference": prompt["original_ref"] if prompt else None}
 
     def flag_order_review(self, chat, mid, posted, group_code, foreign_code, *, topic=None):
         return self._record_order_review(chat, mid, posted, group_code, foreign_code, "wrong_room", topic)
@@ -4403,22 +4506,75 @@ class BookingBot:
         hold_hour = reason == "checkin" and _canonical_work_checkin(text) is not None
         self.db.flag_unbooked_review(chat, mid, posted, codes[0], reason, topic=topic, hold_hour=hold_hour)
 
+    def personal_checkin_feedback(self, message, text, code):
+        """Learn only from the same person's native reply to their own prior signal."""
+        reply = message.get("reply_to_message") or {}
+        explicit = text.casefold() in {"是签到", "是簽到", "confirm in"}
+        checkout = _NUMBERED_OUT.fullmatch(text)
+        if not (explicit or checkout or text.casefold() == "in"):
+            return False
+        if (not _direct_worker_author(reply) or reply["from"]["id"] != message["from"]["id"]
+                or reply.get("chat", {}).get("id") != message["chat"]["id"] or source_topic(reply) != source_topic(message)
+                or message.get("quote") or reply.get("edit_date") or not 0 < reply.get("message_id", 0) < message["message_id"]):
+            return False
+        age = message["date"] - reply.get("date", 0)
+        if not 0 <= age <= (86400 if checkout else 900):
+            return False
+        candidate = _personal_checkin(reply.get("text") or (reply.get("caption") if reply.get("photo") else "") or "")
+        if candidate is None:
+            return False
+        phrase, signal = candidate
+        if checkout:
+            matched = _NUMBERED_IN.fullmatch(signal)
+            if not (matched and matched["amount"] and checkout["amount"] == matched["amount"] and checkout["job"] == matched["job"]):
+                return False
+        verified = self.db.verify_personal_checkin(message, reply, code, phrase, signal,
+                                                  checkout=bool(checkout), explicit=explicit)
+        if verified is None or checkout:
+            return False
+        # Telegram omits nested replies. Restore the original order's message ID
+        # from the prompt so an explicit confirmation uses that booking and clock.
+        source = {**reply, "text": signal}
+        if verified["reference"] and not source.get("reply_to_message"):
+            anchor = {"chat": reply["chat"], "message_id": verified["reference"]}
+            if reply.get("is_topic_message"):
+                anchor.update(is_topic_message=True, message_thread_id=reply["message_thread_id"])
+            source["reply_to_message"] = anchor
+        if not self._apply_work_order(source, edited=False):
+            self.review_unhandled_work_signal(source)
+        self.reply(message, f"已记住你在本群的「{phrase}」。本次按原消息时间签到。")
+        return True
+
     def observe_work_order(self, message, *, edited=False):
         if not self.owner or not group(message):
             return False
         body = (message.get("text") or (message.get("caption") if message.get("photo") else "") or "").strip()
         signal = _canonical_work_checkin(body)
-        if signal is not None:
+        personal = _personal_checkin(body) if signal is None else None
+        feedback = message.get("reply_to_message") and (
+            body.casefold() in {"in", "是签到", "是簽到", "confirm in"} or _NUMBERED_OUT.fullmatch(body))
+        code = None
+        if signal is not None or personal or feedback:
             chat = message["chat"]["id"]
-            if (edited or message.get("edit_date") or not message.get("date")
-                    or not _direct_worker_author(message, allow_quote=True) or len(self.db.work_codes(chat)) != 1 or self.db.is_ovn_source(chat, source_topic(message))
-                    or self.db.is_roster_feed(chat)):
+            codes = self.db.work_codes(chat)
+            if (not edited and not message.get("edit_date") and message.get("date")
+                    and _direct_worker_author(message, allow_quote=True) and len(codes) == 1
+                    and not self.db.is_ovn_source(chat, source_topic(message)) and not self.db.is_roster_feed(chat)):
+                code = codes[0]
+                if feedback and self.personal_checkin_feedback(message, body, code):
+                    return True
+                if personal and self.db.checkin_alias_known(chat, code, message["from"]["id"], *personal, message["message_id"]):
+                    signal = personal[1]
+            elif signal is not None:
                 return False
-            # Keep the original Telegram message (and its reply anchor) intact for other handlers.
+        if signal is not None:
             message = {**message, "text": signal}
         observed = self._apply_work_order(message, edited=edited)
         if not observed and not edited and not message.get("edit_date"):
             self.review_unhandled_work_signal(message)
+            if code and personal and signal is None and self.db.note_possible_checkin(message, code, *personal):
+                self.reply(message, f"「{personal[0]}」是签到吗？如果是，请回复你自己的原消息发 in。"
+                                    "本次从原消息时间算。Check-in? Reply to your own original message with in.")
         return observed
 
     def _apply_work_order(self, message, *, edited):
