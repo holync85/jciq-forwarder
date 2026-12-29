@@ -1235,9 +1235,10 @@ class Ledger:
         )
         self._db.row_factory = sqlite3.Row
         self._db.executescript("""
-            CREATE TABLE IF NOT EXISTS live_now (
+            CREATE TABLE IF NOT EXISTS live_availability (
                 chat INTEGER NOT NULL, topic INTEGER NOT NULL, command_mid INTEGER NOT NULL,
-                duration TEXT NOT NULL, pages TEXT NOT NULL, PRIMARY KEY(chat,topic)
+                kind TEXT NOT NULL, duration TEXT NOT NULL, pages TEXT NOT NULL,
+                private INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(chat,topic,kind)
             );
             CREATE TABLE IF NOT EXISTS sources (chat INTEGER PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS source_topics (
@@ -1474,6 +1475,10 @@ class Ledger:
         """)
         # Existing databases predate tracking edits that change a roster's date.
         with self._write() as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='live_now'").fetchone():
+                db.execute("""INSERT OR IGNORE INTO live_availability(chat,topic,command_mid,kind,duration,pages)
+                              SELECT chat,topic,command_mid,'now',duration,pages FROM live_now""")
+                db.execute("DROP TABLE live_now")
             columns = {row["name"] for row in db.execute("PRAGMA table_info(mirror_offers)")}
             if "close_reason" not in columns:
                 db.execute("ALTER TABLE mirror_offers ADD COLUMN close_reason TEXT")
@@ -3868,8 +3873,9 @@ class BookingBot:
         text = (message.get("text") or "").strip()
         if not text or message.get("from", {}).get("is_bot") and not message.get("sender_chat"):
             return
-        if text == "更新" and _replied_now_board(message, self.username):
-            self.show_now(message, "")
+        if text == "更新" and (group(message) or can_view_overnight_orders(message, self.owner, self.report_user_id)):
+            if kind := _replied_board_kind(message, self.username):
+                self.show_board(message, kind)
         elif text.startswith("/"):
             self.command(message, text)
         elif self.owner and group(message) and self.db.is_source(message["chat"]["id"], source_topic(message)):
@@ -4093,16 +4099,26 @@ class BookingBot:
         except OrderError as error:
             self.reply(message, str(error))
             return
-        if group(message) and hasattr(self.tg, "publish_now"):
-            self.tg.publish_now(duration, self.now_pages(message, duration, minutes))
-            return
-        self.render_now(message, duration, minutes)
+        self.show_board(message, "now", duration, minutes)
 
-    def now_pages(self, message, duration, minutes):
+    def show_board(self, message, kind, duration="", minutes=60):
+        if hasattr(self.tg, "publish_board") and (group(message) or can_view_overnight_orders(
+                message, self.owner, self.report_user_id)):
+            pages = self.board_pages(message, kind, duration, minutes)
+            self.tg.publish_board(kind, duration, pages)
+        elif kind == "ovn":
+            self.render_overnight(message)
+        else:
+            self.render_now(message, duration, minutes)
+
+    def board_pages(self, message, kind, duration, minutes):
         output = _PreparedBookingUpdate()
         renderer = BookingBot(self.db, output, self.owner, self.username, self.now,
                               report_user_id=self.report_user_id)
-        renderer.render_now(message, duration, minutes)
+        if kind == "ovn":
+            renderer.render_overnight(message)
+        else:
+            renderer.render_now(message, duration, minutes)
         return [text for _, text, _ in output.replies]
 
     def render_now(self, message, duration, minutes):
@@ -4233,6 +4249,9 @@ class BookingBot:
                 return
 
     def show_overnight(self, message):
+        self.show_board(message, "ovn")
+
+    def render_overnight(self, message):
         now = self.now().astimezone(MYT).replace(second=0, microsecond=0)
         rows = self.db.overnight_starts(now)
         if rows is None:
@@ -4998,38 +5017,43 @@ OWNER_GROUP = {"/source", "/unsource", "/bind", "/unbind", "/rosterfeed"}
 OWNER_PRIVATE = {"/duration", "/release", "/delivered"}
 
 
-def _replied_now_board(message, username):
+def _replied_board_kind(message, username):
     previous = message.get("reply_to_message") or {}
     author = previous.get("from") or {}
-    return (group(message) and previous.get("chat", {}).get("id") == message["chat"]["id"]
+    if (previous.get("chat", {}).get("id") == message["chat"]["id"]
             and source_topic(previous) == source_topic(message)
             and author.get("is_bot") and author.get("username", "").lower() == username
             and not any(k.startswith("forward_") for k in previous)
-            and previous.get("text", "").splitlines()[:1] == ["Now"])
+            and previous.get("text")):
+        return {"Now": "now", "Ovn list": "ovn"}.get(previous["text"].splitlines()[0])
+    return None
 
 
-class _LiveNowBoards:
-    """Maintain the bot's latest /now reply in each group or forum topic."""
-    def __init__(self, db, client, owner, username):
+class _LiveAvailabilityBoards:
+    """Edit the latest requested Now and Ovn replies in each chat or forum topic."""
+    def __init__(self, db, client, owner, username, report_user_id=None):
         self.db = db
         self.client = client
         self.owner = owner
         self.username = username
+        self.report_user_id = report_user_id
         self.lock = threading.Lock()
         self.retry_at = {}
         self.flood_until = 0
 
-    def _save(self, key, command, duration, pages):
+    def _save(self, key, command, duration, pages, private):
         with self.db._lock:
-            self.db._db.execute("INSERT OR REPLACE INTO live_now VALUES (?,?,?,?,?)",
-                                (*key, command, duration, json.dumps(pages, ensure_ascii=False)))
+            self.db._db.execute("""INSERT OR REPLACE INTO live_availability
+                                (chat,topic,kind,command_mid,duration,pages,private) VALUES (?,?,?,?,?,?,?)""",
+                                (*key, command, duration, json.dumps(pages, ensure_ascii=False), private))
 
-    def publish(self, message, duration, texts):
-        key = (message["chat"]["id"], source_topic(message) or 0)
+    def publish(self, message, kind, duration, texts):
+        key = (message["chat"]["id"], source_topic(message) or 0, kind)
+        private = message["chat"]["type"] == "private"
         command = message["message_id"]
         with self.lock:
             with self.db._lock:
-                current = self.db._db.execute("SELECT command_mid FROM live_now WHERE chat=? AND topic=?",
+                current = self.db._db.execute("SELECT command_mid FROM live_availability WHERE chat=? AND topic=? AND kind=?",
                                               key).fetchone()
             if current and current[0] >= command:
                 return
@@ -5039,7 +5063,7 @@ class _LiveNowBoards:
             if current and message.get("text", "").strip() == "更新":
                 self.db.availability_changed.set()
                 return
-            if not current and _replied_now_board(message, self.username):
+            if not current and _replied_board_kind(message, self.username) == kind:
                 pages = [[previous["message_id"], previous["text"]]]
             else:
                 options = {"message_thread_id": key[1]} if key[1] > 1 else {}
@@ -5047,15 +5071,15 @@ class _LiveNowBoards:
                 if type(mid) is not int:
                     return
                 pages = [[mid, texts[0]]]
-            self._save(key, command, duration, pages)
+            self._save(key, command, duration, pages, private)
             self.retry_at.pop(key, None)
             self.db.availability_changed.set()
-            self._sync(key, command, duration, pages, texts)
+            self._sync(key, command, duration, pages, texts, private)
 
-    def _sync(self, key, command, duration, pages, texts):
+    def _sync(self, key, command, duration, pages, texts, private):
         for index in range(max(len(pages), len(texts))):
             # Keep a spare continuation editable even after Telegram's deletion window.
-            text = texts[index] if index < len(texts) else "Now · 本页已并入前页。"
+            text = texts[index] if index < len(texts) else "本页已并入前页。"
             if index == len(pages):
                 options = {"message_thread_id": key[1]} if key[1] > 1 else {}
                 mid = self.client.send(key[0], text, reply_to=command, **options)
@@ -5066,33 +5090,43 @@ class _LiveNowBoards:
                     continue
                 self.client._call("editMessageText", {"chat_id": key[0], "message_id": mid, "text": text})
                 pages[index][1] = text
-            self._save(key, command, duration, pages)
+            self._save(key, command, duration, pages, private)
 
     def refresh(self, now, stopped=None):
         timestamp = now.timestamp()
         if timestamp < self.flood_until:
             return
         with self.db._lock:
-            keys = self.db._db.execute("SELECT chat, topic FROM live_now ORDER BY chat,topic").fetchall()
+            keys = self.db._db.execute("SELECT chat, topic, kind FROM live_availability ORDER BY chat,topic,kind").fetchall()
         rendered = {}
-        for chat, topic in keys:
-            key = chat, topic
+        for chat, topic, kind in keys:
+            key = chat, topic, kind
             if stopped and stopped.is_set():
                 return
             if timestamp < self.retry_at.get(key, 0):
                 continue
             with self.lock:
                 with self.db._lock:
-                    board = self.db._db.execute("SELECT * FROM live_now WHERE chat=? AND topic=?", key).fetchone()
+                    board = self.db._db.execute("SELECT * FROM live_availability WHERE chat=? AND topic=? AND kind=?", key).fetchone()
                 if board is None:
                     continue
                 duration = board["duration"]
-                if duration not in rendered:
-                    message = {"chat": {"id": chat, "type": "supergroup"}, "message_id": board["command_mid"]}
-                    bot = BookingBot(self.db, self.client, self.owner, self.username, clock=lambda: now)
-                    rendered[duration] = bot.now_pages(message, duration, query_minutes(duration))
+                private = bool(board["private"])
+                audience = chat if private else None
+                cache_key = kind, duration, audience
+                if cache_key not in rendered:
+                    message = {"chat": {"id": chat, "type": "private" if private else "supergroup"},
+                               "message_id": board["command_mid"]}
+                    if private:
+                        message["from"] = {"id": chat}
+                        if not can_view_overnight_orders(message, self.owner, self.report_user_id):
+                            continue
+                    bot = BookingBot(self.db, self.client, self.owner, self.username, clock=lambda: now,
+                                     report_user_id=self.report_user_id)
+                    rendered[cache_key] = bot.board_pages(message, kind, duration, query_minutes(duration))
                 try:
-                    self._sync(key, board["command_mid"], duration, json.loads(board["pages"]), rendered[duration])
+                    self._sync(key, board["command_mid"], duration, json.loads(board["pages"]),
+                               rendered[cache_key], private)
                     self.retry_at.pop(key, None)
                 except SendRejected as exc:
                     if exc.code == 429:
@@ -5100,7 +5134,7 @@ class _LiveNowBoards:
                         return
                     if exc.code in (400, 403):
                         with self.db._lock:
-                            self.db._db.execute("DELETE FROM live_now WHERE chat=? AND topic=?", key)
+                            self.db._db.execute("DELETE FROM live_availability WHERE chat=? AND topic=? AND kind=?", key)
                         self.retry_at.pop(key, None)
                     else:
                         self.retry_at[key] = timestamp + 10
@@ -5109,13 +5143,13 @@ class _LiveNowBoards:
 
     def run(self, stopped):
         wake = self.db.availability_changed
-        print("群内 Now 名单自动更新已启动", flush=True)
+        print("Now / Ovn 名单自动更新已启动", flush=True)
         while not stopped.is_set():
             wake.clear()
             try:
                 self.refresh(datetime.now(MYT), stopped)
             except Exception:
-                log.exception("群内 Now 名单刷新失败，将重试。")
+                log.exception("Now / Ovn 名单刷新失败，将重试。")
             now = datetime.now(MYT).timestamp()
             deadlines = [60 - now % 60]
             with self.lock:
@@ -5133,8 +5167,8 @@ class _MessageSender:
         self.chat = message["chat"]["id"]
         self.topic = message.get("message_thread_id") if message.get("is_topic_message") else None
 
-    def publish_now(self, duration, texts):
-        self.boards.publish(self.message, duration, texts)
+    def publish_board(self, kind, duration, texts):
+        self.boards.publish(self.message, kind, duration, texts)
 
     def send(self, chat_id, text, reply_to=None, *, preformatted=False, reply_markup=None):
         options = {}
@@ -5157,13 +5191,13 @@ class _PreparedBookingUpdate:
     def send(self, chat_id, text, **options):
         self.replies.append((chat_id, text, options))
 
-    def publish_now(self, duration, texts):
-        self.board = (duration, texts)
+    def publish_board(self, kind, duration, texts):
+        self.board = (kind, duration, texts)
 
     def flush(self, sender):
         if self.board is not None:
             board, self.board = self.board, None
-            sender.publish_now(*board)
+            sender.publish_board(*board)
         replies, self.replies = self.replies, []
         for chat_id, text, options in replies:
             try:
@@ -5224,7 +5258,8 @@ def install(bot, owner_id=None):
         text = (data.get("text") or "").strip()
         if not text or data.get("from", {}).get("is_bot") and not data.get("sender_chat"):
             return False
-        if not edited and text == "更新" and _replied_now_board(data, username):
+        if (not edited and text == "更新" and (group(data) or can_view_overnight_orders(data, owner, report_user_id))
+                and _replied_board_kind(data, username)):
             return True
         if text.lower() in ("cc", "取消"):
             return False  # The work observer handles replies; let the translator see the message.
@@ -5278,7 +5313,7 @@ def install(bot, owner_id=None):
             target = db.get_route(text.split(None, 1)[0])
             return target is not None and target != chat["id"]
 
-    boards = _LiveNowBoards(db, client, owner, username)
+    boards = _LiveAvailabilityBoards(db, client, owner, username, report_user_id)
 
     def handler_for(message):
         return BookingBot(db, _MessageSender(client, message.json, boards), owner, username,

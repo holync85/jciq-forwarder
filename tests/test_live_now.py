@@ -16,7 +16,7 @@ class LiveNowTest(unittest.TestCase):
         patch.dict(fixture.ROOMS, {'275': self.room}).start()
         fixture.MirrorWaitTest.setUp(self)
         self.db.numeric_checkin_scopes = {('275', self.room, fixture.WORKER['id'])}
-        self.boards = booking._LiveNowBoards(self.db, self.bot.tg, 81, 'testbot')
+        self.boards = booking._LiveAvailabilityBoards(self.db, self.bot.tg, 81, 'testbot')
 
     def query(self, command, mid, result, topic=3, **fields):
         self.wire.return_value = {'message_id': result}
@@ -44,7 +44,7 @@ class LiveNowTest(unittest.TestCase):
         self.post('275', 21, 'Out 1', at(13, 20, 42), sender=fixture.WORKER)
         reopened = booking.Ledger(os.environ['BOOKING_DB'])
         self.addCleanup(reopened.close)
-        self.boards = booking._LiveNowBoards(reopened, self.bot.tg, 81, 'testbot')
+        self.boards = booking._LiveAvailabilityBoards(reopened, self.bot.tg, 81, 'testbot')
         for _, text in self.edits(at(13, 20, 45)):
             self.assertIn('/275/', text)
         self.assertEqual(self.wire.call_count, 2)
@@ -132,3 +132,61 @@ class LiveNowTest(unittest.TestCase):
             finished.set()
             polling.join(4)
             db.close()
+
+    def test_now_and_ovn_follow_today_roster_and_work_messages(self):
+        self.query('/now', 10, 101)
+        self.query('/ovn', 11, 102)
+        self.db.set_route('999', -999)
+        self.post('275', 20, '1/250', at(13), sender=fixture.WORKER)
+        started = dict(self.edits(at(13)))
+        self.assertEqual(set(started), {101, 102})
+        self.assertTrue(started[102].startswith('Ovn list\n'))
+        for page in started.values():
+            self.assertIn('275👉2pm', page)
+            self.assertNotIn('999', page)
+        self.post('275', 21, '275 6pm 350', at(13, 5))
+        booked = dict(self.edits(at(13, 5)))
+        self.assertEqual(set(booked), {102})
+        self.assertIn('275👉7pm', booked[102])
+        self.post('275', 22, 'Out 1', at(13, 10), sender=fixture.WORKER)
+        released = dict(self.edits(at(13, 10)))
+        self.assertEqual(set(released), {101})
+        self.assertIn('/275/', released[101])
+        self.db.set_duty(fixture.fixture.DAY, ['222'])
+        reduced = dict(self.edits(at(13, 11)))
+        for mid in (101, 102):
+            self.assertIn('222', reduced[mid])
+            self.assertNotIn('275', reduced[mid])
+        self.assertEqual(len(reduced), self.wire.call_count)
+
+    def test_private_and_group_refresh_do_not_share_review_notes(self):
+        for chat, chat_type, mid in ((-207, 'supergroup', 101), (81, 'private', 201)):
+            for i, cmd in enumerate(('/now', '/ovn')):
+                self.wire.return_value = {'message_id': mid+i}
+                self.host.dispatch(cmd, chat=chat, chat_type=chat_type, forum=False,
+                                   mid=10+i, **{'from': {'id': 81}})
+        self.post('275', 20, '1/250', at(13), sender=fixture.WORKER)
+        texts = dict(self.edits(at(13)))
+        self.assertEqual(set(texts), {101,102,201,202})
+        for mid, text in texts.items():
+            self.assertIn('275👉2pm', text)
+            self.assertEqual('待核对' in text, mid >= 200)
+        self.assertEqual(self.wire.call_count, 4)
+
+    def test_previous_now_subscription_migrates_and_remains_independent(self):
+        import json
+        import sqlite3
+        from tempfile import TemporaryDirectory
+        from pathlib import Path
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / 'old.db'
+            with sqlite3.connect(path) as sql:
+                sql.execute('CREATE TABLE live_now(chat,topic,command_mid,duration,pages,PRIMARY KEY(chat,topic))')
+                sql.execute('INSERT INTO live_now VALUES(-207,3,10,?,?)', ('2h', json.dumps([[101,'Now']])))
+            for _ in range(2):
+                db = booking.Ledger(path)
+                try:
+                    rows = db._db.execute('SELECT chat,topic,kind,command_mid,duration,pages,private FROM live_availability')
+                    self.assertEqual([tuple(r) for r in rows], [(-207,3,'now',10,'2h',json.dumps([[101,'Now']]),0)])
+                finally:
+                    db.close()

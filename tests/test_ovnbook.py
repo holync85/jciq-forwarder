@@ -42,6 +42,8 @@ class TestOvernightBook(unittest.TestCase):
             self.db.set_route(code, ROOM)
 
     def private(self, uid, text='/Ovnbook@TestBot', **fields):
+        self.private_mid = getattr(self, 'private_mid', 0) + 1
+        fields.setdefault('mid', self.private_mid)
         return self.host.dispatch(text, chat=uid, chat_type='private', forum=False,
                                   **{'from': {'id': uid}, **fields})
 
