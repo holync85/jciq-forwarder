@@ -1217,6 +1217,8 @@ class JointOutcall:
     hours: int
     venue: str
 
+    sessions: int = 0
+
     @property
     def signature(self):
         return json.dumps([_timestamp(self.start), self.shares, self.fee], separators=(",", ":"))
@@ -1233,6 +1235,50 @@ def _crosses_duty_close(start, hours):
     return start < closing < start+timedelta(hours=hours)
 
 
+_JOINT_PACKAGE_HEAD = re.compile(
+    rf"{_WORK_CLOCK_FIELD}\s*[-–—]\s*(?:OVN\s*)?(?P<hours>6|8|12)\s*(?:hours?|hrs?|h|jam|小时|小時)"
+    r"\s*(?P<sessions>[1-9]\d?)\s*s", _FLAGS)
+_JOINT_AMOUNT = r"\s*[-:–—]\s*(?:RM\s*)?(?P<rm>\d{1,3}(?:,\d{3}){1,2}|\d{1,7})"
+_JOINT_SHARE = re.compile(rf"(?P<code>{_CODE}){_JOINT_AMOUNT}", _FLAGS)
+_JOINT_FEE = re.compile(rf"(?:drive[r]?\s*fee|transport\s*fee|车费|車費){_JOINT_AMOUNT}", _FLAGS)
+_JOINT_TOTAL = re.compile(rf"(?:total|总计|合计|總計|合計){_JOINT_AMOUNT}", _FLAGS)
+
+
+def _joint_package_outcall(lines, heading, posted):
+    if not 6 <= len(lines) <= 12:
+        return None
+    fee = _JOINT_FEE.fullmatch(lines[-3])
+    total = _JOINT_TOTAL.fullmatch(lines[-2])
+    venue = lines[-1]
+    if not fee or not total or len(venue)>160 or not any(c.isalpha() for c in venue):
+        return None
+    shares = {}
+    for line in lines[1:-3]:
+        row = _JOINT_SHARE.fullmatch(line)
+        if not row or _JOINT_FEE.fullmatch(line) or _JOINT_TOTAL.fullmatch(line):
+            return None
+        code = row["code"].upper()
+        amount = int(row["rm"].replace(",", ""))
+        if not amount or code in shares:
+            return None
+        shares[code] = amount
+    transport = int(fee["rm"].replace(",", ""))
+    if sum(shares.values()) + transport != int(total["rm"].replace(",", "")):
+        return None
+    day = duty_day(datetime.fromtimestamp(posted, MYT))
+    clock = re.sub(r"^(\d{1,2})(\d{2})(?=\s*[ap]m)", r"\1:\2", heading["clock"], flags=_FLAGS)
+    try:
+        start = _hotel_clock(clock, day)
+    except MorningFormatError:
+        return None
+    if start.hour < 3:
+        start += timedelta(days=1)
+    hours = int(heading["hours"])
+    if 3 <= start.hour < 11 or not _crosses_duty_close(start, hours):
+        return None
+    return JointOutcall(start, tuple(sorted(shares.items())), transport, hours, venue, int(heading["sessions"]))
+
+
 def _joint_outcall(text, posted):
     """Dated multi-worker arrival with a price per worker and one shared transport fee."""
     if not posted or len(text) > 1300 or _NONBOOKING.search(text):
@@ -1240,6 +1286,9 @@ def _joint_outcall(text, posted):
     lines = [s.strip() for s in text.splitlines() if s.strip()]
     if len(lines) < 4:
         return None
+    package = _JOINT_PACKAGE_HEAD.fullmatch(unicodedata.normalize("NFKC", lines[0]))
+    if package:
+        return _joint_package_outcall([unicodedata.normalize("NFKC", line) for line in lines], package, posted)
     date_text = re.sub(r"\s*(?:星期|周)[一二三四五六日天]$", "", lines[0])
     heading = _COMPACT_DAY.fullmatch(date_text)
     codes = re.split(r"[\s+/、]+", lines[1].upper())
@@ -1601,7 +1650,7 @@ class Ledger:
             CREATE TABLE IF NOT EXISTS joint_outcall_notes (
                 chat INTEGER NOT NULL, mid INTEGER NOT NULL, topic INTEGER NOT NULL, version INTEGER NOT NULL,
                 sig TEXT NOT NULL, local TEXT NOT NULL, title TEXT NOT NULL, hours INTEGER NOT NULL,
-                venue TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, sp_chat INTEGER, sp_mid INTEGER,
+                venue TEXT NOT NULL, sessions INTEGER NOT NULL DEFAULT 0, revoked INTEGER NOT NULL DEFAULT 0, sp_chat INTEGER, sp_mid INTEGER,
                 PRIMARY KEY(chat,mid)
             );
             CREATE INDEX IF NOT EXISTS joint_outcall_signature ON joint_outcall_notes(sig,revoked);
@@ -1634,6 +1683,8 @@ class Ledger:
                 db.execute("""INSERT OR IGNORE INTO live_availability(chat,topic,command_mid,kind,duration,pages)
                               SELECT chat,topic,command_mid,'now',duration,pages FROM live_now""")
                 db.execute("DROP TABLE live_now")
+            if not any(row["name"] == "sessions" for row in db.execute("PRAGMA table_info(joint_outcall_notes)")):
+                db.execute("ALTER TABLE joint_outcall_notes ADD COLUMN sessions INTEGER NOT NULL DEFAULT 0")
             columns = {row["name"] for row in db.execute("PRAGMA table_info(mirror_offers)")}
             if "close_reason" not in columns:
                 db.execute("ALTER TABLE mirror_offers ADD COLUMN close_reason TEXT")
@@ -1890,10 +1941,11 @@ class Ledger:
             title = _sp_source_title(message["chat"].get("title") or "") if source else ""
             if source and not title:
                 return
-            db.execute("""INSERT INTO joint_outcall_notes(chat,mid,topic,version,sig,local,title,hours,venue)
-                          VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(chat,mid) DO UPDATE SET
+            db.execute("""INSERT INTO joint_outcall_notes(chat,mid,topic,version,sig,local,title,hours,venue,sessions)
+                          VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(chat,mid) DO UPDATE SET
                           version=excluded.version,sig=excluded.sig,title=excluded.title,hours=excluded.hours,
-                          venue=excluded.venue""", (chat,mid,topic,version,order.signature,local,title,hours,order.venue))
+                          venue=excluded.venue,sessions=excluded.sessions""",
+                       (chat,mid,topic,version,order.signature,local,title,hours,order.venue,order.sessions))
             notes = db.execute("SELECT * FROM joint_outcall_notes WHERE sig=? AND revoked=0 ORDER BY mid",
                                (order.signature,)).fetchall()
             sources = [n for n in notes if not n["local"] and self.is_ovn_source(n["chat"],n["topic"] or None)]
@@ -1904,7 +1956,8 @@ class Ledger:
                 return
             sp = sources[0]
             venues = {" ".join(n["venue"].casefold().split()) for n in [sp,*work] if n["venue"]}
-            if len(venues)>1:
+            sessions = {n["sessions"] for n in [sp,*work] if n["sessions"]}
+            if len(venues)>1 or len(sessions)>1:
                 return
             db.execute("UPDATE joint_outcall_notes SET sp_chat=?,sp_mid=? WHERE sig=? AND local<>'' AND revoked=0",
                        (sp["chat"],sp["mid"],order.signature))
@@ -1955,7 +2008,9 @@ class Ledger:
                                   (code,end,start-OVERNIGHT_LEAD_SECONDS)).fetchone():
                         return
                 venue = next((n["venue"] for n in work if n["venue"]),sp["venue"])
-                service = f"Outcall OVN {hours}H" + ("；"+venue if venue else "")
+                service = f"Outcall OVN {hours}H" + (f" {next(iter(sessions))}S" if sessions else "")
+                if venue:
+                    service += "；" + venue
                 base = sum(shares.values())
                 db.execute("INSERT INTO ovn_orders VALUES(?,?,?,?,?,?,?,?)",
                            (key,duty_day(order.start).isoformat(),sp["title"],sp["title"],service,base,order.fee,base+order.fee))
@@ -4885,7 +4940,8 @@ class BookingBot:
         cancel = text.casefold() in {"cc","取消"}
         labelled = _JOINT_HOURS.fullmatch(text)
         detail = labelled or _JOINT_DURATION.fullmatch(text)
-        if not (edited or "outcall" in text.lower() or re.search(r"\boc\b",text,_FLAGS) or (original and (detail or cancel))):
+        package = _JOINT_PACKAGE_HEAD.fullmatch(unicodedata.normalize("NFKC", text.partition("\n")[0].strip()))
+        if not (edited or package or "outcall" in text.lower() or re.search(r"\boc\b",text,_FLAGS) or (original and (detail or cancel))):
             return
         chat = message["chat"]["id"]
         source = self.db.is_ovn_source(chat,source_topic(message))
@@ -4901,7 +4957,7 @@ class BookingBot:
                 if detail:
                     if not labelled and not _crosses_duty_close(order.start,int(detail[1])):
                         return
-                    order = JointOutcall(order.start,order.shares,order.fee,int(detail[1]),order.venue)
+                    order = JointOutcall(order.start,order.shares,order.fee,int(detail[1]),order.venue,order.sessions)
                 anchor = dict(original,chat=message["chat"],edit_date=message.get("edit_date") or message["date"])
                 self.db.joint_outcall_note(anchor,order,source=source,cancelled=cancel,detail=bool(detail))
             return

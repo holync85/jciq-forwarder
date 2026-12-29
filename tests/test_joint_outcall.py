@@ -71,3 +71,37 @@ class JointOutcallTest(unittest.TestCase):
         self.assertFalse(self.db.overnight_orders(mirror.fixture.DAY))
         self.assertFalse(self.db.upcoming('299',at(12)))
         self.assertFalse(self.db.upcoming('263',at(12)))
+
+    package = "9pm - 12hrs4s\n263 - 1050\n283 -1050\nDrivefee - 80\nTotal - 2180\nNorth Tower"
+
+    def test_caption_and_source_create_one_overnight_for_both_workers(self):
+        self.db.add_source(self.sp)
+        def caption(code, mid, body, edited=False):
+            msg = dict(chat=dict(id=mirror.ROOMS[code], type='supergroup'), message_id=mid,
+                       date=int(at(16).timestamp()), caption=body, photo=[{}], **{'from': mirror.SOURCE})
+            if edited:
+                msg['edit_date'] = int(at(17).timestamp())
+            self.bot.observe_work_order(msg, edited=edited)
+        caption('263', 11, self.package)
+        self.assertFalse(self.db.overnight_orders(mirror.fixture.DAY))
+        self.message(self.sp, 14, self.package, at(16))
+        caption('283', 31, self.package.replace('1050','RM1,050'), edited=True)
+        caption('263', 11, self.package)
+        order, = self.db.overnight_orders(mirror.fixture.DAY)
+        self.assertEqual((order.start, order.end), (int(at(21).timestamp()), int(at(33).timestamp())))
+        self.assertCountEqual(order.codes, ['263','283'])
+        self.assertEqual((order.service, order.base, order.supplement, order.total),
+                         ('Outcall OVN 12H 4S；North Tower', 2100, 80, 2180))
+        for code in order.codes:
+            row, = self.db.upcoming(code, at(17))
+            self.assertEqual(row.amount, '1050')
+        self.assertEqual(self.db._db.execute('select count(*) from work_ovn_receipts').fetchone()[0], 2)
+
+    def test_package_requires_matching_details(self):
+        self.db.add_source(self.sp)
+        self.message(self.sp, 14, self.package, at(16))
+        self.message(mirror.ROOMS['263'], 11, self.package.replace('4s','3s'), at(16))
+        self.assertFalse(self.db.overnight_orders(mirror.fixture.DAY))
+        for original, new in [('2180','2170'), ('283 -','263 -'), ('9pm','12pm'), ('Total','Maybe total')]:
+            with self.subTest(original=original):
+                self.assertIsNone(booking._joint_outcall(self.package.replace(original,new),int(at(16).timestamp())))
