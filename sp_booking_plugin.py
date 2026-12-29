@@ -471,6 +471,17 @@ def _numbered_checkin(text):
     return _NUMBERED_IN.fullmatch(body)
 
 
+def _canonical_work_checkin(text):
+    """Recognize a complete worker signal, including job/price and payment tags."""
+    match = re.fullmatch(r"(?:in|start|w)([ \t0-9./#a-z]*)", text, _FLAGS)
+    if not match:
+        return None
+    body = re.sub(r"[ \t]+#?(?:bank|cash|b|trf|transfer)$", "", "in" + match[1], flags=_FLAGS)
+    if body == "in" or _NUMBERED_IN.fullmatch(body) or _REVIEW_CHECKIN.fullmatch(body):
+        return body
+    return None
+
+
 def _can_record_work_reply(message, owner):
     if not owner or not _direct_worker_author(message, allow_quote=True):
         return False
@@ -2202,10 +2213,11 @@ class Ledger:
         request = _ROOM_REQUEST.fullmatch(text)
         package = _WORK_PACKAGE_CHANGE.fullmatch(text)
         visit_text = re.sub(r"[ \t]+#b$", "", text, flags=_FLAGS)
+        bare_in = visit_text.casefold() == "in"
         arrived = _NUMBERED_IN.fullmatch(visit_text)
         departed = _NUMBERED_OUT.fullmatch(visit_text)
         bare_out = visit_text.lower() == "out" and message.get("reply_to_message")
-        if not (request or package or arrived or departed or bare_out) or not _direct_worker_author(message) or message.get("edit_date"):
+        if not (request or package or arrived or bare_in or departed or bare_out) or not _direct_worker_author(message) or message.get("edit_date"):
             return False
         chat, mid, posted = message["chat"]["id"], message["message_id"], message["date"]
         topic, sender = source_topic(message) or 0, message["from"]["id"]
@@ -2238,15 +2250,16 @@ class Ledger:
                 db.execute("INSERT OR IGNORE INTO room_requests(chat,mid,topic,code,posted,amount) VALUES(?,?,?,?,?,?)",
                            (chat,mid,topic,code,posted,request["amount"]))
                 return True
-            job = None if bare_out else (arrived or departed)["job"]
+            job = (arrived or departed)["job"] if arrived or departed else None
+            if bare_in:
+                job = f"in:{mid}"
             visit = db.execute("""SELECT * FROM ordinary_visits WHERE chat=? AND topic=? AND code=?
                                   AND day=? AND sender=? AND job=?""", (chat,topic,code,day,sender,job)).fetchone()
             if departed or bare_out:
                 if not visit and reference:
-                    # A bare Mirror In has no job number; use its exact native reply anchor.
-                    visit = db.execute("""SELECT v.* FROM ordinary_visits v JOIN mirror_offers m
-                               ON m.booking_id=v.booking_id WHERE v.chat=? AND v.topic=? AND v.mid=?
-                               AND v.code=? AND v.sender=? AND (v.job LIKE 'mirror:%' OR ? IS NULL)""",
+                    # A check-in without a job number can be checked out by replying to it.
+                    visit = db.execute("""SELECT v.* FROM ordinary_visits v WHERE v.chat=? AND v.topic=? AND v.mid=?
+                               AND v.code=? AND v.sender=? AND (v.job LIKE 'mirror:%' OR v.job LIKE 'in:%' OR ? IS NULL)""",
                                        (chat,topic,reference,code,sender,job)).fetchone()
                 if (not visit or visit["checkout_mid"] or stamp <= visit["posted"] // 60 * 60
                         or mid <= visit["mid"] or reference is not None and reference != visit["mid"]):
@@ -2259,7 +2272,7 @@ class Ledger:
                 return True
             if visit:
                 return True
-            amount = arrived["amount"]
+            amount = arrived["amount"] if arrived else None
             if db.execute("SELECT 1 FROM work_ovn_receipts WHERE chat=? AND message_id=?", (chat,mid)).fetchone():
                 return True
             # A bare check-in can consume only one recent, matching request. A direct
@@ -2276,7 +2289,7 @@ class Ledger:
                 return False
             if requests:
                 amount = requests[0]["amount"]
-            elif not amount and reference is None:
+            elif not bare_in and not amount and reference is None:
                 return False
             minutes = requests[0]["minutes"] if requests else None
             if reference is not None and not requests:
@@ -2285,10 +2298,10 @@ class Ledger:
                            and amount in (None, r["amount"]) and r["starts"] <= stamp + 900 and stamp < r["ends"]]
             else:
                 matches = db.execute(f"""SELECT b.* FROM bookings b WHERE b.code=? AND b.target_chat=?
-                    AND b.state='sent' AND b.amount=? AND b.starts<=? AND b.ends>? AND NOT {IS_OVERNIGHT_BOOKING}
+                    AND b.state='sent' AND (b.amount=? OR ?) AND b.starts<=? AND b.ends>? AND NOT {IS_OVERNIGHT_BOOKING}
                     AND NOT EXISTS(SELECT 1 FROM work_outcalls o WHERE o.booking_id=b.id)
                     AND NOT EXISTS(SELECT 1 FROM work_extensions e WHERE e.chat=b.source_chat AND e.message_id=b.source_message)
-                    LIMIT 2""", (code,chat,amount,stamp if requests and not minutes else stamp+900,stamp)).fetchall()
+                    LIMIT 2""", (code,chat,amount,bare_in and amount is None,stamp if requests and not minutes else stamp+900,stamp)).fetchall()
             if len(matches) > 1 or not matches and not requests:
                 return False
             if minutes:
@@ -4350,7 +4363,7 @@ class BookingBot:
             codes = self.db.work_codes(chat)
             if len(codes) == 1:
                 self.db.flag_unbooked_review(chat,message["message_id"],message["date"],codes[0],
-                                             "checkin",topic=source_topic(message), hold_hour=bool(numbered and amount))
+                                             "checkin",topic=source_topic(message), hold_hour=_canonical_work_checkin(body) is not None)
         elif result == "ambiguous":
             self.reply(message, "本群有多条 Mirror 等待确认，请直接回复对应的原单。")
         return result != "unmatched"
@@ -4387,13 +4400,22 @@ class BookingBot:
         if reason == "shift" and parse_work_resume(text, posted):
             # A parsed resume can be intentionally ignored when replaying an older or duplicate update.
             return
-        numbered = _numbered_checkin(text)
-        hold_hour = reason == "checkin" and bool(numbered and numbered["amount"])
+        hold_hour = reason == "checkin" and _canonical_work_checkin(text) is not None
         self.db.flag_unbooked_review(chat, mid, posted, codes[0], reason, topic=topic, hold_hour=hold_hour)
 
     def observe_work_order(self, message, *, edited=False):
         if not self.owner or not group(message):
             return False
+        body = (message.get("text") or (message.get("caption") if message.get("photo") else "") or "").strip()
+        signal = _canonical_work_checkin(body)
+        if signal is not None:
+            chat = message["chat"]["id"]
+            if (edited or message.get("edit_date") or not message.get("date")
+                    or not _direct_worker_author(message, allow_quote=True) or len(self.db.work_codes(chat)) != 1 or self.db.is_ovn_source(chat, source_topic(message))
+                    or self.db.is_roster_feed(chat)):
+                return False
+            # Keep the original Telegram message (and its reply anchor) intact for other handlers.
+            message = {**message, "text": signal}
         observed = self._apply_work_order(message, edited=edited)
         if not observed and not edited and not message.get("edit_date"):
             self.review_unhandled_work_signal(message)
@@ -4489,9 +4511,9 @@ class BookingBot:
         if mirror == "possible_return":
             codes = self.db.work_codes(chat)
             if len(codes) == 1:
-                numbered = _numbered_checkin(text or (message.get("caption") or "").strip())
+                body = text or (message.get("caption") or "").strip()
                 self.db.flag_unbooked_review(chat,mid,message["date"],codes[0],"checkin",topic=source_topic(message),
-                                             hold_hour=bool(numbered and numbered["amount"]))
+                                             hold_hour=_canonical_work_checkin(body) is not None)
             return True
         shift_end = _WORK_SHIFT_END.fullmatch(text)
         self_off = _SELF_OFF.fullmatch(text) and not _UNCERTAIN_OFF.search(text)

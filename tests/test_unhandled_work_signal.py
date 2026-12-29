@@ -28,6 +28,38 @@ class UnhandledWorkSignalTest(unittest.TestCase):
         self.assertNotIn('263', self.db.available_codes(at(13, 32), 60))
         self.assertIn('263', self.db.available_codes(at(13, 33), 60))
 
+    def test_unmatched_start_words_block_from_message_time_without_a_price(self):
+        cases = [('222', 'In'), ('263', 'w'), ('283', 'START'), ('299', 'Start 1/250')]
+        for code, signal in cases:
+            for _ in range(2):
+                self.post(code, 20, signal, at(12, 33, 49))
+        self.assertEqual(len(self.reviews()), len(cases))
+        self.post(None, 30, '/now', at(12, 36), sender={'id': mirror.fixture.OWNER})
+        result = self.wire.call_args.args[1]['text']
+        for code, _ in cases:
+            self.assertIn(f'🇹🇭 {code}👉1:33pm', result)
+        self.assertEqual(set(self.db.available_codes(at(13, 33), 60)), set(mirror.ROOMS))
+
+    def test_start_alias_keeps_matched_duration_and_native_reply_anchor(self):
+        original = self.post('263', 15, 'Booking 263 at 1pm RM320 2hrs', at(12))
+        signal = self.post('263', 16, 'W', at(13, 4), reply_to_message=original)
+        for _ in range(2):
+            self.bot.handle(signal)
+        row, = self.db.upcoming('263', at(11))
+        self.assertEqual((row.start, row.end), (at(13, 4), at(15, 4)))
+        self.assertEqual(self.reviews(), [])
+        self.post('263', 17, 'out', at(14), reply_to_message=signal)
+        self.assertEqual(self.db.get(row.id).end, at(14))
+
+    def test_other_text_and_non_worker_messages_do_not_start_a_job(self):
+        for mid, text in enumerate(('start?', 'waiting', 'we can start later', 'start work 9pm', 'w?'), 10):
+            self.post('263', mid, text, at(12))
+        self.post(None, 20, 'w', at(12))
+        self.post('263', 21, 'w', at(12), forward_origin={'type': 'user'})
+        self.post('263', 22, 'start', at(12), sender={'id': 10, 'is_bot': True})
+        self.assertFalse(self.db._db.execute('SELECT 1 FROM checkin_holds').fetchone())
+        self.assertEqual(self.db.upcoming('263', at(11)), [])
+
     def test_realistic_unmatched_native_signals_report_to_their_own_room(self):
         samples = (
             ('222', 'My shift starts after dinner', 'shift'),

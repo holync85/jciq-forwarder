@@ -78,9 +78,13 @@ class TestWorkExtension(unittest.TestCase):
         self.assertEqual(len(self.db.upcoming('222', at(11))), 1)
         self.send('cc', 12, at(11, 45), reply_to_message=original)
         self.send('extend 6h', 10, at(11, 32))
-        self.send('in', 13, at(11, 50))
+        self.send('in', 11, at(11, 42))  # Telegram redelivers the original check-in.
         self.assertEqual(self.db.upcoming('222', at(11)), [])
         self.assertEqual(self.query('/now', at(12)), 'Now\n🇹🇭 222/908')
+
+        # A newly sent signal has its own timestamp, even after an earlier cancellation.
+        self.send('start', 13, at(11, 50))
+        self.assertIn('222👉12:50pm', self.query('/now', at(12)))
 
     def test_actual_checkin_and_existing_appointments_all_keep_their_times(self):
         self.send('222 11.15am 250', 3, at(11))
