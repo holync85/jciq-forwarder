@@ -1209,6 +1209,84 @@ def _schedule_occupied(bookings, pauses, trips=()):
             active_from, kind = stamp, next_kind
 
 
+@dataclass(frozen=True)
+class JointOutcall:
+    start: datetime
+    shares: tuple[tuple[str, int], ...]
+    fee: int
+    hours: int
+    venue: str
+
+    @property
+    def signature(self):
+        return json.dumps([_timestamp(self.start), self.shares, self.fee], separators=(",", ":"))
+
+
+_JOINT_HOURS = re.compile(r"(?:ovn|overnight|过夜|過夜)\s*(6|8|12)\s*(?:hours?|hrs?|h|jam|小时|小時)", _FLAGS)
+
+
+_JOINT_DURATION = re.compile(r"(6|8|12)\s*(?:hours?|hrs?|h|jam|小时|小時)", _FLAGS)
+
+
+def _crosses_duty_close(start, hours):
+    closing = datetime.combine(duty_day(start)+timedelta(days=1),time(3),MYT)
+    return start < closing < start+timedelta(hours=hours)
+
+
+def _joint_outcall(text, posted):
+    """Dated multi-worker arrival with a price per worker and one shared transport fee."""
+    if not posted or len(text) > 1300 or _NONBOOKING.search(text):
+        return None
+    lines = [s.strip() for s in text.splitlines() if s.strip()]
+    if len(lines) < 4:
+        return None
+    date_text = re.sub(r"\s*(?:星期|周)[一二三四五六日天]$", "", lines[0])
+    heading = _COMPACT_DAY.fullmatch(date_text)
+    codes = re.split(r"[\s+/、]+", lines[1].upper())
+    if not heading or not 2 <= len(codes) <= 8 or len(set(codes)) != len(codes) or not all(valid_code(c) for c in codes):
+        return None
+    terms = []
+    unlabelled = []
+    rest = []
+    for line in lines[2:]:
+        terms.extend(int(m[1]) for m in _JOINT_HOURS.finditer(line))
+        line = _JOINT_HOURS.sub("", line).strip()
+        if line.lower().startswith(("outcall","oc ")) or _JOINT_DURATION.fullmatch(line):
+            unlabelled.extend(int(m[1]) for m in _JOINT_DURATION.finditer(line))
+            line = _JOINT_DURATION.sub("",line).strip()
+        if line:
+            rest.append(line)
+    if len(rest) < 2 or len(set(terms)) > 1:
+        return None
+    timing = re.fullmatch(rf"(?:outcall|oc)\s+{_WORK_CLOCK_FIELD}\s*(?:到|reach|arrive)(?:[，,]\s*地址确定了在让你知道)?", rest[0], _FLAGS)
+    price = re.fullmatch(r"(?:rm\s*)?(\d{1,6}(?:\s*\+\s*\d{1,6})+)(?:\s*=\s*(\d{1,8}))?", rest[1], _FLAGS)
+    if not timing or not price:
+        return None
+    parts = [int(x) for x in price[1].split("+")]
+    if len(parts) != len(codes)+1 or not all(parts[:-1]) or (price[2] and int(price[2]) != sum(parts)):
+        return None
+    tail = [s for s in rest[2:] if not re.fullmatch(r"(?:[\w.-]+\s+)?@\w+(?:\s+[\w.-]+)?", s)]
+    if len(tail) > 1 or (tail and (len(tail[0])>160 or re.search(r"\b(?:ovn|overnight|\d+\s*(?:h|hrs?|hours?))\b|过夜|小時|小时|改|取消", tail[0], _FLAGS))):
+        return None
+    posted_day = duty_day(datetime.fromtimestamp(posted, MYT))
+    d, m, y = heading.groups()
+    year = int(y) if y else posted_day.year + (posted_day.month==12 and int(m)==1) - (posted_day.month==1 and int(m)==12)
+    try:
+        day = date(year,int(m),int(d))
+        start = _hotel_clock(timing["clock"],day)
+    except (ValueError, MorningFormatError):
+        return None
+    if start.hour < 3:
+        start += timedelta(days=1)
+    if 3 <= start.hour < 11:
+        return None
+    if unlabelled:
+        if len(set(terms+unlabelled))!=1 or not _crosses_duty_close(start,unlabelled[0]):
+            return None
+        terms.extend(unlabelled)
+    return JointOutcall(start,tuple(sorted(zip(codes,parts[:-1]))),parts[-1],next(iter(terms),0),tail[0] if tail else "")
+
+
 def _overnight_match_fields(order):
     """Original booking fields only; a work-group time correction does not change its source."""
     codes = order.codes if isinstance(order, WorkPair) else (order.code,)
@@ -1507,6 +1585,13 @@ class Ledger:
             CREATE TABLE IF NOT EXISTS ovn_source_topics (
                 chat INTEGER NOT NULL, topic INTEGER NOT NULL CHECK(topic>0), PRIMARY KEY(chat,topic)
             );
+            CREATE TABLE IF NOT EXISTS joint_outcall_notes (
+                chat INTEGER NOT NULL, mid INTEGER NOT NULL, topic INTEGER NOT NULL, version INTEGER NOT NULL,
+                sig TEXT NOT NULL, local TEXT NOT NULL, title TEXT NOT NULL, hours INTEGER NOT NULL,
+                venue TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, sp_chat INTEGER, sp_mid INTEGER,
+                PRIMARY KEY(chat,mid)
+            );
+            CREATE INDEX IF NOT EXISTS joint_outcall_signature ON joint_outcall_notes(sig,revoked);
             CREATE TABLE IF NOT EXISTS sp_ovn_evidence (
                 chat INTEGER NOT NULL, mid INTEGER NOT NULL, topic INTEGER,
                 version INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0,
@@ -1754,6 +1839,124 @@ class Ledger:
                 return
             db.execute("INSERT OR REPLACE INTO sp_ovn_evidence VALUES(?,?,?,?,0,?,?,?,?,?,?,?,?,?,?)",
                        (chat, mid, topic, version, title, *fields))
+
+    def joint_outcall_note(self, message, order, *, source, cancelled=False, detail=False):
+        """Associate by the full dated signature. Only work-room evidence can reserve time."""
+        chat, mid = message["chat"]["id"], message["message_id"]
+        topic = source_topic(message) or 0
+        version = message.get("edit_date") or message["date"]
+        shares = dict(order.shares) if order else {}
+        with self._write() as db:
+            bound = self.work_codes(chat)
+            if source:
+                if bound or not self.is_ovn_source(chat,source_topic(message)):
+                    return
+                local = ""
+            else:
+                if len(bound)!=1 or (shares and bound[0] not in shares) or self.is_roster_feed(chat):
+                    return
+                local = bound[0]
+            old = db.execute("SELECT * FROM joint_outcall_notes WHERE chat=? AND mid=?", (chat,mid)).fetchone()
+            if old and (old["revoked"] or old["version"]>version or old["topic"]!=topic):
+                return
+            if old and source and (cancelled or not order or old["sig"]!=order.signature):
+                db.execute("UPDATE joint_outcall_notes SET sp_chat=NULL,sp_mid=NULL WHERE sp_chat=? AND sp_mid=?",
+                           (chat,mid))
+            if cancelled or not order:
+                if not old and not order:
+                    return
+                db.execute("""INSERT INTO joint_outcall_notes(chat,mid,topic,version,sig,local,title,hours,venue,revoked)
+                              VALUES(?,?,?,?,?,?,?,?,?,1) ON CONFLICT(chat,mid) DO UPDATE SET revoked=1""",
+                           (chat,mid,topic,version,order.signature if order else old["sig"],local,"",0,""))
+                return
+            if detail and old and old["sig"]!=order.signature:
+                return
+            hours = order.hours
+            if old and old["sig"]==order.signature and not hours and not message.get("edit_date"):
+                hours = old["hours"]
+            title = _sp_source_title(message["chat"].get("title") or "") if source else ""
+            if source and not title:
+                return
+            db.execute("""INSERT INTO joint_outcall_notes(chat,mid,topic,version,sig,local,title,hours,venue)
+                          VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(chat,mid) DO UPDATE SET
+                          version=excluded.version,sig=excluded.sig,title=excluded.title,hours=excluded.hours,
+                          venue=excluded.venue""", (chat,mid,topic,version,order.signature,local,title,hours,order.venue))
+            notes = db.execute("SELECT * FROM joint_outcall_notes WHERE sig=? AND revoked=0 ORDER BY mid",
+                               (order.signature,)).fetchall()
+            sources = [n for n in notes if not n["local"] and self.is_ovn_source(n["chat"],n["topic"] or None)]
+            work = [n for n in notes if n["local"] and self.get_route(n["local"])==n["chat"]]
+            db.execute("UPDATE joint_outcall_notes SET sp_chat=NULL,sp_mid=NULL WHERE sig=? AND local<>''",
+                       (order.signature,))
+            if len(sources)!=1 or not work:
+                return
+            sp = sources[0]
+            venues = {" ".join(n["venue"].casefold().split()) for n in [sp,*work] if n["venue"]}
+            if len(venues)>1:
+                return
+            db.execute("UPDATE joint_outcall_notes SET sp_chat=?,sp_mid=? WHERE sig=? AND local<>'' AND revoked=0",
+                       (sp["chat"],sp["mid"],order.signature))
+            lengths = {n["hours"] for n in [sp,*work] if n["hours"]}
+            if len(lengths)!=1:
+                return
+            hours = lengths.pop()
+            key = f"sp:{sp['chat']}:{sp['mid']}"
+            header = db.execute("SELECT * FROM ovn_orders WHERE order_key=?",(key,)).fetchone()
+            start = _timestamp(order.start)
+            end = start+hours*3600
+            routes = {code:self.get_route(code) for code in shares}
+            if None in routes.values() or len(set(routes.values()))!=len(routes):
+                return
+            ids = {}
+            if header:
+                if (header["duty_day"]!=duty_day(order.start).isoformat() or header["base_rm"]!=sum(shares.values())
+                        or header["supplement_rm"]!=order.fee):
+                    return
+                # A repeat or late room copy may add a receipt, never overwrite an actual checkout or CC.
+                members = db.execute("""SELECT b.id,b.code,b.target_chat FROM ovn_order_members m JOIN bookings b
+                                         ON b.id=m.booking_id WHERE m.order_key=?""",(key,)).fetchall()
+                if {r["code"]:r["target_chat"] for r in members}!=routes:
+                    return
+                ids = {r["code"]:r["id"] for r in members}
+            else:
+                if db.execute("SELECT 1 FROM joint_outcall_notes WHERE sig=? AND revoked=1 AND local<>''",
+                              (order.signature,)).fetchone():
+                    return
+                if start < version:
+                    return  # A late clarification alone cannot reconstruct completed visits.
+                for code,room in routes.items():
+                    originals = {n["mid"] for n in work if n["local"]==code}
+                    rows = db.execute(f"""SELECT b.*, {IS_OVERNIGHT_BOOKING} AS overnight FROM bookings b
+                          WHERE b.code=? AND b.starts<? AND b.ends>? AND (b.state IN {OCCUPIED} OR b.starts=?)""",
+                          (code,end+OVERNIGHT_LEAD_SECONDS,start-OVERNIGHT_LEAD_SECONDS,start)).fetchall()
+                    for r in rows:
+                        if (r["ends"]<=start-OVERNIGHT_LEAD_SECONDS or
+                                (r["starts"]>=end and not r["overnight"])):
+                            continue
+                        if (code in ids or r["state"]!="sent" or r["overnight"] or r["starts"]!=start
+                                or r["source_chat"]!=room or r["source_message"] not in originals
+                                or r["amount"]!=str(shares[code]) or r["ends"] not in (start+3600,end)
+                                or db.execute("SELECT 1 FROM ordinary_visits WHERE booking_id=?",(r["id"],)).fetchone()):
+                            return
+                        ids[code]=r["id"]
+                    if db.execute("SELECT 1 FROM availability_blocks WHERE code=? AND starts<? AND ends>?",
+                                  (code,end,start-OVERNIGHT_LEAD_SECONDS)).fetchone():
+                        return
+                venue = next((n["venue"] for n in work if n["venue"]),sp["venue"])
+                service = f"Outcall OVN {hours}H" + ("；"+venue if venue else "")
+                base = sum(shares.values())
+                db.execute("INSERT INTO ovn_orders VALUES(?,?,?,?,?,?,?,?)",
+                           (key,duty_day(order.start).isoformat(),sp["title"],sp["title"],service,base,order.fee,base+order.fee))
+                for code,room in routes.items():
+                    if code in ids:
+                        db.execute("UPDATE bookings SET ends=? WHERE id=?",(end,ids[code]))
+                    else:
+                        ids[code]=db.execute("""INSERT INTO bookings(source_chat,source_message,code,starts,ends,amount,
+                              target_chat,state) VALUES(0,(SELECT min(coalesce(min(source_message),0),0)-1 FROM bookings
+                              WHERE source_chat=0),?,?,?,?,?,'sent')""",(code,start,end,str(shares[code]),room)).lastrowid
+                    db.execute("INSERT INTO ovn_order_members VALUES(?,?)",(ids[code],key))
+            for n in work:
+                db.execute("INSERT OR IGNORE INTO work_ovn_receipts VALUES(?,?,?)",
+                           (n["chat"],n["mid"],ids[n["local"]]))
 
     def _remember_work_original(self, db, key, order):
         # A pair can be held before its amount and venue are known. Later confirmation
@@ -4662,6 +4865,38 @@ class BookingBot:
             self.reply(message, f"{booking.code} 续时已登记 · {interval(booking)}。{note}")
         return result.status != "unmatched"
 
+    def observe_joint_outcall(self, message, *, edited=False):
+        text = (message.get("text") or message.get("caption") or "").strip()
+        if not message.get("date") or not group(message):
+            return
+        original = message.get("reply_to_message") or {}
+        cancel = text.casefold() in {"cc","取消"}
+        labelled = _JOINT_HOURS.fullmatch(text)
+        detail = labelled or _JOINT_DURATION.fullmatch(text)
+        if not (edited or "outcall" in text.lower() or re.search(r"\boc\b",text,_FLAGS) or (original and (detail or cancel))):
+            return
+        chat = message["chat"]["id"]
+        source = self.db.is_ovn_source(chat,source_topic(message))
+        authentic = _sp_original if source else _direct_worker_author
+        if not authentic(message):
+            return
+        if original and (cancel or detail):
+            if (original.get("chat",{}).get("id")!=chat or source_topic(original)!=source_topic(message)
+                    or not authentic(original) or not 0 < original.get("message_id",0)<message["message_id"]):
+                return
+            order = _joint_outcall(original.get("text") or original.get("caption") or "",original.get("date"))
+            if order:
+                if detail:
+                    if not labelled and not _crosses_duty_close(order.start,int(detail[1])):
+                        return
+                    order = JointOutcall(order.start,order.shares,order.fee,int(detail[1]),order.venue)
+                anchor = dict(original,chat=message["chat"],edit_date=message.get("edit_date") or message["date"])
+                self.db.joint_outcall_note(anchor,order,source=source,cancelled=cancel,detail=bool(detail))
+            return
+        order = _joint_outcall(text,message["date"])
+        if order or edited:
+            self.db.joint_outcall_note(message,order,source=source)
+
     def observe_sp_overnight(self, message, *, edited=False):
         if not self.owner or not group(message) or not _sp_original(message):
             return
@@ -4922,6 +5157,7 @@ class BookingBot:
         return observed
 
     def _apply_work_order(self, message, *, edited):
+        self.observe_joint_outcall(message, edited=edited)
         self.observe_sp_overnight(message, edited=edited)
         chat, mid = message["chat"]["id"], message["message_id"]
         text = (message.get("text") or "").strip()
