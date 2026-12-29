@@ -466,6 +466,11 @@ def _direct_worker_author(message, *, allow_quote=False):
             and (allow_quote or not message.get("quote")) and not any(k.startswith("forward_") for k in message))
 
 
+def _numbered_checkin(text):
+    body = re.sub(r"[ \t]+#?(?:bank|cash|b|trf|transfer)$", "", text, flags=_FLAGS)
+    return _NUMBERED_IN.fullmatch(body)
+
+
 def _can_record_work_reply(message, owner):
     if not owner or not _direct_worker_author(message, allow_quote=True):
         return False
@@ -1362,6 +1367,27 @@ class Ledger:
             columns = {row["name"] for row in db.execute("PRAGMA table_info(work_order_reviews)")}
             if "reason" not in columns:
                 db.execute("ALTER TABLE work_order_reviews ADD COLUMN reason TEXT NOT NULL DEFAULT 'wrong_room'")
+            if "hold_ends" not in columns:
+                db.execute("ALTER TABLE work_order_reviews ADD COLUMN hold_ends INTEGER")
+                # Legacy cases kept the signal category and timestamp, but not its text.
+                # Carry forward only open check-ins still inside their first hour.
+                db.execute("""UPDATE work_order_reviews SET hold_ends=(posted/60)*60+3600
+                    WHERE reason='checkin' AND closed=0 AND posted<=CAST(strftime('%s','now') AS INTEGER)
+                    AND (posted/60)*60+3600>CAST(strftime('%s','now') AS INTEGER)""")
+            # Review completion is administrative. Occupancy follows the original
+            # Telegram minute until expiry or a booking linked to this same event.
+            db.execute("""CREATE INDEX IF NOT EXISTS work_review_checkins
+                          ON work_order_reviews(group_code,hold_ends) WHERE hold_ends IS NOT NULL""")
+            db.execute("""CREATE VIEW IF NOT EXISTS checkin_holds AS
+                SELECT r.group_code AS code, (r.posted/60)*60 AS starts, r.hold_ends AS ends
+                FROM work_order_reviews r WHERE r.hold_ends IS NOT NULL
+                  AND NOT EXISTS (SELECT 1 FROM work_ovn_receipts p JOIN bookings b ON b.id=p.booking_id
+                      WHERE p.chat=r.chat AND p.message_id=r.message_id AND b.code=r.group_code AND b.target_chat=r.chat)
+                  AND NOT EXISTS (SELECT 1 FROM bookings b WHERE b.source_chat=r.chat AND b.source_message=r.message_id
+                      AND b.code=r.group_code AND b.target_chat=r.chat)""")
+            db.execute("""CREATE VIEW IF NOT EXISTS availability_blocks AS
+                SELECT code,starts,ends FROM work_unavailable UNION ALL
+                SELECT code,starts,ends FROM checkin_holds""")
             columns = {row["name"] for row in db.execute("PRAGMA table_info(duty_update_cursor)")}
             if "source_chat" not in columns:
                 db.execute("ALTER TABLE duty_update_cursor ADD COLUMN source_chat INTEGER")
@@ -1535,24 +1561,24 @@ class Ledger:
     def flag_order_review(self, chat, mid, posted, group_code, foreign_code, *, topic=None):
         return self._record_order_review(chat, mid, posted, group_code, foreign_code, "wrong_room", topic)
 
-    def flag_unbooked_review(self, chat, mid, posted, group_code, reason, *, topic=None):
+    def flag_unbooked_review(self, chat, mid, posted, group_code, reason, *, topic=None, hold_hour=False):
         if reason not in {"unparsed", "conflict", "checkin", "shift"}:
             raise ValueError("Unknown booking review reason")
-        return self._record_order_review(chat, mid, posted, group_code, "", reason, topic)
+        return self._record_order_review(chat, mid, posted, group_code, "", reason, topic, hold_hour)
 
-    def _record_order_review(self, chat, mid, posted, group_code, foreign_code, reason, topic):
+    def _record_order_review(self, chat, mid, posted, group_code, foreign_code, reason, topic, hold_hour=False):
         day = duty_day(datetime.fromtimestamp(posted, MYT)).isoformat()
         with self._write() as db:
             if reason != "wrong_room" and db.execute("""
                     SELECT 1 FROM bookings WHERE source_chat=? AND source_message=?
                     UNION ALL SELECT 1 FROM work_ovn_receipts WHERE chat=? AND message_id=?
-                      AND (booking_id IS NOT NULL OR ?!='conflict') LIMIT 1""",
+                      AND (booking_id IS NOT NULL OR ? NOT IN ('checkin','conflict')) LIMIT 1""",
                     (chat, mid, chat, mid, reason)).fetchone():
                 return False
             inserted = db.execute(
-                """INSERT INTO work_order_reviews(chat,message_id,day,posted,group_code,foreign_code,reason)
-                   VALUES (?,?,?,?,?,?,?) ON CONFLICT(chat,message_id) DO NOTHING""",
-                (chat, mid, day, posted, group_code, foreign_code, reason))
+                """INSERT INTO work_order_reviews(chat,message_id,day,posted,group_code,foreign_code,reason,hold_ends)
+                   VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(chat,message_id) DO NOTHING""",
+                (chat, mid, day, posted, group_code, foreign_code, reason, (posted // 60 * 60 + 3600) if hold_hour else None))
             if inserted.rowcount:
                 db.execute("INSERT INTO work_review_alerts(case_id,topic) VALUES(?,?)", (inserted.lastrowid, topic))
             return bool(inserted.rowcount)
@@ -2676,7 +2702,7 @@ class Ledger:
                     AND (s.ended_at IS NULL OR segments.ends <= s.ended_at)
                     AND (restricted.posted IS NULL OR segments.ends <= restricted.posted)
                     AND NOT EXISTS (
-                        SELECT 1 FROM work_unavailable p WHERE p.code=duty_members.code
+                        SELECT 1 FROM availability_blocks p WHERE p.code=duty_members.code
                           AND p.starts<segments.ends AND p.ends>segments.starts
                     )
                     AND NOT EXISTS (
@@ -2716,7 +2742,7 @@ class Ledger:
                         SELECT w.starts FROM duty_windows w JOIN staff USING (code)
                         WHERE w.day=:day AND w.starts>:now AND w.starts<:close
                         UNION ALL
-                        SELECT p.ends FROM work_unavailable p JOIN staff USING (code)
+                        SELECT p.ends FROM availability_blocks p JOIN staff USING (code)
                         WHERE p.ends>:now AND p.ends<:close
                         UNION ALL
                         SELECT a.opens FROM reported_starts a JOIN staff USING (code)
@@ -2766,8 +2792,10 @@ class Ledger:
             bookings = self._db.execute(
                 f"""SELECT b.starts, b.ends, {IS_OVERNIGHT_BOOKING} AS overnight
                     FROM bookings b WHERE b.code=? AND b.state IN {OCCUPIED}
-                    AND b.ends>? AND b.starts<? ORDER BY b.starts,b.id""",
-                (key, opening, closing + OVERNIGHT_LEAD_SECONDS),
+                    AND b.ends>? AND b.starts<?
+                    UNION ALL SELECT starts,ends,0 FROM checkin_holds
+                    WHERE code=? AND ends>? AND starts<? ORDER BY starts,ends""",
+                (key, opening, closing + OVERNIGHT_LEAD_SECONDS, key, opening, closing),
             ).fetchall()
             pauses = self._db.execute(
                 "SELECT starts,ends FROM work_pauses WHERE code=? AND ends>? AND starts<?",
@@ -2927,7 +2955,7 @@ class Ledger:
                         SELECT b.code,b.starts,b.ends FROM bookings b JOIN roster r USING (code)
                         WHERE b.state IN {OCCUPIED} AND b.ends>r.first AND b.starts<r.closing+?
                         UNION ALL
-                        SELECT p.code,p.starts,p.ends FROM work_unavailable p JOIN roster r USING (code)
+                        SELECT p.code,p.starts,p.ends FROM availability_blocks p JOIN roster r USING (code)
                         WHERE p.ends>r.first AND p.starts<r.closing+?
                     )
                     SELECT NULL AS code, NULL AS flags, NULL AS first, NULL AS closing, NULL AS ended_at,
@@ -3897,7 +3925,11 @@ class BookingBot:
         if row["reason"] == "shift":
             return "这条上班或放工消息未能确定生效时间。请本人或负责人直接回复原消息，写「放工」或「上班 9pm」并换成实际时间。"
         if row["reason"] == "checkin":
-            return "这条签到没有匹配到唯一可登记的预约。请核对对应的原单、金额和时长。"
+            if row["hold_ends"] is None:
+                return "这条签到没有匹配到唯一可登记的预约。请核对对应的原单、金额和时长。"
+            start = datetime.fromtimestamp(row["posted"], MYT).replace(second=0, microsecond=0)
+            slot = _slot_range(start, start + timedelta(hours=1), duty_day(start))
+            return f"签到已按 1 小时占位 · {slot}。请核对对应的原单、金额和时长。"
         if row["reason"] == "conflict":
             return "这个时段已有预约，新单未登记。请核对两单的时间。"
         if row["reason"] == "unparsed":
@@ -4142,8 +4174,12 @@ class BookingBot:
         event = "depart" if depart else "lobby" if lobby else "in"
         result = self.db.outcall_event(chat,mid,topic,posted,event,reply_mid=reply_mid,lobby=stamp)
         if result.status == "ambiguous":
+            if checkin:
+                self.review_unhandled_work_signal(message)
             self.reply(message, "本群有多笔待确认订单，请直接回复对应原单。")
         elif result.status == "source_conflict":
+            if checkin:
+                self.review_unhandled_work_signal(message)
             self.reply(message, "这条外出原单已有不同的登记，请负责人核对。")
         elif result.status == "conflict":
             self.reply(message, f"{result.booking.code} 已登记，时间与已有预约或 OVN 预留时间冲突，请核对。")
@@ -4172,6 +4208,7 @@ class BookingBot:
         reply_mid = reply.get("message_id") if reply.get("chat", {}).get("id") == chat else None
         result = self.db.start_extension(chat, mid, topic, posted, reply_mid)
         if result.status == "ambiguous":
+            self.review_unhandled_work_signal(message)
             self.reply(message, "本群有多笔续时等待开始，请直接回复对应的续时原消息发 in。")
         elif result.status in ("started", "conflict"):
             booking = result.booking
@@ -4295,7 +4332,7 @@ class BookingBot:
             return self.db.record_mirror_return(message)
         body = text or ((message.get("caption") or "").strip() if message.get("photo") else "")
         checkin = re.sub(r"[ \t]+(?:#bank|#b|#?cash)$", "", body, flags=_FLAGS)
-        numbered = _NUMBERED_IN.fullmatch(checkin)
+        numbered = _numbered_checkin(body)
         priced = re.fullmatch(r"in[ \t]+(?:rm[ \t]*([1-9]\d{0,5})|([1-9]\d{2,5}))", checkin, _FLAGS)
         decline = bool(_MIRROR_DECLINE.fullmatch(text))
         cancel = text.casefold() in {"cc", "取消"} and bool(message.get("reply_to_message"))
@@ -4313,7 +4350,7 @@ class BookingBot:
             codes = self.db.work_codes(chat)
             if len(codes) == 1:
                 self.db.flag_unbooked_review(chat,message["message_id"],message["date"],codes[0],
-                                             "checkin",topic=source_topic(message))
+                                             "checkin",topic=source_topic(message), hold_hour=bool(numbered and amount))
         elif result == "ambiguous":
             self.reply(message, "本群有多条 Mirror 等待确认，请直接回复对应的原单。")
         return result != "unmatched"
@@ -4321,7 +4358,7 @@ class BookingBot:
     def review_unhandled_work_signal(self, message):
         """Escalate a recognizable business signal only after all ordinary handlers have had their turn."""
         posted = message.get("date")
-        if type(posted) is not int or posted <= 0 or not _direct_worker_author(message):
+        if type(posted) is not int or posted <= 0 or not _direct_worker_author(message, allow_quote=True):
             return
         text = (message.get("text") or (message.get("caption") if message.get("photo") else "") or "").strip()
         if not text or len(text) > 200 or _REVIEW_QUESTION.search(text):
@@ -4345,10 +4382,14 @@ class BookingBot:
         if (len(codes) != 1 or (booking and booking["code"].upper() != codes[0])
                 or self.db.is_ovn_source(chat, topic) or self.db.is_roster_feed(chat)):
             return
+        if reason != "checkin" and message.get("quote"):
+            return
         if reason == "shift" and parse_work_resume(text, posted):
             # A parsed resume can be intentionally ignored when replaying an older or duplicate update.
             return
-        self.db.flag_unbooked_review(chat, mid, posted, codes[0], reason, topic=topic)
+        numbered = _numbered_checkin(text)
+        hold_hour = reason == "checkin" and bool(numbered and numbered["amount"])
+        self.db.flag_unbooked_review(chat, mid, posted, codes[0], reason, topic=topic, hold_hour=hold_hour)
 
     def observe_work_order(self, message, *, edited=False):
         if not self.owner or not group(message):
@@ -4448,7 +4489,9 @@ class BookingBot:
         if mirror == "possible_return":
             codes = self.db.work_codes(chat)
             if len(codes) == 1:
-                self.db.flag_unbooked_review(chat,mid,message["date"],codes[0],"checkin",topic=source_topic(message))
+                numbered = _numbered_checkin(text or (message.get("caption") or "").strip())
+                self.db.flag_unbooked_review(chat,mid,message["date"],codes[0],"checkin",topic=source_topic(message),
+                                             hold_hour=bool(numbered and numbered["amount"]))
             return True
         shift_end = _WORK_SHIFT_END.fullmatch(text)
         self_off = _SELF_OFF.fullmatch(text) and not _UNCERTAIN_OFF.search(text)

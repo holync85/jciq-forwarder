@@ -12,6 +12,22 @@ class UnhandledWorkSignalTest(unittest.TestCase):
         return [(r['group_code'], r['message_id'], r['reason'])
                 for r in self.db.open_order_reviews(mirror.fixture.DAY)]
 
+    def test_unmatched_priced_checkin_blocks_immediately_until_original_hour_ends(self):
+        self.post('263', 10, 'in1/250', at(12, 33, 49))
+        self.post('263', 10, 'in1/250', at(12, 33, 49))
+        case, = self.db.open_order_reviews(mirror.fixture.DAY)
+        self.assertEqual(case['hold_ends'], int(at(13, 33).timestamp()))
+        for command in ('/now', '/times 12.36pm', '/ovn'):
+            self.post(None, 20, command, at(12, 36), sender={'id': mirror.fixture.OWNER})
+            result = self.wire.call_args.args[1]['text'].splitlines()
+            self.assertIn('🇹🇭 263👉1:33pm', result)
+            self.assertNotIn('263', result[1])
+        self.assertIn(('booked', int(at(12, 33).timestamp()), int(at(13, 33).timestamp())),
+                      self.db.worker_schedule('263', mirror.fixture.DAY).slots)
+        self.db.close_order_review(case['id'])
+        self.assertNotIn('263', self.db.available_codes(at(13, 32), 60))
+        self.assertIn('263', self.db.available_codes(at(13, 33), 60))
+
     def test_realistic_unmatched_native_signals_report_to_their_own_room(self):
         samples = (
             ('222', 'My shift starts after dinner', 'shift'),
