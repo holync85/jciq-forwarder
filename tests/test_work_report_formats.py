@@ -1,0 +1,56 @@
+import unittest
+
+import sp_booking_plugin as booking
+import test_mirror_wait as fixture
+from test_work_extension import at
+
+
+class WorkReportFormatsTest(unittest.TestCase):
+    setUp = fixture.MirrorWaitTest.setUp
+    post = fixture.MirrorWaitTest.post
+
+    def test_job_ranges_lists_and_action_positions_reach_the_same_ledger(self):
+        # Synthetic job numbers and amounts are independent of any production room.
+        for text, expected in [
+                ('W:6,7,8/615', 'in6.7.8/615'), ('Fn6.7.8/615', 'out6.7.8/615'),
+                ('F:6,7,8_615', 'out6.7.8/615'), ('W/6/215', 'in6/215'),
+                ('In6-8/615#b', 'in6.7.8/615'), ('In 6.7.8/615', 'in6.7.8/615'),
+                ('6,7,8 in 615', 'in6.7.8/615'), ('6out215/B', 'out6/215'),
+                ('6IN/215/B', 'in6/215'), ('in6.3p/415', 'in6/415'),
+                ('in6/215 %bank', 'in6/215')]:
+            with self.subTest(text=text):
+                self.assertEqual(booking._historical_work_signal(text), (expected,None))
+        for ignored in ('wait 6/215', 'start work 2pm', 'in room?', '6/215',
+                        'in 6-2/215', 'W:6/215?', 'fyi:6/215', 'in7/215 48h'):
+            self.assertIsNone(booking._historical_work_signal(ignored))
+
+    def test_unknown_source_keeps_explicit_duration_then_own_checkout_releases(self):
+        checkin = self.post('263', 10, 'In 6.7 615 2 hours', at(12, 10))
+        self.post('263', 11, 'F:6,7/615', at(12, 40), sender=fixture.WORKER)
+        self.assertNotIn('263', self.db.available_codes(at(13, 50), 60))
+        self.assertIn('263', self.db.available_codes(at(14, 10), 60))
+        self.post('263', 12, 'Fn6.7/615', at(13, 26))
+        self.bot.handle(checkin)
+        self.assertIn('263', self.db.available_codes(at(13, 26), 60))
+        self.assertEqual(len(self.db.open_order_reviews(fixture.fixture.DAY)),1)
+
+    def test_recognized_range_uses_existing_reservation_duration(self):
+        self.post('263', 10, 'Booking 263 at 1pm RM615 2hrs', at(12))
+        self.post('263', 11, 'W:6,7/615', at(13, 8))
+        row, = self.db.upcoming('263', at(11))
+        self.assertEqual((row.start,row.end), (at(13, 8),at(15, 8)))
+        self.post('263', 12, 'F:6,7/615', at(14))
+        self.assertEqual(self.db.get(row.id).end, at(14))
+
+    def test_price_after_bare_in_matches_by_amount(self):
+        self.post('263', 10, 'Booking 263 at 1pm RM715 2hrs', at(12))
+        self.post('263', 11, 'in 715', at(13, 6))
+        row, = self.db.upcoming('263', at(11))
+        self.assertEqual((row.start,row.end,row.amount), (at(13, 6),at(15, 6),'715'))
+
+    def test_group_source_bot_forward_and_edit_never_start_or_finish_a_job(self):
+        self.post(None, 10, 'W:7/615', at(12))
+        self.post('263', 11, '7in615/B', at(12), forward_origin={'type':'user'})
+        self.post('263', 12, 'W:7/615', at(12), sender={'id':4,'is_bot':True})
+        self.post('263', 13, 'W:7/615', at(12), edit_date=1)
+        self.assertIn('263', self.db.available_codes(at(12, 1), 60))

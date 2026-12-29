@@ -247,7 +247,7 @@ _WORK_EXTEND = re.compile(
     r"(?:[ \t]+(?:rm[ \t]*)?(?P<amount>\d{1,9}(?:\.\d{1,2})?))?", _FLAGS)
 _WORK_CHECK_IN = re.compile(r"in(?:[ \t]*\d{1,3}(?:(?:[./]|[ \t]+)\d{1,4})?)?", _FLAGS)
 _ROOM_REQUEST = re.compile(rf"(?P<code>{_CODE})\s+房[号號]\s+(?:rm\s*)?(?P<amount>[1-9]\d{{0,5}})", _FLAGS)
-_JOB_NUMBER = r"(?P<job>[1-9]\d?(?:\.\d{1,2})?)"
+_JOB_NUMBER = r"(?P<job>[1-9]\d?(?:\.\d{1,2}){0,12})"
 _NUMBERED_IN = re.compile(rf"in\s*{_JOB_NUMBER}(?:(?:/|\s+)(?:rm\s*)?(?P<amount>[1-9]\d{{0,5}}))?", _FLAGS)
 _NUMBERED_OUT = re.compile(rf"out\s*{_JOB_NUMBER}(?:(?:/|\s+)(?:rm\s*)?(?P<amount>[1-9]\d{{0,5}}))?", _FLAGS)
 _MIRROR_HEADER = re.compile(
@@ -502,6 +502,50 @@ def _canonical_work_checkin(text):
     if body == "in" or _NUMBERED_IN.fullmatch(body) or _REVIEW_CHECKIN.fullmatch(body):
         return body
     return None
+
+
+# A job label can list several sequence numbers. These labels identify the visit;
+# the duration comes from the booking or an explicit time unit.
+_HISTORY_JOB = r"[1-9]\d?(?:[.,-][1-9]\d?){0,11}"
+_HISTORY_PREFIX = re.compile(
+    rf"(?P<action>in|out|w|fn|f:)[ :/]*(?P<job>{_HISTORY_JOB})"
+    r"(?:(?:\s*[/_]\s*|\s+)(?:rm\s*)?(?P<amount>[1-9]\d{1,5}))?", _FLAGS)
+_HISTORY_POSTFIX = re.compile(
+    rf"(?P<job>{_HISTORY_JOB})\s*(?P<action>in|out)(?:[ /]*(?:rm\s*)?(?P<amount>[1-9]\d{{1,5}}))?", _FLAGS)
+
+
+def _historical_work_signal(text):
+    """Read structured start/end reports without treating room chatter as a visit."""
+    body = _checkin_text(text)
+    if not body or not body[0].isascii():
+        return None
+    body = re.sub(r"\s*(?:[#%](?:bank|b)|/b|/tf)\Z", "", body)
+    minutes = None
+    duration = re.search(r"\s+([1-9]\d?)\s*(?:h|hrs?|hours?)\Z", body)
+    if duration:
+        hours = int(duration[1])
+        if hours > 24:
+            return None
+        minutes = hours * 60
+        body = body[:duration.start()]
+    # Keep the three-person indicator distinct from a decimal/list job number.
+    body = re.sub(r"(?<=\d)\.3p(?=/|$)", "", body)
+    match = _HISTORY_PREFIX.fullmatch(body) or _HISTORY_POSTFIX.fullmatch(body)
+    if not match:
+        return None
+    job = match["job"]
+    if "-" in job:
+        limits = re.fullmatch(r"(\d+)-(\d+)", job)
+        if not limits:
+            return None
+        first, last = map(int, limits.groups())
+        if not 0 < last - first <= 12:
+            return None
+        job = ".".join(str(value) for value in range(first,last+1))
+    job = job.replace(",", ".")
+    action = "out" if match["action"] in {"out","fn","f:"} else "in"
+    signal = action + job + ("/" + match["amount"] if match["amount"] else "")
+    return signal, minutes
 
 
 def _personal_checkin(text):
@@ -1188,6 +1232,12 @@ class Ledger:
                 foreign_code TEXT NOT NULL, closed INTEGER NOT NULL DEFAULT 0,
                 UNIQUE(chat, message_id)
             );
+            CREATE TABLE IF NOT EXISTS review_visit_signals (
+                case_id INTEGER PRIMARY KEY, sender INTEGER NOT NULL, topic INTEGER NOT NULL,
+                job TEXT, amount TEXT, checkout_mid INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS review_visit_checkout ON review_visit_signals(checkout_mid)
+                WHERE checkout_mid IS NOT NULL;
             CREATE INDEX IF NOT EXISTS work_reviews_day ON work_order_reviews(day,closed);
             CREATE TABLE IF NOT EXISTS work_review_alerts (
                 case_id INTEGER PRIMARY KEY, topic INTEGER, retry_at INTEGER NOT NULL DEFAULT 0,
@@ -1680,7 +1730,8 @@ class Ledger:
             raise ValueError("Unknown booking review reason")
         return self._record_order_review(chat, mid, posted, group_code, "", reason, topic, hold_hour)
 
-    def _record_order_review(self, chat, mid, posted, group_code, foreign_code, reason, topic, hold_hour=False):
+    def _record_order_review(self, chat, mid, posted, group_code, foreign_code, reason, topic, hold_hour=False,
+                             hold_minutes=60, identity=None):
         day = duty_day(datetime.fromtimestamp(posted, MYT)).isoformat()
         with self._write() as db:
             if reason != "wrong_room" and db.execute("""
@@ -1692,10 +1743,22 @@ class Ledger:
             inserted = db.execute(
                 """INSERT INTO work_order_reviews(chat,message_id,day,posted,group_code,foreign_code,reason,hold_ends)
                    VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(chat,message_id) DO NOTHING""",
-                (chat, mid, day, posted, group_code, foreign_code, reason, (posted // 60 * 60 + 3600) if hold_hour else None))
+                (chat, mid, day, posted, group_code, foreign_code, reason, (posted // 60 * 60 + hold_minutes * 60) if hold_hour else None))
             if inserted.rowcount:
                 db.execute("INSERT INTO work_review_alerts(case_id,topic) VALUES(?,?)", (inserted.lastrowid, topic))
+                if identity:
+                    db.execute("INSERT INTO review_visit_signals(case_id,sender,topic,job,amount) VALUES(?,?,?,?,?)",
+                               (inserted.lastrowid, *identity))
             return bool(inserted.rowcount)
+
+    def flag_checkin_review(self, message, code, text):
+        signal = _canonical_work_checkin(text)
+        numbered = _numbered_checkin(signal) if signal else None
+        identity = (message["from"]["id"], source_topic(message) or 0,
+                    numbered["job"] if numbered else None, numbered["amount"] if numbered else None)
+        return self._record_order_review(message["chat"]["id"], message["message_id"], message["date"],
+                                        code, "", "checkin", source_topic(message), bool(signal),
+                                        message.get("_work_minutes", 60), identity if signal else None)
 
     def open_order_reviews(self, day):
         with self._lock:
@@ -2316,7 +2379,8 @@ class Ledger:
         request = _ROOM_REQUEST.fullmatch(text)
         package = _WORK_PACKAGE_CHANGE.fullmatch(text)
         visit_text = re.sub(r"[ \t]+#b$", "", text, flags=_FLAGS)
-        bare_in = visit_text.casefold() == "in"
+        price_only = re.fullmatch(r"in\s+(?:rm\s*([1-9]\d{0,5})|([1-9]\d{2,5}))", visit_text, _FLAGS)
+        bare_in = visit_text.casefold() == "in" or bool(price_only)
         arrived = _NUMBERED_IN.fullmatch(visit_text)
         departed = _NUMBERED_OUT.fullmatch(visit_text)
         bare_out = visit_text.lower() == "out" and message.get("reply_to_message")
@@ -2364,6 +2428,28 @@ class Ledger:
                     visit = db.execute("""SELECT v.* FROM ordinary_visits v WHERE v.chat=? AND v.topic=? AND v.mid=?
                                AND v.code=? AND v.sender=? AND (v.job LIKE 'mirror:%' OR v.job LIKE 'in:%' OR ? IS NULL)""",
                                        (chat,topic,reference,code,sender,job)).fetchone()
+                if db.execute("""SELECT 1 FROM ordinary_visits WHERE chat=? AND checkout_mid=?
+                        UNION ALL SELECT 1 FROM review_visit_signals v JOIN work_order_reviews r ON r.id=v.case_id
+                        WHERE r.chat=? AND v.checkout_mid=? LIMIT 1""", (chat,mid,chat,mid)).fetchone():
+                    return True
+                price = departed["amount"] if departed else None
+                pending = db.execute("""SELECT r.id,r.posted FROM work_order_reviews r JOIN review_visit_signals v
+                    ON v.case_id=r.id WHERE r.chat=? AND r.group_code=? AND r.day=? AND v.sender=? AND v.topic=?
+                    AND v.checkout_mid IS NULL AND r.message_id<? AND r.posted<=? AND r.hold_ends>?
+                    AND (? IS NULL OR r.message_id=?) AND (? IS NULL OR v.job=?)
+                    AND (? IS NULL OR v.amount IS NULL OR v.amount=?) LIMIT 2""",
+                    (chat,code,day,sender,topic,mid,posted,stamp,reference,reference,job,job,price,price)).fetchall()
+                # A later confirmed visit for this sender and job supersedes an
+                # older mismatched signal when interpreting an unquoted checkout.
+                if visit and reference is None and not visit["checkout_mid"]:
+                    pending = [case for case in pending if case["posted"] >= visit["posted"]]
+                if pending:
+                    if len(pending) != 1 or (visit and not visit["checkout_mid"]):
+                        return False
+                    case_id = pending[0]["id"]
+                    db.execute("UPDATE work_order_reviews SET hold_ends=? WHERE id=?", (stamp,case_id))
+                    db.execute("UPDATE review_visit_signals SET checkout_mid=? WHERE case_id=?", (mid,case_id))
+                    return True
                 if (not visit or visit["checkout_mid"] or stamp <= visit["posted"] // 60 * 60
                         or mid <= visit["mid"] or reference is not None and reference != visit["mid"]):
                     return False
@@ -2376,6 +2462,8 @@ class Ledger:
             if visit:
                 return True
             amount = arrived["amount"] if arrived else None
+            if price_only:
+                amount = price_only[1] or price_only[2]
             if db.execute("SELECT 1 FROM work_ovn_receipts WHERE chat=? AND message_id=?", (chat,mid)).fetchone():
                 return True
             # A bare check-in can consume only one recent, matching request. A direct
@@ -2394,7 +2482,7 @@ class Ledger:
                 amount = requests[0]["amount"]
             elif not bare_in and not amount and reference is None:
                 return False
-            minutes = requests[0]["minutes"] if requests else None
+            minutes = message.get("_work_minutes") or (requests[0]["minutes"] if requests else None)
             if reference is not None and not requests:
                 choices = self._work_reply_candidates(db,chat,reference)
                 matches = [r for r in choices if r["code"] == code and r["state"] == "sent" and not r["overnight"]
@@ -4044,8 +4132,9 @@ class BookingBot:
             if row["hold_ends"] is None:
                 return "这条签到没有匹配到唯一可登记的预约。请核对对应的原单、金额和时长。"
             start = datetime.fromtimestamp(row["posted"], MYT).replace(second=0, microsecond=0)
-            slot = _slot_range(start, start + timedelta(hours=1), duty_day(start))
-            return f"签到已按 1 小时占位 · {slot}。请核对对应的原单、金额和时长。"
+            finish = datetime.fromtimestamp(row["hold_ends"], MYT)
+            slot = _slot_range(start, finish, duty_day(start))
+            return f"签到占位 · {slot}。请核对对应的原单、金额和时长。"
         if row["reason"] == "conflict":
             return "这个时段已有预约，新单未登记。请核对两单的时间。"
         if row["reason"] == "unparsed":
@@ -4465,8 +4554,7 @@ class BookingBot:
             chat = message["chat"]["id"]
             codes = self.db.work_codes(chat)
             if len(codes) == 1:
-                self.db.flag_unbooked_review(chat,message["message_id"],message["date"],codes[0],
-                                             "checkin",topic=source_topic(message), hold_hour=_canonical_work_checkin(body) is not None)
+                self.db.flag_checkin_review(message, codes[0], body)
         elif result == "ambiguous":
             self.reply(message, "本群有多条 Mirror 等待确认，请直接回复对应的原单。")
         return result != "unmatched"
@@ -4503,8 +4591,10 @@ class BookingBot:
         if reason == "shift" and parse_work_resume(text, posted):
             # A parsed resume can be intentionally ignored when replaying an older or duplicate update.
             return
-        hold_hour = reason == "checkin" and _canonical_work_checkin(text) is not None
-        self.db.flag_unbooked_review(chat, mid, posted, codes[0], reason, topic=topic, hold_hour=hold_hour)
+        if reason == "checkin":
+            self.db.flag_checkin_review(message, codes[0], text)
+        else:
+            self.db.flag_unbooked_review(chat, mid, posted, codes[0], reason, topic=topic)
 
     def personal_checkin_feedback(self, message, text, code):
         """Learn only from the same person's native reply to their own prior signal."""
@@ -4550,6 +4640,11 @@ class BookingBot:
             return False
         body = (message.get("text") or (message.get("caption") if message.get("photo") else "") or "").strip()
         signal = _canonical_work_checkin(body)
+        report = _historical_work_signal(body)
+        if report:
+            signal, minutes = report
+            if minutes and signal.startswith("in"):
+                message = {**message, "_work_minutes": minutes}
         personal = _personal_checkin(body) if signal is None else None
         feedback = message.get("reply_to_message") and (
             body.casefold() in {"in", "是签到", "是簽到", "confirm in"} or _NUMBERED_OUT.fullmatch(body))
@@ -4668,8 +4763,7 @@ class BookingBot:
             codes = self.db.work_codes(chat)
             if len(codes) == 1:
                 body = text or (message.get("caption") or "").strip()
-                self.db.flag_unbooked_review(chat,mid,message["date"],codes[0],"checkin",topic=source_topic(message),
-                                             hold_hour=_canonical_work_checkin(body) is not None)
+                self.db.flag_checkin_review(message, codes[0], body)
             return True
         shift_end = _WORK_SHIFT_END.fullmatch(text)
         self_off = _SELF_OFF.fullmatch(text) and not _UNCERTAIN_OFF.search(text)
