@@ -137,3 +137,12 @@ class WorkReportFormatsTest(unittest.TestCase):
         self.post('263', 16, 'F:2/330', at(18,46), sender=fixture.WORKER)
         self.assertIn('263', self.db.available_codes(at(18,46),60))
         self.assertEqual(booking._historical_work_signal('Out 3/2/320'), ('out3/320',None))
+
+    def test_early_checkin_quoting_native_caption_keeps_original_price(self):
+        original = dict(chat={'id':fixture.ROOMS['263'],'type':'supergroup'},message_id=20,
+                        date=int(at(18).timestamp()),photo=[{}],caption='7pm 1h2s 320\nPG',
+                        **{'from':fixture.SOURCE})
+        self.post('263', 21, 'W:2/360', at(18,25), sender=fixture.WORKER, reply_to_message=original)
+        self.post('263', 22, 'F:2/330', at(18,44), sender=fixture.WORKER)
+        b, = self.db.upcoming('263', at(18))
+        self.assertEqual((b.start,b.end,b.amount), (at(18,25),at(18,44),'320'))

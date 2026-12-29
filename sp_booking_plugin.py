@@ -734,14 +734,19 @@ def _ordinary_work_line(text, *, allow_source=True, posted=None):
     return line
 
 
-def _quoted_work_order(message, original):
+def _quoted_work_order(message, original, *, room_code=None):
     posted = original.get("date")
     if (type(posted) is not int or type(message.get("date")) is not int or not 0 < posted <= message["date"]
             or original.get("edit_date") or not _direct_worker_author(original)
             or (source_topic(original) or 1) != (source_topic(message) or 1)):
         return None
-    text = original.get("text") or ""
+    text = original.get("text") or (original.get("caption") if original.get("photo") else "") or ""
     line = _ordinary_work_line(text, posted=posted)
+    if room_code:
+        fields = text.strip().splitlines()
+        if (1 <= len(fields) <= 2 and (len(fields) == 1 or re.fullmatch(r"[A-Za-z]{2,12}", fields[1].strip()))
+                and _WORK_SESSIONS_PRICE.fullmatch(f"{room_code} {fields[0].strip()}")):
+            line = _ordinary_work_line(f"{room_code} {fields[0].strip()}")
     if line and not _NONBOOKING.search(text):
         try:
             order = parse_order(line, datetime.fromtimestamp(posted, MYT))
@@ -3014,7 +3019,9 @@ class Ledger:
             if reference is not None and not requests:
                 choices = self._work_reply_candidates(db,chat,reference)
                 matches = [r for r in choices if r["code"] == code and r["state"] == "sent" and not r["overnight"]
-                           and amount in (None, r["amount"]) and r["starts"] <= stamp + 900 and stamp < r["ends"]]
+                           and r["target_chat"] == chat and r["starts"] <= stamp + 3600 and stamp < r["ends"]]
+                if len(matches) == 1:
+                    minutes = minutes or (matches[0]["ends"]-matches[0]["starts"])//60
             else:
                 matches = db.execute(f"""SELECT b.* FROM bookings b WHERE b.code=? AND b.target_chat=?
                     AND b.state='sent' AND (b.amount=? OR ?) AND b.starts<=? AND b.ends>? AND NOT {IS_OVERNIGHT_BOOKING}
@@ -3035,11 +3042,11 @@ class Ledger:
             if not matches and not requests and reference and not choices and 0 < reference < mid:
                 # A native check-in replying to a missed original can recover it
                 # atomically, using the same parser and arrival window as a known order.
-                order = _quoted_work_order(message, reply)
-                if order and order.code == code and Decimal(order.amount) > 0 and amount in (None, order.amount):
+                order = _quoted_work_order(message, reply, room_code=code)
+                if order and order.code == code and Decimal(order.amount) > 0:
                     scheduled = _timestamp(order.start)
                     duration = order.minutes or 60
-                    if scheduled <= stamp + 900 and stamp < scheduled + duration * 60:
+                    if scheduled <= stamp + 3600 and stamp < scheduled + duration * 60:
                         quoted_mid = reference
                         amount = order.amount
                         minutes = minutes or duration
