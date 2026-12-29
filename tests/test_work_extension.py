@@ -32,7 +32,7 @@ class TestWorkExtension(unittest.TestCase):
     def query(self, command, when):
         self.query_mid = getattr(self, 'query_mid', 100) + 1
         self.assertTrue(self.send(command, self.query_mid, when, chat=fixture.DESK))
-        return self.wire.call_args.args[1]['text']
+        return booking._BOARD_FOOTER.sub('', self.wire.call_args.args[1]['text'])
 
     def test_screenshot_extension_starts_on_later_human_checkin(self):
         old_checkin = {'message_id': 3, 'text': 'In1.4', 'from': {'id': 75},

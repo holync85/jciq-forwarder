@@ -1365,6 +1365,19 @@ class Ledger:
                 kind TEXT NOT NULL, duration TEXT NOT NULL, pages TEXT NOT NULL,
                 private INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(chat,topic,kind)
             );
+            CREATE TABLE IF NOT EXISTS availability_board_history (
+                id INTEGER PRIMARY KEY, chat INTEGER NOT NULL, topic INTEGER NOT NULL, kind TEXT NOT NULL,
+                command_mid INTEGER NOT NULL, duration TEXT NOT NULL, page_no INTEGER NOT NULL, action TEXT NOT NULL,
+                mid INTEGER, stamp INTEGER NOT NULL, before_pages TEXT NOT NULL, proposed_text TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending', confirmed_at INTEGER, after_pages TEXT
+            );
+            CREATE INDEX IF NOT EXISTS board_pending_edits ON availability_board_history(chat,topic,kind,command_mid)
+                WHERE action='edit' AND status='pending';
+            CREATE TABLE IF NOT EXISTS availability_board_changes (
+                event INTEGER NOT NULL REFERENCES availability_board_history(id), code TEXT NOT NULL,
+                old_state TEXT, new_state TEXT, PRIMARY KEY(event,code)
+            );
+            CREATE INDEX IF NOT EXISTS board_code_history ON availability_board_changes(code,event);
             CREATE TABLE IF NOT EXISTS sources (chat INTEGER PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS source_topics (
                 chat INTEGER NOT NULL, topic INTEGER NOT NULL CHECK(topic > 0),
@@ -4476,10 +4489,9 @@ class BookingBot:
                 message, self.owner, self.report_user_id)):
             pages = self.board_pages(message, kind, duration, minutes)
             self.tg.publish_board(kind, duration, pages)
-        elif kind == "ovn":
-            self.render_overnight(message)
         else:
-            self.render_now(message, duration, minutes)
+            for page in self.board_pages(message, kind, duration, minutes):
+                self.reply(message, _stamp_board(page,self.now()))
 
     def board_pages(self, message, kind, duration, minutes):
         output = _PreparedBookingUpdate()
@@ -5442,6 +5454,37 @@ def _replied_board_kind(message, username):
     return None
 
 
+_BOARD_FOOTER = re.compile(r"\n\n最后更新：\d{2}/\d{2}/\d{4} \d{1,2}:\d{2}:\d{2}(?:am|pm)（马来西亚时间）\Z")
+
+
+def _stamp_board(body, instant):
+    local = instant.astimezone(MYT)
+    clock = local.strftime("%I:%M:%S%p").lstrip("0").lower()
+    return f"{body}\n\n最后更新：{local:%d/%m/%Y} {clock}（马来西亚时间）"
+
+
+def _board_states(pages):
+    """Index exact worker tokens from the already rendered board, including named workers."""
+    states = {}
+    for _, page in pages:
+        mirror = False
+        for line in _BOARD_FOOTER.sub("",page).splitlines()[1:]:
+            if line=="Mirror 等待":
+                mirror = True
+                continue
+            prefix, _, members = line.partition(" ")
+            if not (prefix=="国旗未注明" or re.fullmatch(r"[🇦-🇿]+",prefix)):
+                continue
+            for member in members.split("/"):
+                code, _, clock = member.partition("👉")
+                if valid_code(code):
+                    state = "Mirror 等待" if mirror else "有空"
+                    if clock:
+                        state = ("Mirror 等待 " if mirror else "最早 ") + clock
+                    states[code] = state
+    return states
+
+
 class _LiveAvailabilityBoards:
     """Edit the latest requested Now and Ovn replies in each chat or forum topic."""
     def __init__(self, db, client, owner, username, report_user_id=None):
@@ -5454,11 +5497,68 @@ class _LiveAvailabilityBoards:
         self.retry_at = {}
         self.flood_until = 0
 
-    def _save(self, key, command, duration, pages, private):
+    def _save(self, db, key, command, duration, pages, private):
+        db.execute("""INSERT OR REPLACE INTO live_availability
+                   (chat,topic,kind,command_mid,duration,pages,private) VALUES (?,?,?,?,?,?,?)""",
+                   (*key, command, duration, json.dumps(pages,ensure_ascii=False), private))
+
+    def _deliver(self, key, command, duration, pages, private, index, body, *, publish=False, pending=None):
+        # A saved intent distinguishes an uncertain HTTP result from a confirmed edit.
+        chat, topic, _ = key
+        before = json.dumps(pages,ensure_ascii=False)
+        if pending is None:
+            mode = "publish" if publish else "append" if index==len(pages) else "edit"
+            mid = pages[index][0] if mode=="edit" else None
+            now = datetime.now(MYT)
+            text = _stamp_board(body, now)
+            with self.db._write() as db:
+                event = db.execute("""INSERT INTO availability_board_history
+                        (chat,topic,kind,command_mid,duration,page_no,action,mid,stamp,before_pages,proposed_text)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                        (*key,command,duration,index,mode,mid,_timestamp(now),before,text)).lastrowid
+        else:
+            event, mid, text = pending["id"], pending["mid"], pending["proposed_text"]
+            mode = "edit"
+
+        try:
+            if mode=="edit":
+                self.client._call("editMessageText", {"chat_id":chat,"message_id":mid,"text":text})
+            else:
+                options = {"message_thread_id":topic} if topic>1 else {}
+                mid = self.client.send(chat,text,reply_to=command,**options)
+                if type(mid) is not int:
+                    raise SendUncertain("名单发送结果缺少消息编号")
+        except SendRejected:
+            with self.db._write() as db:
+                db.execute("UPDATE availability_board_history SET status='rejected' WHERE id=?",(event,))
+            raise
+
+        after = [] if mode=="publish" else list(pages)
+        if mode=="edit":
+            after[index] = [mid,text]
+        else:
+            after.append([mid,text])
+        old_states = _board_states(pages)
+        new_states = _board_states(after)
+        with self.db._write() as db:
+            db.execute("""UPDATE availability_board_history SET status='confirmed',mid=?,confirmed_at=?,after_pages=?
+                          WHERE id=?""",(mid,_timestamp(datetime.now(MYT)),json.dumps(after,ensure_ascii=False),event))
+            db.executemany("INSERT INTO availability_board_changes(event,code,old_state,new_state) VALUES(?,?,?,?)",
+                           ((event,code,old_states.get(code),new_states.get(code))
+                            for code in old_states.keys() | new_states.keys()
+                            if old_states.get(code)!=new_states.get(code)))
+            self._save(db,key,command,duration,after,private)
+        pages[:] = after
+
+    def _resume_edits(self, key, command, duration, pages, private):
         with self.db._lock:
-            self.db._db.execute("""INSERT OR REPLACE INTO live_availability
-                                (chat,topic,kind,command_mid,duration,pages,private) VALUES (?,?,?,?,?,?,?)""",
-                                (*key, command, duration, json.dumps(pages, ensure_ascii=False), private))
+            pending = self.db._db.execute("""SELECT id,mid,page_no,proposed_text FROM availability_board_history
+                     WHERE chat=? AND topic=? AND kind=? AND command_mid=? AND action='edit' AND status='pending'
+                     ORDER BY id""", (*key,command)).fetchall()
+        for row in pending:
+            index = row["page_no"]
+            if index<len(pages) and pages[index][0]==row["mid"]:
+                self._deliver(key,command,duration,pages,private,index,None,pending=row)
 
     def publish(self, message, kind, duration, texts):
         key = (message["chat"]["id"], source_topic(message) or 0, kind)
@@ -5466,44 +5566,36 @@ class _LiveAvailabilityBoards:
         command = message["message_id"]
         with self.lock:
             with self.db._lock:
-                current = self.db._db.execute("SELECT command_mid FROM live_availability WHERE chat=? AND topic=? AND kind=?",
+                current = self.db._db.execute("SELECT * FROM live_availability WHERE chat=? AND topic=? AND kind=?",
                                               key).fetchone()
-            if current and current[0] >= command:
+            if current and current["command_mid"] >= command:
                 return
-            # Replying /now to an old board can adopt it after upgrading. Only
-            # adopt our own original group reply in the same topic.
+            pages = json.loads(current["pages"]) if current else []
+            if current:
+                self._resume_edits(key,current["command_mid"],current["duration"],pages,bool(current["private"]))
             previous = message.get("reply_to_message") or {}
             if current and message.get("text", "").strip() == "更新":
                 self.db.availability_changed.set()
                 return
             if not current and _replied_board_kind(message, self.username) == kind:
                 pages = [[previous["message_id"], previous["text"]]]
+                with self.db._write() as db:
+                    self._save(db,key,command,duration,pages,private)
             else:
-                options = {"message_thread_id": key[1]} if key[1] > 1 else {}
-                mid = self.client.send(key[0], texts[0], reply_to=command, **options)
-                if type(mid) is not int:
-                    return
-                pages = [[mid, texts[0]]]
-            self._save(key, command, duration, pages, private)
+                self._deliver(key,command,duration,pages,private,0,texts[0],publish=True)
             self.retry_at.pop(key, None)
-            self.db.availability_changed.set()
             self._sync(key, command, duration, pages, texts, private)
 
     def _sync(self, key, command, duration, pages, texts, private):
-        for index in range(max(len(pages), len(texts))):
-            # Keep a spare continuation editable even after Telegram's deletion window.
-            text = texts[index] if index < len(texts) else "本页已并入前页。"
-            if index == len(pages):
-                options = {"message_thread_id": key[1]} if key[1] > 1 else {}
-                mid = self.client.send(key[0], text, reply_to=command, **options)
-                pages.append([mid, text])
-            else:
-                mid, old = pages[index]
-                if old == text:
+        self._resume_edits(key,command,duration,pages,private)
+        for index in range(max(len(pages),len(texts))):
+            body = texts[index] if index<len(texts) else "本页已并入前页。"
+            if index<len(pages):
+                old = pages[index][1]
+                # On upgrade even an unchanged legacy page needs its first timestamp.
+                if old != body and _BOARD_FOOTER.sub("",old)==body:
                     continue
-                self.client._call("editMessageText", {"chat_id": key[0], "message_id": mid, "text": text})
-                pages[index][1] = text
-            self._save(key, command, duration, pages, private)
+            self._deliver(key,command,duration,pages,private,index,body)
 
     def refresh(self, now, stopped=None):
         timestamp = now.timestamp()

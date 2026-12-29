@@ -211,7 +211,7 @@ class TestOvernightBook(unittest.TestCase):
         with patch.object(self.db, 'overnight_starts', return_value=[('T1', '🇹🇭', int(CLOCK.timestamp()))]):
             for user in (VIEWER, OWNER):
                 self.assertTrue(self.private(user, '/OvN@TestBot'))
-                self.assertEqual(self.wire.call_args.args[1]['text'], 'Ovn list\n🇹🇭 T1')
+                self.assertEqual(self.wire.call_args.args[1]['text'], booking._stamp_board('Ovn list\n🇹🇭 T1', CLOCK))
                 self.assertEqual(self.wire.call_args.args[1]['chat_id'], user)
             self.assertTrue(self.host.dispatch('/OvN', chat=-99, topic=8))
             self.assertEqual(self.wire.call_args.args[1]['message_thread_id'], 8)
@@ -240,7 +240,7 @@ class TestOvernightBook(unittest.TestCase):
         # Bookings touching the one-hour boundary only affect the longer query.
         self.db.reserve(DESK, 99, 'D1', CLOCK + timedelta(hours=1), 60, '10')
         text = ('Now\n🇲🇾 B1\n🇲🇾🇹🇭 C1'
-                '\n🇹🇭 A2/A10\n🇮🇩 D1\n国旗未注明 X')
+                '\n🇹🇭 A2/A10\n🇮🇩 D1\n国旗未注明 X\n\n最后更新：11/02/2028 12:15:00am（马来西亚时间）')
         for user in [OWNER, VIEWER]:
             self.assertTrue(self.private(user, '/NoW@TestBot'))
             self.assertEqual(self.wire.call_args.args[1]['text'], text)
@@ -251,7 +251,7 @@ class TestOvernightBook(unittest.TestCase):
         self.assertEqual(self.wire.call_args.args[1]['text'], text.replace('\n🇮🇩 D1', ''))
         self.db.set_duty(DAY, [])
         self.assertTrue(self.private(VIEWER, '/Now'))
-        self.assertEqual(self.wire.call_args.args[1]['text'], 'Now\n暂无')
+        self.assertEqual(self.wire.call_args.args[1]['text'], booking._stamp_board('Now\n暂无', CLOCK))
         self.wire.reset_mock()
         self.assertFalse(self.private(12, '/now'))
         self.assertFalse(self.private(VIEWER, '/now', **{'from': {'id': OWNER}}))

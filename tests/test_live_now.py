@@ -1,3 +1,4 @@
+import json
 import os
 import unittest
 from unittest.mock import patch
@@ -70,6 +71,56 @@ class LiveNowTest(unittest.TestCase):
         method, payload = self.wire.call_args.args
         self.assertEqual((method, payload['message_id']), ('editMessageText', 112))
         self.assertNotEqual(payload['text'], previous['text'])
+
+    def test_timestamp_and_history_track_each_confirmed_status_change(self):
+        booking.datetime.now.return_value = at(13,3,5)
+        self.query('/now', 10, 101)
+        self.assertTrue(self.wire.call_args.args[1]['text'].endswith('1:03:05pm（马来西亚时间）'))
+        self.post('275', 20, '1/250', at(13,4,37), sender=fixture.WORKER)
+        booking.datetime.now.return_value = at(13,4,41)
+        edited, = self.edits(at(13,4,41))
+        self.assertTrue(edited[1].endswith('1:04:41pm（马来西亚时间）'))
+        self.assertEqual(self.edits(at(13,5)), [])
+        self.post('275', 21, 'Out 1', at(13,20,42), sender=fixture.WORKER)
+        booking.datetime.now.return_value = at(13,20,43)
+        self.edits(at(13,20,43))
+        rows = self.db._db.execute("""SELECT h.*,c.old_state,c.new_state FROM availability_board_changes c
+                                  JOIN availability_board_history h ON h.id=c.event WHERE code='275' ORDER BY h.id""").fetchall()
+        self.assertEqual([(r['old_state'],r['new_state']) for r in rows],
+                         [(None,'有空'),('有空','最早 2:04pm'),('最早 2:04pm','有空')])
+        self.assertEqual(rows[1]['after_pages'],rows[2]['before_pages'])
+        self.assertEqual(rows[-1]['stamp'],int(at(13,20,43).timestamp()))
+        self.assertEqual(rows[-1]['mid'],101)
+
+    def test_old_board_gets_one_baseline_stamp_and_no_false_worker_change(self):
+        self.query('/now',10,101)
+        row = self.db._db.execute("SELECT pages FROM live_availability").fetchone()
+        pages = json.loads(row[0])
+        pages[0][1] = booking._BOARD_FOOTER.sub('',pages[0][1])
+        self.db._db.execute("UPDATE live_availability SET pages=?",(json.dumps(pages),))
+        self.assertEqual(len(self.edits(fixture.fixture.CLOCK)),1)
+        self.assertEqual(self.edits(fixture.fixture.CLOCK),[])
+        event=self.db._db.execute("SELECT max(id) FROM availability_board_history").fetchone()[0]
+        self.assertFalse(self.db._db.execute("SELECT 1 FROM availability_board_changes WHERE event=?",(event,)).fetchone())
+
+    def test_uncertain_edit_reuses_exact_timestamp_and_logs_only_once(self):
+        self.query('/ovn',10,101)
+        self.post('275',20,'1/250',at(13,4),sender=fixture.WORKER)
+        self.wire.side_effect = booking.SendUncertain('timeout')
+        self.edits(at(13,4))
+        pending = self.db._db.execute("SELECT * FROM availability_board_history WHERE status='pending'").fetchone()
+        self.assertIsNotNone(pending)
+        self.wire.side_effect = None
+        booking.datetime.now.return_value = at(13,5)
+        self.boards = booking._LiveAvailabilityBoards(self.db,self.bot.tg,81,'testbot')
+        self.assertEqual(self.edits(at(13,5)),[(101,pending['proposed_text'])])
+        row=self.db._db.execute("SELECT * FROM availability_board_history WHERE id=?",(pending['id'],)).fetchone()
+        self.assertEqual((row['status'],row['confirmed_at']),('confirmed',int(at(13,5).timestamp())))
+
+    def test_index_understands_named_workers_mixed_flags_and_mirror(self):
+        page = 'Ovn list\n🇲🇾🇹🇭 251/MM\n🇹🇭 950👉5:03pm\n\nMirror 等待\n国旗未注明 A1/A10'
+        self.assertEqual(booking._board_states([[1,booking._stamp_board(page,at(13))]]),
+                         {'251':'有空','MM':'有空','950':'最早 5:03pm','A1':'Mirror 等待','A10':'Mirror 等待'})
 
     def test_rate_limit_does_not_lose_update(self):
         self.query('/now', 10, 101)
