@@ -1237,7 +1237,7 @@ class Ledger:
         self.numeric_checkin_scopes = _load_numeric_checkin_scopes(_CHECKIN_SCOPE_FILE)
         self.availability_changed = threading.Event()
         self._closing = False
-        self._stop_review_worker = None
+        self._stop_board_worker = None
         self._db = sqlite3.connect(
             path, isolation_level=None, timeout=15, check_same_thread=False
         )
@@ -1528,6 +1528,12 @@ class Ledger:
                 db.execute("""UPDATE work_order_reviews SET hold_ends=(posted/60)*60+3600
                     WHERE reason='checkin' AND closed=0 AND posted<=CAST(strftime('%s','now') AS INTEGER)
                     AND (posted/60)*60+3600>CAST(strftime('%s','now') AS INTEGER)""")
+            if "automatic_outcome" not in columns:
+                db.execute("ALTER TABLE work_order_reviews ADD COLUMN automatic_outcome TEXT")
+            # A recognized check-in is itself evidence of occupancy, even when no
+            # appointment can be linked. Closing its case must not release the hold.
+            db.execute("""UPDATE work_order_reviews SET closed=1, automatic_outcome='checkin_hold'
+                          WHERE closed=0 AND reason='checkin' AND hold_ends IS NOT NULL""")
             # Review completion is administrative. Occupancy follows the original
             # Telegram minute until expiry or a booking linked to this same event.
             db.execute("""CREATE INDEX IF NOT EXISTS work_review_checkins
@@ -1556,7 +1562,7 @@ class Ledger:
     def close(self):
         with self._lock:
             self._closing = True
-            stop_worker = self._stop_review_worker
+            stop_worker = self._stop_board_worker
         if stop_worker:
             stop_worker()
         with self._lock:
@@ -1793,6 +1799,9 @@ class Ledger:
                 (chat, mid, day, posted, group_code, foreign_code, reason, (posted // 60 * 60 + hold_minutes * 60) if hold_hour else None))
             if inserted.rowcount:
                 db.execute("INSERT INTO work_review_alerts(case_id,topic) VALUES(?,?)", (inserted.lastrowid, topic))
+                if hold_hour:
+                    db.execute("UPDATE work_order_reviews SET closed=1, automatic_outcome='checkin_hold' WHERE id=?",
+                               (inserted.lastrowid,))
                 if identity:
                     db.execute("INSERT INTO review_visit_signals(case_id,sender,topic,job,amount) VALUES(?,?,?,?,?)",
                                (inserted.lastrowid, *identity))
@@ -1844,28 +1853,12 @@ class Ledger:
             if linked.rowcount:
                 db.execute("UPDATE work_order_reviews SET closed=1 WHERE id=?", (case["id"],))
 
-    def claim_review_alert(self, now):
-        stamp = _timestamp(now)
-        criteria = (stamp, duty_day(now).isoformat())
-        select = """SELECT r.*,a.topic FROM work_review_alerts a
-                    JOIN pending_work_order_reviews r ON r.id=a.case_id
-                    JOIN routes bound ON bound.code=r.group_code AND bound.target=r.chat
-                    WHERE a.sent=0 AND a.retry_at<=? AND r.day=?
-                      AND NOT EXISTS (SELECT 1 FROM routes other WHERE other.target=r.chat AND other.code!=bound.code)
-                    ORDER BY a.case_id LIMIT 1"""
-        with self._lock:
-            if not self._db.execute(select, criteria).fetchone():
-                return None
-            with self._write() as db:
-                row = db.execute(select, criteria).fetchone()
-                if row:
-                    db.execute("UPDATE work_review_alerts SET retry_at=? WHERE case_id=?", (stamp + 300, row["id"]))
-                return row
-
-    def finish_review_alert(self, row, *, retry_at=None):
+    def archive_past_signals(self, day):
+        # Keep evidence for history. Never invent a booking for an expired,
+        # ambiguous message and never alter its availability interval.
         with self._write() as db:
-            db.execute("UPDATE work_review_alerts SET sent=?,retry_at=? WHERE case_id=? AND sent=0",
-                       (int(retry_at is None), retry_at or 0, row["id"]))
+            db.execute("""UPDATE work_order_reviews SET closed=1, automatic_outcome='archived'
+                          WHERE closed=0 AND day<?""", (day.isoformat(),))
 
     def close_order_review(self, case_id):
         with self._write() as db:
@@ -2483,6 +2476,8 @@ class Ledger:
                 pending = db.execute("""SELECT r.id,r.posted FROM work_order_reviews r JOIN review_visit_signals v
                     ON v.case_id=r.id WHERE r.chat=? AND r.group_code=? AND r.day=? AND v.sender=? AND v.topic=?
                     AND v.checkout_mid IS NULL AND r.message_id<? AND r.posted<=? AND r.hold_ends>?
+                    AND NOT EXISTS (SELECT 1 FROM work_ovn_receipts p JOIN bookings b ON b.id=p.booking_id
+                        WHERE p.chat=r.chat AND p.message_id=r.message_id AND b.code=r.group_code AND b.target_chat=r.chat)
                     AND (? IS NULL OR r.message_id=?) AND (? IS NULL OR v.job=?)
                     AND (? IS NULL OR v.amount IS NULL OR v.amount=?) LIMIT 2""",
                     (chat,code,day,sender,topic,mid,posted,stamp,reference,reference,job,job,price,price)).fetchall()
@@ -2540,7 +2535,19 @@ class Ledger:
                     AND NOT EXISTS(SELECT 1 FROM work_outcalls o WHERE o.booking_id=b.id)
                     AND NOT EXISTS(SELECT 1 FROM work_extensions e WHERE e.chat=b.source_chat AND e.message_id=b.source_message)
                     LIMIT 2""", (code,chat,amount,bare_in and amount is None,stamp if requests and not minutes else stamp+900,stamp)).fetchall()
-            if len(matches) > 1 or not matches and not requests:
+            quoted_mid = None
+            if not matches and not requests and reference and not choices and 0 < reference < mid:
+                # A native check-in replying to a missed original can recover it
+                # atomically, using the same parser and arrival window as a known order.
+                order = _quoted_work_order(message, reply)
+                if order and order.code == code and Decimal(order.amount) > 0 and amount in (None, order.amount):
+                    scheduled = _timestamp(order.start)
+                    duration = order.minutes or 60
+                    if scheduled <= stamp + 900 and stamp < scheduled + duration * 60:
+                        quoted_mid = reference
+                        amount = order.amount
+                        minutes = minutes or duration
+            if len(matches) > 1 or not (matches or requests or quoted_mid):
                 return False
             if minutes:
                 end = stamp + minutes * 60
@@ -2561,7 +2568,7 @@ class Ledger:
                 seconds = minutes * 60 if minutes else row["ends"] - row["starts"]
                 db.execute("UPDATE bookings SET starts=?,ends=? WHERE id=?", (stamp,stamp+seconds,bid))
             else:
-                original = requests[0]["mid"]
+                original = requests[0]["mid"] if requests else quoted_mid
                 if self.lookup(chat, original) or db.execute(
                         "SELECT 1 FROM work_ovn_receipts WHERE chat=? AND message_id=?", (chat,original)).fetchone():
                     return False
@@ -3674,7 +3681,7 @@ HELP = (
     "发 /ovn 查上午 11 点至次日凌晨 3 点前可以开单、连续有空 8 小时的当班编号。\n"
     "授权账号也可以私聊发 /now 查当前空档，发 /ovn 查过夜空档，发 /ovnbook 查看本营业日已订过夜单，点「复制表格」复制。\n"
     "在工作编号群直接回复原预约「取消」或「cc」，即可释放该编号的时段。\n"
-    "疑似漏单、撞期或编号对不上时，机器人会在收到原单的工作群回复提醒。私聊发 /review 可查本营业日的待核对原单。\n"
+    "签到会自动匹配预约，找不到唯一原单也会从签到时间占位。私聊 /review 可查本营业日的异常记录。\n"
     "在新 SP 群的 JCIQ 话题发 /sp 开启 OVN 来源匹配，发 /unsp 解除本话题的单独绑定。\n"
     "在早班名单群中回复一份原名单，发 /rosterfeed。这个群里任何人发布的名单都能更新排班。\n"
     "负责人可用 /duty 查看当班名单，用 /duty 编号 编号 更新整份名单。\n"
@@ -4097,8 +4104,6 @@ class BookingBot:
                 self.reply(message, page)
                 page = heading
             page += "\n" + line
-        if schedule.status == "ok":
-            page += self.private_review_note(message, day, {code})
         self.reply(message, page)
 
     def show_now(self, message, duration):
@@ -4272,18 +4277,9 @@ class BookingBot:
         ready = [(code, flags) for code, flags, start in rows if start == current and code not in waiting]
         later = [(code, flags or "", start) for code, flags, start in rows if start > current and code not in waiting]
         mirror = [(code, flags) for code, flags, _ in rows if code in waiting]
-        note = self.private_review_note(message, duty_day(now), {code for code, _, _ in rows})
-        self.reply_grouped_codes(message, heading, ready, later=later, mirror=mirror, note=note)
+        self.reply_grouped_codes(message, heading, ready, later=later, mirror=mirror)
 
-    def private_review_note(self, message, day, codes):
-        if not codes or not can_view_overnight_orders(message, self.owner, self.report_user_id):
-            return ""
-        affected = codes.intersection(r["group_code"] for r in self.db.open_order_reviews(day))
-        if not affected:
-            return ""
-        return "\n\n待核对 · " + "、".join(sorted(affected)) + " 工作群有待核对的原单。发 /review 查看原消息。"
-
-    def reply_grouped_codes(self, message, heading, rows, *, later=(), mirror=(), note=""):
+    def reply_grouped_codes(self, message, heading, rows, *, later=(), mirror=()):
         if not rows and not later and not mirror:
             self.reply(message, heading + "\n暂无")
             return
@@ -4324,8 +4320,6 @@ class BookingBot:
             section = "\n\nMirror 等待"
             append(section, section)
             append_groups(mirror, section)
-        if note:
-            append(note, note)
         for page in pages:
             self.reply(message, page)
 
@@ -4634,8 +4628,10 @@ class BookingBot:
             codes = self.db.work_codes(chat)
             if len(codes) == 1:
                 self.db.flag_checkin_review(message, codes[0], body)
-        elif result == "ambiguous":
-            self.reply(message, "本群有多条 Mirror 等待确认，请直接回复对应的原单。")
+        elif result == "ambiguous" and (numbered or priced or checkin.casefold() == "in"):
+            codes = self.db.work_codes(message["chat"]["id"])
+            if len(codes) == 1:
+                self.db.flag_checkin_review(message, codes[0], body)
         return result != "unmatched"
 
     def review_unhandled_work_signal(self, message):
@@ -4749,9 +4745,8 @@ class BookingBot:
         observed = self._apply_work_order(message, edited=edited)
         if not observed and not edited and not message.get("edit_date"):
             self.review_unhandled_work_signal(message)
-            if code and personal and signal is None and self.db.note_possible_checkin(message, code, *personal):
-                self.reply(message, f"「{personal[0]}」是签到吗？如果是，请回复你自己的原消息发 in。"
-                                    "本次从原消息时间算。Check-in? Reply to your own original message with in.")
+            if code and personal and signal is None:
+                self.db.note_possible_checkin(message, code, *personal)
         return observed
 
     def _apply_work_order(self, message, *, edited):
@@ -5152,10 +5147,16 @@ class _LiveAvailabilityBoards:
     def run(self, stopped):
         wake = self.db.availability_changed
         print("Now / Ovn 名单自动更新已启动", flush=True)
+        archived_day = None
         while not stopped.is_set():
             wake.clear()
             try:
-                self.refresh(datetime.now(MYT), stopped)
+                now = datetime.now(MYT)
+                day = duty_day(now)
+                if day != archived_day:
+                    self.db.archive_past_signals(day)
+                    archived_day = day
+                self.refresh(now, stopped)
             except Exception:
                 log.exception("Now / Ovn 名单刷新失败，将重试。")
             now = datetime.now(MYT).timestamp()
@@ -5329,67 +5330,30 @@ def install(bot, owner_id=None):
 
     roster_content = ["text", "photo", "video", "animation", "document"]
 
-    def send_review_alerts(stopped=None):
-        # This runs outside the ordered database update and outside the write lock.
-        for _ in range(4):
-            if stopped is not None and stopped.is_set():
-                return
-            now = datetime.now(MYT)
-            row = db.claim_review_alert(now)
-            if row is None:
-                return
-            text = f"⚠️ {row['group_code']} · 核对单 #{row['id']}\n{BookingBot.review_reason(row)}"
-            topic = row["topic"] if row["topic"] and row["topic"] > 1 else None
-            try:
-                client.send(row["chat"], text, reply_to=row["message_id"],
-                            message_thread_id=topic, require_reply=True)
-            except SendRejected as error:
-                delay = error.retry_after or (3600 if error.code in (400,403) else 60)
-                db.finish_review_alert(row, retry_at=_timestamp(now) + max(1, delay))
-                return
-            except SendUncertain:
-                # Keep the lease and retry the same case after its lease expires.
-                return
-            db.finish_review_alert(row)
-
-    # Start the retry loop only while the live receiver is polling. Merely opening
-    # a ledger for a backfill or installing a test host must never send queued alerts.
     polling = getattr(bot, "infinity_polling", None)
     if callable(polling):
-        def poll_with_review_alerts(*args, **kwargs):
+        def poll_with_live_boards(*args, **kwargs):
             stopped = threading.Event()
-
-            def retry_alerts():
-                while not stopped.is_set():
-                    try:
-                        send_review_alerts(stopped)
-                    except Exception:
-                        log.exception("待核对提醒发送失败，下次重试。")
-                    stopped.wait(30)
-
-            thread = threading.Thread(target=retry_alerts, name="booking-review-alerts", daemon=True)
 
             live_thread = threading.Thread(target=boards.run, args=(stopped,), name="booking-now-boards", daemon=True)
 
             def stop_worker():
                 stopped.set()
                 db.availability_changed.set()
-                thread.join()
                 live_thread.join()
 
             with db._lock:
                 if db._closing:
                     raise RuntimeError("预约数据库已关闭。")
-                thread.start()
                 live_thread.start()
-                db._stop_review_worker = stop_worker
+                db._stop_board_worker = stop_worker
             try:
                 return polling(*args, **kwargs)
             finally:
                 stop_worker()
                 with db._lock:
-                    db._stop_review_worker = None
-        bot.infinity_polling = poll_with_review_alerts
+                    db._stop_board_worker = None
+        bot.infinity_polling = poll_with_live_boards
 
     def observe_group_message(message, edited=False):
         try:
@@ -5400,9 +5364,6 @@ def install(bot, owner_id=None):
                 handler.observe_work_order(message.json, edited=edited)
             else:
                 prepared.flush(handler.tg)
-            data = message.json
-            if group(data) and not (data.get("text") or "").lstrip().startswith("/"):
-                send_review_alerts()
         except Exception as error:
             log.exception("群内登记同步失败（%s）。", type(error).__name__)
         # A roster may contain photos also needed by the existing forwarder.

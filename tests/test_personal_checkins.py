@@ -24,8 +24,9 @@ class PersonalCheckinTest(unittest.TestCase):
 
     def test_sender_confirmation_backdates_and_keeps_order_duration(self):
         order = self.post('263', 10, 'Booking 263 at 1pm RM320 2hrs', at(12))
+        self.wire.reset_mock()
         unknown = self.post('263', 11, 'zip', at(13, 2), reply_to_message=order)
-        self.assertIn('是签到吗', self.wire.call_args.args[1]['text'])
+        self.wire.assert_not_called()
         self.assertEqual(self.db.upcoming('263', at(11))[0].start, at(13))
         # Telegram does not supply the nested reply to the order.
         anchor = {k:v for k,v in unknown.items() if k != 'reply_to_message'}

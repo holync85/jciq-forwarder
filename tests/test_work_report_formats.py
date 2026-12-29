@@ -32,7 +32,7 @@ class WorkReportFormatsTest(unittest.TestCase):
         self.post('263', 12, 'Fn6.7/615', at(13, 26))
         self.bot.handle(checkin)
         self.assertIn('263', self.db.available_codes(at(13, 26), 60))
-        self.assertEqual(len(self.db.open_order_reviews(fixture.fixture.DAY)),1)
+        self.assertFalse(self.db.open_order_reviews(fixture.fixture.DAY))
 
     def test_recognized_range_uses_existing_reservation_duration(self):
         self.post('263', 10, 'Booking 263 at 1pm RM615 2hrs', at(12))
@@ -72,10 +72,10 @@ class WorkReportFormatsTest(unittest.TestCase):
         self.assertTrue({'222','263'}.issubset(self.db.available_codes(at(12),60)))
         for mid, text in enumerate(('1/345/Tf','2/345tf','3/345'), 20):
             self.post('263', mid, text, at(13, mid), sender=fixture.WORKER)
-            case = self.db.open_order_reviews(fixture.fixture.DAY)[-1]
+            case = self.db._db.execute("SELECT hold_ends FROM work_order_reviews WHERE automatic_outcome='checkin_hold' ORDER BY id DESC LIMIT 1").fetchone()
             self.assertEqual(case['hold_ends'],int(at(14,mid).timestamp()))
         self.post('263', 30, 'Out 3', at(13, 50), sender=fixture.WORKER)
-        self.assertEqual(self.db.open_order_reviews(fixture.fixture.DAY)[-1]['hold_ends'],int(at(13,50).timestamp()))
+        self.assertEqual(self.db._db.execute("SELECT hold_ends FROM work_order_reviews WHERE automatic_outcome='checkin_hold' ORDER BY id DESC LIMIT 1").fetchone()['hold_ends'],int(at(13,50).timestamp()))
 
     def test_wrong_code_cannot_use_private_numeric_format(self):
         self.db.numeric_checkin_scopes = {('222', fixture.ROOMS['263'], fixture.WORKER['id'])}
@@ -100,3 +100,25 @@ class WorkReportFormatsTest(unittest.TestCase):
             parsed = booking.parse_order(booking._ordinary_work_line(form), at(16))
             self.assertEqual((parsed.minutes, parsed.amount, parsed.start), (minutes, '315', at(16,45)))
         self.assertIsNone(booking._retime_clock({'text':'Change 5pm later?', 'date':int(at(16).timestamp())}))
+
+    def test_native_checkin_can_recover_a_missed_original_and_checkout_early(self):
+        when = at(16)
+        original = {'chat': {'id': fixture.ROOMS['263'], 'type':'supergroup'}, 'message_id': 30,
+                    'date': int(when.timestamp()), 'text': '263 4.45pm\n2h3s 415', 'from':fixture.SOURCE}
+        for _ in range(2):
+            self.post('263', 31, 'In3/415', at(16,41), sender=fixture.WORKER, reply_to_message=original)
+        b, = self.db.upcoming('263', at(16))
+        self.assertEqual((b.start,b.end,b.amount), (at(16,41),at(18,41),'415'))
+        self.assertEqual(self.db.lookup(fixture.ROOMS['263'],30).id,b.id)
+        self.post('263', 32, 'Out 3', at(17,7), sender=fixture.WORKER)
+        self.assertEqual(self.db.get(b.id).end,at(17,7))
+        self.assertFalse(self.db.open_order_reviews(fixture.fixture.DAY))
+
+    def test_unmatched_signal_updates_status_without_any_review_message(self):
+        self.wire.reset_mock()
+        self.host.dispatch('In3/415', chat=fixture.ROOMS['263'], mid=78, **{'from':fixture.WORKER})
+        self.wire.assert_not_called()
+        self.assertFalse(self.db.open_order_reviews(fixture.fixture.DAY))
+        case, = self.db._db.execute("SELECT closed,automatic_outcome,hold_ends FROM work_order_reviews")
+        self.assertEqual((case['closed'],case['automatic_outcome']), (1,'checkin_hold'))
+        self.assertIsNotNone(case['hold_ends'])

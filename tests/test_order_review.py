@@ -88,14 +88,14 @@ class OrderReviewTest(unittest.TestCase):
         self.assertNotIn('t.me/', self.view())
         self.assertEqual(self.db.upcoming('299', self.posted), [])
 
-    def test_query_warning_is_private_and_clears_when_the_original_is_linked(self):
+    def test_queries_stay_quiet_and_private_audit_clears_when_original_is_linked(self):
         flags = {'299': ('🇹🇭', True), '280': ('🇹🇭', True)}
         self.db.import_duty(fixture.DAY, list(flags), 100, 1, 100,
                             windows=dict.fromkeys(flags, (at(11), at(27))), overnight=flags)
         self.host.dispatch('280 316pm\n260', chat=ROOM, mid=41)
         for cmd in ('/now', '/times 5pm', '/ovn', '/list 299'):
             self.assertTrue(self.private(fixture.VIEWER, cmd))
-            self.assertIn('/review', self.wire.call_args.args[1]['text'])
+            self.assertNotIn('/review', self.wire.call_args.args[1]['text'])
             self.assertTrue(self.host.dispatch(cmd, chat=fixture.DESK))
             self.assertNotIn('/review', self.wire.call_args.args[1]['text'])
         self.assertTrue(self.private(fixture.VIEWER, '/list 280'))

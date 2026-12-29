@@ -8,14 +8,20 @@ class UnhandledWorkSignalTest(unittest.TestCase):
     setUp = mirror.MirrorWaitTest.setUp
     post = mirror.MirrorWaitTest.post
 
+    def signals(self):
+        return self.db._db.execute("SELECT * FROM work_order_reviews WHERE day=? ORDER BY id",
+                                   (mirror.fixture.DAY.isoformat(),)).fetchall()
+
     def reviews(self):
         return [(r['group_code'], r['message_id'], r['reason'])
-                for r in self.db.open_order_reviews(mirror.fixture.DAY)]
+                for r in self.signals()]
 
     def test_unmatched_priced_checkin_blocks_immediately_until_original_hour_ends(self):
         self.post('263', 10, 'in1/250', at(12, 33, 49))
         self.post('263', 10, 'in1/250', at(12, 33, 49))
-        case, = self.db.open_order_reviews(mirror.fixture.DAY)
+        case, = self.signals()
+        self.assertEqual(case["automatic_outcome"], "checkin_hold")
+        self.assertFalse(self.db.open_order_reviews(mirror.fixture.DAY))
         self.assertEqual(case['hold_ends'], int(at(13, 33).timestamp()))
         for command in ('/now', '/times 12.36pm', '/ovn'):
             self.post(None, 20, command, at(12, 36), sender={'id': mirror.fixture.OWNER})

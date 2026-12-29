@@ -48,7 +48,7 @@ class LiveNowTest(unittest.TestCase):
         for _, text in self.edits(at(13, 20, 45)):
             self.assertIn('/275/', text)
         self.assertEqual(self.wire.call_count, 2)
-        self.assertTrue(self.db.open_order_reviews(fixture.fixture.DAY))
+        self.assertFalse(self.db.open_order_reviews(fixture.fixture.DAY))
 
     def test_checkout_respects_next_booking_and_each_query_duration(self):
         self.query('/now', 10, 101)
@@ -170,7 +170,7 @@ class LiveNowTest(unittest.TestCase):
         self.assertEqual(set(texts), {101,102,201,202})
         for mid, text in texts.items():
             self.assertIn('275👉2pm', text)
-            self.assertEqual('待核对' in text, mid >= 200)
+            self.assertNotIn('待核对', text)
         self.assertEqual(self.wire.call_count, 4)
 
     def test_previous_now_subscription_migrates_and_remains_independent(self):
