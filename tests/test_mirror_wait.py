@@ -111,6 +111,29 @@ class MirrorWaitTest(unittest.TestCase):
                       self.db.worker_schedule('263', fixture.DAY).slots)
         self.assertEqual(self.db.overnight_orders(fixture.DAY)[0].codes, ('263',))
 
+    def test_arrival_last_and_session_checkin_use_the_original_clock(self):
+        self.post('263', 12, '263 260  4.40到', at(15,32))
+        row, = self.db.upcoming('263', at(11))
+        self.assertEqual((row.start,row.end), (at(16,40),at(17,40)))
+        self.post('263', 14, 'In3/2s/260', at(16,43))
+        self.assertEqual((self.db.get(row.id).start,self.db.get(row.id).end), (at(16,43),at(17,43)))
+        self.post('263', 15, 'Out3/2s/260', at(17,12))
+        self.assertEqual(self.db.get(row.id).end, at(17,12))
+        self.post('299', 17, '299 260  11.40到', at(11,5))
+        self.assertFalse(self.db.upcoming('299', at(11)))
+
+    def test_bare_cc_only_closes_contiguous_local_mirror(self):
+        offer = self.post('299', 10, '280 1s mirror R', at(15,23))
+        self.post('299', 11, 'Nami', at(15,24), entities=[{'type':'text_mention','offset':0,'length':4}])
+        self.post('299', 12, 'Ok', at(15,25), sender=WORKER)
+        self.post('299', 13, 'Cc', at(15,29), sender=WORKER)
+        self.assertFalse(self.db.mirror_waiting_codes(at(15,29)))
+        self.post('299', 20, '280 1s mirror R', at(15,30))
+        self.post('299', 21, '299 5pm 250', at(15,31))
+        self.post('299', 22, 'Cc', at(15,32))
+        self.assertIn('299', self.db.mirror_waiting_codes(at(15,32)))
+        self.assertEqual(len(self.db.upcoming('299', at(11))), 1)
+
     def test_local_wait_no_see_and_duplicate_forward(self):
         forward = {'type': 'user', 'sender_user': SOURCE, 'date': int(at(18).timestamp())}
         self.post('299', 10, OFFER, at(18))

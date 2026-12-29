@@ -543,6 +543,8 @@ def _historical_work_signal(text):
         body = body[:duration.start()]
     # Keep the three-person indicator distinct from a decimal/list job number.
     body = re.sub(r"(?<=\d)\.3p(?=/|$)", "", body)
+    # In3/2s/320 reports job 3, two sessions and RM320. Only hours set duration.
+    body = re.sub(r"(?<=\d)\s*/\s*[1-9]\d?\s*s\s*/\s*(?=(?:rm\s*)?[1-9]\d{1,5}$)", "/", body)
     match = _HISTORY_PREFIX.fullmatch(body) or _HISTORY_POSTFIX.fullmatch(body)
     if not match:
         return None
@@ -681,7 +683,12 @@ def _is_work_order_note(line):
     return all(_WORK_NOTE_VALUE.fullmatch(value.strip()) for value in values)
 
 
-def _ordinary_work_line(text, *, allow_source=True):
+_ARRIVAL_LAST = re.compile(
+    rf"(?P<code>{_CODE})\s+(?:rm\s*)?(?P<price>[1-9]\d{{1,5}})\s+"
+    r"(?P<hour>\d{1,2})[.:](?P<minute>[0-5]\d)\s*(?P<period>am|pm)?\s*到", _FLAGS)
+
+
+def _ordinary_work_line(text, *, allow_source=True, posted=None):
     """Normalize an ordinary native work order for the shared booking parser."""
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     while len(lines) > 1 and _is_work_order_note(lines[-1]):
@@ -702,6 +709,24 @@ def _ordinary_work_line(text, *, allow_source=True):
         line = lines[1]
     else:
         return None
+    arrival = _ARRIVAL_LAST.fullmatch(line)
+    if arrival and type(posted) is int:
+        sent = datetime.fromtimestamp(posted, MYT).replace(second=0,microsecond=0)
+        hour, minute = int(arrival["hour"]), int(arrival["minute"])
+        period = (arrival["period"] or "").lower()
+        if period and 1 <= hour <= 12:
+            hours = [hour%12 + 12*(period == "pm")]
+        elif not period and 0 <= hour < 24:
+            hours = [hour%12, hour%12+12] if 1 <= hour <= 12 else [hour]
+        else:
+            return None
+        day = duty_day(sent)
+        options = [datetime.combine(day + timedelta(days=h<3), time(h,minute), MYT)
+                   for h in hours if h >= 11 or h < 3]
+        upcoming = [t for t in options if t >= sent]
+        if len(upcoming) == 1:
+            return f"{arrival['code']} {upcoming[0]:%Y-%m-%d %H:%M} {arrival['price']}"
+        return None
     match = _WORK_TIME_LAST.fullmatch(line) or _WORK_SESSIONS_LAST.fullmatch(line) or _WORK_TIME_FIRST.fullmatch(line)
     if match:
         return f"{match['code']} {match['clock']} {match['price']} {match['duration']}{match['unit']}"
@@ -715,7 +740,7 @@ def _quoted_work_order(message, original):
             or (source_topic(original) or 1) != (source_topic(message) or 1)):
         return None
     text = original.get("text") or ""
-    line = _ordinary_work_line(text)
+    line = _ordinary_work_line(text, posted=posted)
     if line and not _NONBOOKING.search(text):
         try:
             order = parse_order(line, datetime.fromtimestamp(posted, MYT))
@@ -1448,6 +1473,11 @@ class Ledger:
             CREATE TABLE IF NOT EXISTS mirror_copies (
                 chat INTEGER NOT NULL, mid INTEGER NOT NULL, original INTEGER NOT NULL,
                 PRIMARY KEY(chat,mid), FOREIGN KEY(chat,original) REFERENCES mirror_offers(chat,mid)
+            );
+            CREATE TABLE IF NOT EXISTS mirror_short_context (
+                chat INTEGER NOT NULL, topic INTEGER NOT NULL, original INTEGER NOT NULL,
+                last_mid INTEGER NOT NULL, PRIMARY KEY(chat,topic),
+                FOREIGN KEY(chat,original) REFERENCES mirror_offers(chat,mid)
             );
             CREATE TABLE IF NOT EXISTS mirror_questions (
                 chat INTEGER NOT NULL, mid INTEGER NOT NULL, original INTEGER NOT NULL,
@@ -2292,6 +2322,10 @@ class Ledger:
                          (chat,topic,origin)).fetchone()
         if row:
             db.execute("INSERT OR IGNORE INTO mirror_copies VALUES(?,?,?)",(chat,mid,row["mid"]))
+            if codes is None and mid == row["mid"]:
+                db.execute("""INSERT INTO mirror_short_context VALUES(?,?,?,?)
+                        ON CONFLICT(chat,topic) DO UPDATE SET original=excluded.original,last_mid=excluded.last_mid
+                        WHERE excluded.original>mirror_short_context.last_mid""", (chat,topic,mid,mid))
             if row["booking_id"]:
                 db.execute("INSERT OR IGNORE INTO work_ovn_receipts VALUES(?,?,?)",(chat,mid,row["booking_id"]))
         return True
@@ -2301,6 +2335,44 @@ class Ledger:
             return self._db.execute("""SELECT o.* FROM mirror_copies c JOIN mirror_candidate_status o
                          ON o.chat=c.chat AND o.mid=c.original WHERE c.chat=? AND c.mid=? AND o.topic=?""",
                          (chat,mid,topic or 0)).fetchone()
+
+    def short_mirror_followup(self, message, text):
+        """Bare CC must follow an uninterrupted local offer and its acknowledgements."""
+        if message.get("reply_to_message") or not _direct_worker_author(message):
+            return False
+        chat, mid, posted = message["chat"]["id"], message["message_id"], message["date"]
+        topic = source_topic(message) or 0
+        cancel = text.casefold() in {"cc", "取消"}
+        mentions = message.get("entities") or []
+        addressed = any(e.get("type") in ("mention", "text_mention") and e.get("offset")==0
+                        and e.get("length")==len(text.encode("utf-16-le"))//2 for e in mentions)
+        if not (cancel or addressed or text.casefold() in {"ok","okay","r","ok ka","ok na"}):
+            return False
+        with self._write() as db:
+            if cancel and db.execute("""SELECT 1 FROM mirror_offers WHERE chat=? AND topic=? AND close_mid=?
+                                        AND closed=? AND closed_by=? AND close_reason='cancelled'""",
+                                     (chat,topic,mid,posted,message["from"]["id"])).fetchone():
+                return True
+            last = db.execute("""SELECT c.last_mid,o.* FROM mirror_short_context c
+                    JOIN mirror_candidate_status o ON o.chat=c.chat AND o.mid=c.original
+                    JOIN routes r ON r.target=o.chat AND r.code=o.code
+                    WHERE c.chat=? AND c.topic=? AND c.last_mid=? AND o.closed IS NULL
+                      AND o.peer_checkin IS NULL AND o.booking_id IS NULL AND o.day=?
+                      AND o.posted BETWEEN ? AND ?""", (chat,topic,mid-1,
+                        duty_day(datetime.fromtimestamp(posted, MYT)).isoformat(),posted-900,posted)).fetchone()
+            if last is None or self.work_codes(chat)!=[last["code"]]:
+                return False
+            if cancel:
+                other = db.execute("""SELECT 1 FROM mirror_candidate_status WHERE chat=? AND topic=?
+                        AND day=? AND mid<>? AND closed IS NULL AND peer_checkin IS NULL LIMIT 1""",
+                        (chat,topic,last["day"],last["mid"])).fetchone()
+                if other:
+                    return False
+                db.execute("""UPDATE mirror_offers SET closed=?,close_mid=?,closed_by=?,close_reason='cancelled'
+                            WHERE chat=? AND mid=?""", (posted,mid,message["from"]["id"],chat,last["mid"]))
+                return True
+            db.execute("UPDATE mirror_short_context SET last_mid=? WHERE chat=? AND topic=?", (mid,chat,topic))
+        return False
 
     def record_mirror_question(self, message):
         reply = message.get("reply_to_message") or {}
@@ -4453,7 +4525,7 @@ class BookingBot:
             self.reply(message, "请直接回复本工作群的普通预约原消息，只发 /record。")
             return
         text = original.get("text") or ""
-        line = _ordinary_work_line(text)
+        line = _ordinary_work_line(text, posted=posted)
         try:
             order = parse_order(line, datetime.fromtimestamp(posted, MYT)) if line and not _NONBOOKING.search(text) else None
         except OrderError as error:
@@ -4855,6 +4927,8 @@ class BookingBot:
         text = (message.get("text") or "").strip()
         if (not edited and not message.get("edit_date") and message.get("date")
                 and _direct_worker_author(message, allow_quote=True)):
+            if self.db.short_mirror_followup(message, text):
+                return True
             trial = re.fullmatch(r"(?:(?P<h>\d{1,2})(?:[.:](?P<m>\d{2}))?\s*(?P<p>am|pm|点|點)(?:那单|那單)?\s*)?(?:cc|取消)", text, _FLAGS)
             if trial:
                 hours = None
@@ -4967,7 +5041,7 @@ class BookingBot:
             except OrderError as error:
                 self.reply(message, str(error))
                 return True
-        order_line = _ordinary_work_line(text)
+        order_line = _ordinary_work_line(text, posted=message.get("date"))
         body = text or ((message.get("caption") or "").strip() if message.get("photo") else "")
         explicit = _EXPLICIT_BOOKING.fullmatch(body) if len(body) <= 200 else None
         review_text = text
