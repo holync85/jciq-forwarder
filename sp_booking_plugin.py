@@ -3630,7 +3630,7 @@ class BookingBot:
         private = message["chat"]["type"] == "private"
         sender = message.get("from", {}).get("id")
         owner = bool(self.owner and self.owner == sender and not message.get("sender_chat"))
-        if command == "/cctest" and private and owner:
+        if command == "/cctest" and can_view_overnight_orders(message, self.owner, self.report_user_id):
             self.reply(message,self.db.cc_trial_report(duty_day(self.now())))
             return
         if command == "/review":
@@ -4736,7 +4736,7 @@ def install(bot, owner_id=None):
             if cmd in {"/sp", "/unsp"}:
                 return is_owner and _direct_worker_author(data)
             if cmd == "/cctest":
-                return private and is_owner
+                return can_view_overnight_orders(data, owner, report_user_id)
             if cmd == "/review":
                 return can_view_overnight_orders(data, owner, report_user_id) and _direct_worker_author(data)
             if cmd == "/ovnbook":
@@ -4878,7 +4878,7 @@ def install(bot, owner_id=None):
                 try:
                     read_cmd = (data.get("text") or "").lower().split("@", 1)[0].split()
                     query_clock = None
-                    if read_cmd and read_cmd[0] in ("/now", "/ovn", "/times", "/ovnbook", "/list", "/review"):
+                    if read_cmd and read_cmd[0] in ("/now", "/ovn", "/times", "/ovnbook", "/list", "/review", "/cctest"):
                         posted = datetime.fromtimestamp(data["date"], MYT)
                         query_clock = lambda when=posted: when
                     handler = BookingBot(db, prepared, owner, username, clock=query_clock, report_user_id=report_user_id)
