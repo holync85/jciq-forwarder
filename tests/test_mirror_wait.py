@@ -125,6 +125,35 @@ class MirrorWaitTest(unittest.TestCase):
             self.assertIn('263', text)
         self.assertIn('  free', answer('/list 263', at(15,25,55)))
 
+    def test_forwarded_price_pair_cc_preserves_separate_appointment(self):
+        self.db.numeric_checkin_scopes.add(("263", ROOMS["263"], WORKER["id"]))
+        forward = dict(type="user", sender_user=SOURCE, date=int(at(20,37,13).timestamp()))
+        offer = self.post("263", 10, "bro ctm mirror now \n250/330", at(20,37,25), forward_origin=forward)
+        self.assertEqual(self.db.mirror_waiting_codes(at(20,38)), {"263"})
+        self.post("263", 11, "263 930pm 250", at(20,39))
+        self.post("263", 12, "ok ka", at(20,39,32), sender=WORKER)
+        self.assertFalse(self.db.mirror_waiting_codes(at(20,53)))
+        self.wire.reset_mock()
+        self.post("263", 13, "cc", at(20,41), sender=WORKER, reply_to_message=offer)
+        self.wire.assert_not_called()
+        self.assertFalse(self.db.mirror_waiting_codes(at(20,41)))
+        row, = self.db.upcoming("263", at(20))
+        self.assertEqual((row.start,row.end,row.amount), (at(21,30),at(22,30),"250"))
+
+    def test_time_after_shots_duration_and_price(self):
+        self.post("263", 11, "263 2shot 1hour rm360 9.30pm", at(19,55))
+        row, = self.db.upcoming("263", at(19))
+        self.assertEqual((row.start,row.end,row.amount), (at(21,30),at(22,30),"360"))
+        self.post("299", 15, "299 2 shots 2 hours rm400 10.30pm", at(20))
+        row, = self.db.upcoming("299", at(20))
+        self.assertEqual((row.start,row.end), (at(22,30),at(24,30)))
+
+    def test_listed_mirror_applies_only_to_listed_room(self):
+        for code in ("263","222"):
+            self.post(code, 7, "251-275-263 1shot rm270 照镜now", at(14,1))
+        self.assertEqual(self.db.mirror_waiting_codes(at(14,2)), {"263"})
+        self.assertFalse(self.db.mirror_waiting_codes(at(14,16)))
+
     def test_ovn_start_respects_confirmed_overnight_buffer(self):
         self.db.reserve(fixture.DESK, 88, '263', at(23), 480, '750', overnight=True)
         def ovn(when):
