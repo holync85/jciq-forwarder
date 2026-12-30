@@ -40,6 +40,16 @@ class MirrorWaitTest(unittest.TestCase):
         immediate, _, waiting = text.partition('Mirror 等待')
         return set(re.findall(r'\b\d{3}\b', immediate)), set(re.findall(r'\b\d{3}\b', waiting))
 
+    def test_local_look_with_two_prices_waits_for_visit(self):
+        self.post("263", 8, "299看看260/340", at(17, 38))
+        self.assertFalse(self.db.mirror_waiting_codes(at(17, 38)))
+        self.post("263", 10, "263看看260/340", at(17, 39))
+        self.post("263", 11, "Open door", at(17, 45))
+        self.assertEqual(self.db.mirror_waiting_codes(at(19)), {"263"})
+        self.assertFalse(self.db.upcoming("263", at(17)))
+        self.post("263", 13, "In1/260", at(19, 5), sender=WORKER)
+        self.assertFalse(self.db.mirror_waiting_codes(at(19, 6)))
+
     def test_short_local_offer_question_no_and_cc_only_close_that_wait(self):
         self.db.set_route('251', -1009000251)
         self.db.set_route('280', -1009000280)
