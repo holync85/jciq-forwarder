@@ -227,10 +227,30 @@ def _resume_clock(text, day):
     return clock if clock.hour >= 11 else None
 
 
+_MEAL_ACTIVITY = (
+    r"(?:(?:now )?(?:i(?: am|'m)? )?(?:go(?:ing)? (?:to )?eat|go(?:ing)? for (?:lunch|dinner)|"
+    r"(?:take|taking) (?:a )?(?:meal|lunch|dinner) break)(?: (?:at )?r(?:n|&)f)?(?: (?:na )?ka)?(?: for)?|"
+    r"(?:หนู|ฉัน)?\s*(?:ขอ)?(?:ไป)?(?:กินข้าว|ทานข้าว)(?:ก่อน)?(?:นะคะ|ค่ะ)?|"
+    r"(?:我)?(?:现在|現在)?(?:先)?(?:去)?吃[饭飯])")
+_MEAL_BREAK = re.compile(_MEAL_ACTIVITY + r"\s*(?P<length>[1-9]\d{0,2}(?:\.5)?)\s*"
+                         r"(?P<unit>hours?|hrs?|h|ชั่วโมง|ชม\.?|小时|小時|minutes?|mins?|นาที|分钟|分鐘)"
+                         r"(?:\s*(?:na ka|ka|นะคะ|ค่ะ))?", _FLAGS)
+
+
 def parse_work_resume(text, posted):
     if "\n" in text or len(text) > 100:
         return None
     text = " ".join(text.strip().rstrip(".!。！").split())
+    meal = _MEAL_BREAK.fullmatch(text)
+    if meal:
+        minutes = Decimal(meal["length"])
+        if meal["unit"].lower().startswith("h") or meal["unit"] in {"ชั่วโมง", "ชม", "ชม.", "小时", "小時"}:
+            minutes *= 60
+        if minutes != minutes.to_integral_value() or not 0 < minutes <= 24 * 60:
+            return None
+        day = duty_day(datetime.fromtimestamp(posted, MYT))
+        closing = datetime.combine(day + timedelta(days=1), time(3), MYT)
+        return min(posted // 60 * 60 + int(minutes) * 60, int(closing.timestamp())), False
     for pattern in (_RESUME_EN, _RESUME_EN_AFTER, _RESUME_TH, _RESUME_ZH_BEFORE, _RESUME_ZH_AFTER, _RESUME_SHORT):
         match = pattern.fullmatch(text)
         if match:
