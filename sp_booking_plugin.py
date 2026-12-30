@@ -321,11 +321,16 @@ _DELAY_REASON = re.compile(
     r"(?:(?:saya|aku|sy) )?(?:sakit|kurang sihat|ada (?:hal|urusan|kecemasan)|lambat masuk kerja|tersangkut dalam kesesakan)"
     r"(?:[, ]+(?:nak |perlu )?rehat)?|(?:หนู|ฉัน)?(?:ไม่สบาย|ป่วย|ติดธุระ|รถติด|มาทำงานสาย)(?:ค่ะ|คะ)?"
     r"(?:\s*(?:ขอ)?พัก(?:ก่อน)?(?:ค่ะ)?)?)", re.I)
+_FOOD_ERRAND = re.compile(
+    r"(?:(?:now )?i(?: am|'m)? (?:go(?:ing)?(?: out)?(?: to)?|went to) (?:buy|get|pick up) (?:some )?food|"
+    r"(?:我)?(?:先)?(?:出去|去)買[飯餐]|(?:我)?(?:先)?(?:出去|去)买[饭餐])"
+    r"(?:[,， ]+(?:(?:when )?(?:i )?(?:come|get) back[ ,]+i(?:'ll| will)? (?:tell|let) you(?: know)?|"
+    r"(?:i(?:'ll| will) (?:tell|let) you(?: know)? when i (?:come|get) back)|[回返][來来]再(?:通知|跟你[说說])))?", re.I)
 _DELAY_HINT = re.compile(r"sick|unwell|late|delay|rest|urgent|emergency|traffic|sakit|sihat|urusan|"
                          r"生病|有事|迟|遲|休息|不舒服|堵车|塞車|ป่วย|ไม่สบาย|ธุระ|รถติด|病|malade|retard|"
                          r"bệnh|ốm|bận|enfermo|enferma|sakit|ປ່ວຍ", re.I)
 _BACK_NOW = re.compile(r"(?:我)?(?:回来了|回來了|到了可以开工|现在可以开工|現在可以開工)|"
-                       r"(?:i(?:'m| am) )?(?:back(?: now)?|ready (?:now|to work))|"
+                       r"(?:i(?:'m| am) )?(?:back(?: now)?|ready (?:now|to work))|(?:i (?:am |have )?)?(?:just )?(?:come|came) back(?: (?:na )?ka)?|"
                        r"(?:saya )?(?:dah|sudah) (?:balik|sampai)|กลับมาแล้ว(?:ค่ะ)?", re.I)
 
 
@@ -355,7 +360,7 @@ def _delay_notice(text):
                                r"(?:晚一?[点點]|[迟遲]一?[点點]|推[迟遲])(?:才)?(?:开工|開工|上班|开始工作|開始工作)", value)
         if delayed:
             return True, ""
-    if _MEAL_NOTICE.fullmatch(value):
+    if _MEAL_NOTICE.fullmatch(value) or _FOOD_ERRAND.fullmatch(value):
         return True, ""
     reason = _DELAY_REASON.match(value)
     if reason:
@@ -392,6 +397,8 @@ _MIRROR_HEADER = re.compile(
     r"mirror[ \t]+now[ \t]+(?:rm[ \t]*)?([1-9]\d{0,5})[ \t]+"
     r"([1-9]\d?)[ \t]*(?:h|hr|hrs|hour|hours)(?:[ \t]*[1-9]\d?[ \t]*s)?", _FLAGS)
 _MIRROR_SHORT = re.compile(r"(?:(rm)[ \t]*)?([1-9]\d{1,5})[ \t]+[1-9]\d?[ \t]*s[ \t]+mirror(?:[ \t]+r)?", _FLAGS)
+_LOCAL_MIRROR_PRICES = re.compile(r"(?P<code>[1-9]\d{2}|MM)\s*(?:看看|照镜|照鏡)\s*"
+                                  r"(?:rm\s*)?[1-9]\d{1,3}\s*/\s*[1-9]\d{1,3}", _FLAGS)
 _MIRROR_QUESTION = re.compile(r"(?:saw (?:the )?customer|(?:did you )?see (?:the )?customer)\s*[?？]", _FLAGS)
 _MIRROR_NO = re.compile(r"no(?:[ \t]+(?:ka|kha|na))?[.!]?", _FLAGS)
 _MIRROR_DECLINE = re.compile(r"no[ \t]+(?:see|sse)(?:[ \t]+customer)?(?:[ \t]+(?:na|ka|kha))*[.!]?", _FLAGS)
@@ -419,7 +426,10 @@ def _mirror_offer(message, text):
     if not lines:
         return None
     compact = _MIRROR_SHORT.fullmatch(lines[0]) if len(lines) == 1 else None
-    if compact:
+    local_prices = _LOCAL_MIRROR_PRICES.fullmatch(lines[0]) if len(lines) == 1 else None
+    if local_prices:
+        codes, minutes, amount = [local_prices["code"].upper()], 60, ""
+    elif compact:
         # The leading number can also be a worker number. The room determines
         # the candidate. Only RM or the actual check-in establishes the amount.
         codes, minutes, amount = None, 60, compact[2] if compact[1] else ""
@@ -451,9 +461,9 @@ def _mirror_offer(message, text):
             or type(sent) is not int or not 0 < sent <= posted
             or duty_day(datetime.fromtimestamp(sent, MYT)) != duty_day(datetime.fromtimestamp(posted, MYT))):
         return None
-    label = "short:" + " ".join(lines[0].lower().split()) if compact else "/".join(sorted(codes))
+    label = "short:" + " ".join(lines[0].lower().split()) if compact or local_prices else "/".join(sorted(codes))
     key = f"{sender['id']}:{sent}:{minutes}:{amount}:" + label
-    if compact and not origin and not any(k.startswith("forward_") for k in message):
+    if (compact or local_prices) and not origin and not any(k.startswith("forward_") for k in message):
         key += f":{message['chat']['id']}:{message['message_id']}"
     return codes, minutes, amount, key
 _WORK_PACKAGE_CHANGE = re.compile(
@@ -3069,7 +3079,7 @@ class Ledger:
                          (chat,topic,origin)).fetchone()
         if row:
             db.execute("INSERT OR IGNORE INTO mirror_copies VALUES(?,?,?)",(chat,mid,row["mid"]))
-            if codes is None and mid == row["mid"]:
+            if (codes is None or _LOCAL_MIRROR_PRICES.fullmatch((message.get("text") or "").strip())) and mid == row["mid"]:
                 db.execute("""INSERT INTO mirror_short_context VALUES(?,?,?,?)
                         ON CONFLICT(chat,topic) DO UPDATE SET original=excluded.original,last_mid=excluded.last_mid
                         WHERE excluded.original>mirror_short_context.last_mid""", (chat,topic,mid,mid))
