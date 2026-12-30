@@ -162,14 +162,15 @@ _RESUME_EN = re.compile(
 _RESUME_EN_AFTER = re.compile(
     rf"(?:today[, ]+)?{_SHIFT_CLOCK} (?:start work(?:ing)?|resume work){_SHIFT_EN_END}", _FLAGS)
 _RESUME_TH = re.compile(
-    r"(?:วันนี้)?\s*(?:หนู|ฉัน)?\s*(?:เริ่มงาน|เริ่มทำงาน|เข้างาน|กลับมาเริ่มงาน)"
+    r"(?:วันนี้)?\s*(?:หนู|ฉัน)?\s*(?:ขอ|ขิ)?\s*(?:เริ่มงาน|เริ่มทำงาน|เข้างาน|กลับมาเริ่มงาน)"
     r"\s*(?:ตามเวลา|อีกครั้ง)?\s*(?:นะคะ|ค่ะ|คะ)?\s*(?:ตอน|เวลา)?\s*"
-    r"(?P<clock>\d{1,2}(?:[.:](?:\d{2}|oo))?(?:\s*[ap]m)?)\s*(?:นาฬิกา|น\.?)?\s*(?:นะคะ|ค่ะ|คะ)?", _FLAGS)
+    r"(?P<clock>\d{1,2}(?:[.:](?:\d{2}|oo))?(?:\s*[ap]m)?)\s*(?:นาฬิกา|น\.?)?\s*(?:นะคะ|นะคั|ค่ะ|คะ|ได้ไหมคะ(?:\s+ท้องเสีย)?)?", _FLAGS)
 _RESUME_VERB = r"(?:开工|開工|上班|接单|接單|有空)"
 _RESUME_ZH_AFTER = re.compile(
     rf"(?:今天|今日)?我?(?:今天|今日)?(?:要到|等到|改到|改成)?{_SHIFT_CLOCK}\s*(?:才|再)?(?:开始|開始|能|可以|恢复|恢復)?{_RESUME_VERB}", _FLAGS)
 _RESUME_ZH_BEFORE = re.compile(
     rf"(?:今天|今日)?我?(?:今天|今日)?(?:可以|恢复|恢復)?{_RESUME_VERB}(?:时间|時間)?(?:改到|改成|改为|改為|是|从|從)?\s*{_SHIFT_CLOCK}", _FLAGS)
+_RETURN_QUESTION = re.compile(r"(\d{1,2}(?:[.:]?\d{2})?\s*[ap]m)\s+come back\s*[?？]", _FLAGS)
 _RESUME_SHORT = re.compile(
     rf"(?:(?:改到|改成|改为|改為)\s*|(?:changed?|chg|moved?) (?:to )?)?{_SHIFT_CLOCK}{_SHIFT_EN_END}", _FLAGS)
 _SHIFT_QUESTION = re.compile(
@@ -396,7 +397,7 @@ class WorkOvernight:
 
 
 _COMPACT_DAY = re.compile(r"(\d{1,2})/(\d{1,2})(?:/(\d{4}))?(?:\s*\([A-Za-z]+\))?")
-_COMPACT_TIME = r"(?P<clock>\d{1,2}(?:[.:]\d{2})?\s*[ap]m|\d{1,2}:\d{2})"
+_COMPACT_TIME = r"(?P<clock>\d{1,2}(?:[.:]?\d{2})?\s*[ap]m|\d{1,2}:\d{2})"
 _COMPACT_HOURS = r"(?P<hours>[1-9]\d?)\s*(?:hours?|hrs?|h)"
 _COMPACT_MODE = r"(?P<mode>ic|incall|oc|outcall)"
 _COMPACT_OVN = r"(?:ovn|overnight)\.?"
@@ -421,6 +422,11 @@ def parse_compact_overnight(text, posted):
     heading = _COMPACT_DAY.fullmatch(lines[0])
     if heading:
         lines = lines[1:]
+    elif len(lines) == 1:
+        dated = re.fullmatch(rf"({_CODE})\s+(\d{{1,2}}/\d{{1,2}}(?:/\d{{4}})?)\s+(.+)", lines[0], _FLAGS)
+        if dated:
+            heading = _COMPACT_DAY.fullmatch(dated[2])
+            lines = [f"{dated[1]} {dated[3]}"]
     supplement = 0
     mode = venue = ""
     if len(lines) == 1:
@@ -627,7 +633,7 @@ _BOOK_LABEL = r"(?:book(?:ed|ing)?\b|预约|預約|预订|預訂)[ \t:：-]*"
 _BOOK_CODE_CLOCK = rf"(?P<code>{_CODE})[ \t]+(?:at[ \t]+|@[ \t]*)?{_WORK_CLOCK_FIELD}"
 _EXPLICIT_BOOKING = re.compile(
     rf"(?:{_BOOK_LABEL})?{_BOOK_CODE_CLOCK}[ \t,，]+(?:收[ \t]*)?{_WORK_PRICE_FIELD}"
-    r"(?:[ \t]+(?:(?P<duration>\d+(?:\.\d+)?(?:h|hrs?))|cash|bank|#b|#bank))?", _FLAGS)
+    r"(?:[ \t]+(?:(?P<duration>\d+(?:\.\d+)?(?:h|hrs?))|[1-9]\d?s|cash|bank|#b|#bank))?", _FLAGS)
 _MISSING_BOOKING_PRICE = re.compile(rf"{_BOOK_LABEL}{_BOOK_CODE_CLOCK}", _FLAGS)
 _REVIEW_CHECKIN = re.compile(
     r"(?:in|check[ -]?in)[ \t]*(?:#?[1-9]\d?(?:\.\d{1,2})?[ \t]*(?:/|[ \t]+)[ \t]*)?"
@@ -987,7 +993,7 @@ _CLOCK = re.compile(r"(\d{1,2})(?:[.:](\d{2}))?\s*([ap]m)?", re.ASCII | re.I)
 
 
 def _hotel_clock(text, day):
-    match = _CLOCK.fullmatch(text.strip())
+    match = _CLOCK.fullmatch(re.sub(r"^(\d{1,2})(\d{2})(\s*[ap]m)$", r"\1:\2\3", text.strip(), flags=re.I))
     if not match:
         raise MorningFormatError("请核对酒店名单中的开工或营业时间。", day)
     hour, minute, period = match.groups()
@@ -1586,6 +1592,11 @@ class Ledger:
             CREATE TABLE IF NOT EXISTS duty_windows (
                 day TEXT NOT NULL, code TEXT NOT NULL, starts INTEGER NOT NULL,
                 ends INTEGER NOT NULL CHECK(ends > starts), PRIMARY KEY(day, code)
+            );
+            CREATE TABLE IF NOT EXISTS return_questions (
+                chat INTEGER NOT NULL, topic INTEGER NOT NULL, mid INTEGER NOT NULL,
+                sender INTEGER NOT NULL, posted INTEGER NOT NULL, until INTEGER NOT NULL,
+                PRIMARY KEY(chat,topic)
             );
             CREATE TABLE IF NOT EXISTS staff_pauses (
                 code TEXT NOT NULL, starts INTEGER NOT NULL, ends INTEGER NOT NULL CHECK(ends > starts),
@@ -2387,6 +2398,29 @@ class Ledger:
                                 SELECT 1 FROM work_review_alerts a
                                 WHERE a.case_id=work_order_reviews.id AND a.topic IS ?)""",
                        (chat, mid, posted, code, day, topic))
+
+    def return_confirmation(self, message, text):
+        chat, topic = message["chat"]["id"], source_topic(message) or 0
+        mid, posted, sender = message["message_id"], message["date"], message["from"]["id"]
+        question = _RETURN_QUESTION.fullmatch(text)
+        if question:
+            clock = _resume_clock(question[1], duty_day(datetime.fromtimestamp(posted, MYT)))
+            if clock and clock.timestamp() > posted:
+                with self._write() as db:
+                    db.execute("""INSERT INTO return_questions VALUES(?,?,?,?,?,?)
+                        ON CONFLICT(chat,topic) DO UPDATE SET mid=excluded.mid,sender=excluded.sender,
+                        posted=excluded.posted,until=excluded.until WHERE excluded.mid>return_questions.mid""",
+                        (chat,topic,mid,sender,posted,int(clock.timestamp())))
+            return None
+        if not re.fullmatch(r"can|yes|ok(?:ay)?", text, _FLAGS):
+            return None
+        with self._lock:
+            row = self._db.execute("SELECT * FROM return_questions WHERE chat=? AND topic=?", (chat,topic)).fetchone()
+        if row and row["sender"] != sender and row["mid"] < mid and 0 <= posted-row["posted"] <= 120:
+            ref = (message.get("reply_to_message") or {}).get("message_id")
+            if ref == row["mid"] or (ref is None and mid-row["mid"] <= 2):
+                return row["until"]
+        return None
 
     def record_work_resume(self, chat, mid, posted, revision, until, *, reply_mid=None,
                            short=False, adopt_manual=False, review_reference=None):
@@ -5543,6 +5577,11 @@ class BookingBot:
                     and not self.db.is_source(chat, source_topic(message))):
                 return self.db.record_overnight_only(chat, mid, message["date"]) is not None
             resume = parse_work_resume(text, message["date"])
+            if (not resume and not edited and not message.get("edit_date")
+                    and self.db.is_destination(chat) and not self.db.is_ovn_source(chat, source_topic(message))):
+                until = self.db.return_confirmation(message, text)
+                if until:
+                    resume = until, False
             if resume:
                 until, short = resume
                 reply = message.get("reply_to_message") or {}
