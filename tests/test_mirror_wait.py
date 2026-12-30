@@ -45,10 +45,24 @@ class MirrorWaitTest(unittest.TestCase):
         self.assertFalse(self.db.mirror_waiting_codes(at(17, 38)))
         self.post("263", 10, "263看看260/340", at(17, 39))
         self.post("263", 11, "Open door", at(17, 45))
-        self.assertEqual(self.db.mirror_waiting_codes(at(19)), {"263"})
+        self.assertEqual(self.db.mirror_waiting_codes(at(17,53,59)), {"263"})
+        self.assertFalse(self.db.mirror_waiting_codes(at(17,54)))
         self.assertFalse(self.db.upcoming("263", at(17)))
         self.post("263", 13, "In1/260", at(19, 5), sender=WORKER)
         self.assertFalse(self.db.mirror_waiting_codes(at(19, 6)))
+
+    def test_only_timely_worker_acknowledgement_keeps_wait_open(self):
+        room = ROOMS["263"]
+        self.db.numeric_checkin_scopes.add(("263", room, WORKER["id"]))
+        self.post("263", 9, "263看看260/340", at(17,39,26))
+        self.post("263", 10, "ok", at(17,44))
+        self.post("263", 11, "ok", at(17,54,26), sender=WORKER)
+        self.assertFalse(self.db.mirror_waiting_codes(at(17,54,26)))
+        self.post("263", 12, "263看看260/340", at(18))
+        self.post("263", 13, "Ok ka", at(18,14,59), sender=WORKER)
+        self.assertEqual(self.db.mirror_waiting_codes(at(18,16)), {"263"})
+        self.post("263", 14, "No see", at(18,20), sender=WORKER)
+        self.assertFalse(self.db.mirror_waiting_codes(at(18,21)))
 
     def test_short_local_offer_question_no_and_cc_only_close_that_wait(self):
         self.db.set_route('251', -1009000251)
@@ -102,7 +116,7 @@ class MirrorWaitTest(unittest.TestCase):
             self.assertNotIn('263', ready)
             self.assertIn('263', pending)
         self.assertIn('Mirror 等待', answer('/list 263', instant))
-        self.assertNotIn('  free', answer('/list 263', instant))
+        self.assertIn('3.40.45pm-3am  free', answer('/list 263', instant))
         self.assertFalse(self.db.overnight_orders(fixture.DAY))
         self.post('263', 11, 'Cc', at(15,25,50), reply_to_message=offer)
         for cmd in ('/now', '/times 3.25pm', '/ovn'):
@@ -178,11 +192,11 @@ class MirrorWaitTest(unittest.TestCase):
         self.assertEqual(self.db.upcoming('283', at(11)), [])
         self.post('299', 14, 'Out2', at(18, 30), sender=WORKER)
         self.assertEqual(self.db.get(row.id).end, at(18, 30))
-        self.assertEqual(self.lists(at(18, 31)), ({'222', '299'}, {'263', '283'}))
+        self.assertEqual(self.lists(at(18, 31)), (set(ROOMS), set()))
 
     def test_unanswered_offer_expires_at_the_business_day_change(self):
         self.post('263', 10, OFFER, at(25, 30))
-        self.assertIn('263', self.lists(at(26, 55))[1])
+        self.assertNotIn('263', self.lists(at(26, 55))[1])
         self.post('263', 11, 'In3/320', at(27, 5), sender=WORKER)
         self.assertEqual(self.db.upcoming('263', at(27)), [])
         self.assertEqual(self.lists(at(35, 5)), (set(ROOMS), set()))
@@ -202,7 +216,9 @@ class MirrorWaitTest(unittest.TestCase):
         self.assertNotIn('283', self.lists(at(19, 37))[1])
 
     def test_263_scheduled_slot_and_mirror_offer_remain_independent(self):
-        self.post('263', 10, OFFER, at(19, 32))
+        self.db.numeric_checkin_scopes.add(('263', ROOMS['263'], WORKER['id']))
+        self.post('263', 8, OFFER, at(19, 32))
+        self.post('263', 9, 'Ok', at(19, 33), sender=WORKER)
         self.post('263', 11, '263 8pm 250', at(19, 37))
         scheduled, = self.db.upcoming('263', at(11))
         self.assertEqual((scheduled.start, scheduled.end, scheduled.amount),
