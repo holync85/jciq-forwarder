@@ -330,7 +330,8 @@ _DELAY_HINT = re.compile(r"sick|unwell|late|delay|rest|urgent|emergency|traffic|
                          r"生病|有事|迟|遲|休息|不舒服|堵车|塞車|ป่วย|ไม่สบาย|ธุระ|รถติด|病|malade|retard|"
                          r"bệnh|ốm|bận|enfermo|enferma|sakit|ປ່ວຍ", re.I)
 _BACK_NOW = re.compile(r"(?:我)?(?:回来了|回來了|到了可以开工|现在可以开工|現在可以開工)|"
-                       r"(?:i(?:'m| am) )?(?:back(?: now)?|ready (?:now|to work))|(?:i (?:am |have )?)?(?:just )?(?:come|came) back(?: (?:na )?ka)?|"
+                       r"(?:i(?:'m| am) )?(?:back(?: now| already)?|ready (?:now|to work))(?: (?:na )?ka)?|"
+                       r"(?:i (?:am |have )?)?(?:just |already )?(?:come|came) back(?: already| now)?(?: (?:na )?ka)?|"
                        r"(?:saya )?(?:dah|sudah) (?:balik|sampai)|กลับมาแล้ว(?:ค่ะ)?", re.I)
 
 
@@ -2040,8 +2041,14 @@ class Ledger:
             db.execute("CREATE INDEX IF NOT EXISTS mirror_by_origin ON mirror_offers(origin,forwarded)")
             # A check-in settles the shared offer even after checkout. Keep its original
             # second for historical queries. Identical native posts alone cannot link rooms.
-            db.execute("""CREATE VIEW IF NOT EXISTS mirror_candidate_status AS
-                SELECT o.*, (
+            if "acknowledged" not in columns:
+                db.execute("ALTER TABLE mirror_offers ADD COLUMN acknowledged INTEGER")
+                db.execute("DROP VIEW IF EXISTS mirror_wait_intervals")
+                db.execute("DROP VIEW IF EXISTS mirror_candidate_status")
+            db.execute(f"""CREATE VIEW IF NOT EXISTS mirror_candidate_status AS
+                SELECT o.*, CASE WHEN o.acknowledged IS NULL THEN min(o.posted+{CHECKIN_GRACE_SECONDS},
+                    CAST(strftime('%s',o.day||'T03:00:00+08:00','+1 day') AS INTEGER))
+                    ELSE CAST(strftime('%s',o.day||'T03:00:00+08:00','+1 day') AS INTEGER) END AS deadline, (
                     SELECT MIN(v.posted) FROM mirror_offers winner
                     JOIN ordinary_visits v ON v.booking_id=winner.booking_id
                     WHERE winner.origin=o.origin AND (winner.chat<>o.chat OR winner.mid<>o.mid)
@@ -2051,9 +2058,8 @@ class Ledger:
                 ) AS peer_checkin FROM mirror_offers o""")
             db.execute("""CREATE VIEW IF NOT EXISTS mirror_wait_intervals AS
                 SELECT o.code,o.day,o.posted AS starts,
-                    min(coalesce(o.closed,cutoff),coalesce(o.peer_checkin,cutoff),cutoff) AS ends
-                FROM (SELECT m.*,CAST(strftime('%s',m.day||'T03:00:00+08:00','+1 day') AS INTEGER) AS cutoff
-                      FROM mirror_candidate_status m) o
+                    min(coalesce(o.closed,o.deadline),coalesce(o.peer_checkin,o.deadline),o.deadline) AS ends
+                FROM mirror_candidate_status o
                 JOIN routes r ON r.code=o.code AND r.target=o.chat""")
             columns = {row["name"] for row in db.execute("PRAGMA table_info(room_requests)")}
             if "minutes" not in columns:
@@ -3115,14 +3121,14 @@ class Ledger:
                     JOIN routes r ON r.target=o.chat AND r.code=o.code
                     WHERE c.chat=? AND c.topic=? AND c.last_mid=? AND o.closed IS NULL
                       AND o.peer_checkin IS NULL AND o.booking_id IS NULL AND o.day=?
-                      AND o.posted BETWEEN ? AND ?""", (chat,topic,mid-1,
-                        duty_day(datetime.fromtimestamp(posted, MYT)).isoformat(),posted-900,posted)).fetchone()
+                      AND o.deadline>? AND o.posted<=?""", (chat,topic,mid-1,
+                        duty_day(datetime.fromtimestamp(posted, MYT)).isoformat(),posted,posted)).fetchone()
             if last is None or self.work_codes(chat)!=[last["code"]]:
                 return False
             if cancel:
                 other = db.execute("""SELECT 1 FROM mirror_candidate_status WHERE chat=? AND topic=?
-                        AND day=? AND mid<>? AND closed IS NULL AND peer_checkin IS NULL LIMIT 1""",
-                        (chat,topic,last["day"],last["mid"])).fetchone()
+                        AND day=? AND mid<>? AND deadline>? AND closed IS NULL AND peer_checkin IS NULL LIMIT 1""",
+                        (chat,topic,last["day"],last["mid"],posted)).fetchone()
                 if other:
                     return False
                 db.execute("""UPDATE mirror_offers SET closed=?,close_mid=?,closed_by=?,close_reason='cancelled'
@@ -3130,6 +3136,34 @@ class Ledger:
                 return True
             db.execute("UPDATE mirror_short_context SET last_mid=? WHERE chat=? AND topic=?", (mid,chat,topic))
         return False
+
+    def acknowledge_mirror(self, message, text):
+        if not re.fullmatch(r"(?:ok(?:ay)?(?: (?:na )?ka)?|yes(?: ka)?|收到|好的?|可以|baik|boleh|ค่ะ|ได้ค่ะ)[.!！。]*", text, re.I):
+            return
+        chat, mid, posted = message["chat"]["id"], message["message_id"], message["date"]
+        topic, sender = source_topic(message) or 0, message["from"]["id"]
+        codes = self.work_codes(chat)
+        if len(codes) != 1:
+            return
+        code = codes[0]
+        reply = message.get("reply_to_message")
+        if reply and (reply.get("chat", {}).get("id") != chat or (source_topic(reply) or 0) != topic):
+            return
+        ref = reply.get("message_id") if reply else None
+        with self._write() as db:
+            if (code, chat, sender) not in self.numeric_checkin_scopes and not db.execute(
+                    """SELECT 1 FROM ordinary_visits WHERE chat=? AND code=? AND sender=? AND mid<?
+                       UNION ALL SELECT 1 FROM worker_checkin_aliases WHERE chat=? AND code=? AND sender=? AND learned_mid<?
+                       LIMIT 1""", (chat,code,sender,mid,chat,code,sender,mid)).fetchone():
+                return
+            candidates = db.execute("""SELECT o.mid FROM mirror_candidate_status o
+                WHERE o.chat=? AND o.topic=? AND o.code=? AND o.mid<? AND o.posted<=? AND o.deadline>?
+                  AND o.closed IS NULL AND o.peer_checkin IS NULL
+                  AND (? IS NULL OR EXISTS (SELECT 1 FROM mirror_copies c WHERE c.chat=o.chat AND c.original=o.mid AND c.mid=?))
+                  LIMIT 2""", (chat,topic,code,mid,posted,posted,ref,ref)).fetchall()
+            if len(candidates) == 1:
+                db.execute("UPDATE mirror_offers SET acknowledged=coalesce(acknowledged,?) WHERE chat=? AND mid=?",
+                           (posted,chat,candidates[0]["mid"]))
 
     def record_mirror_question(self, message):
         reply = message.get("reply_to_message") or {}
@@ -3140,7 +3174,7 @@ class Ledger:
             return False
         with self._write() as db:
             offer = self.mirror_copy(chat, ref, source_topic(message))
-            if not offer or offer["closed"] is not None or offer["peer_checkin"] is not None:
+            if not offer or message["date"] >= offer["deadline"] or offer["closed"] is not None or offer["peer_checkin"] is not None:
                 return False
             db.execute("INSERT OR IGNORE INTO mirror_questions VALUES(?,?,?,?,?)",
                        (chat, mid, offer["mid"], message["date"], message["from"]["id"]))
@@ -3228,10 +3262,10 @@ class Ledger:
                 offers = db.execute("""SELECT o.* FROM mirror_candidate_status o LEFT JOIN mirror_return_signals s
                          ON s.chat=o.chat AND s.original=o.mid WHERE o.chat=? AND o.topic=? AND o.code=? AND o.day=?
                          AND o.peer_checkin IS NULL
-                         AND o.mid<? AND o.posted<=? AND (? IS NULL OR o.amount='' OR o.amount=?) AND (o.closed IS NULL OR
+                         AND o.mid<? AND o.posted<=? AND (? IS NULL OR o.amount='' OR o.amount=?) AND ((o.closed IS NULL AND o.deadline>?) OR
                              (? AND ? IS NOT NULL AND o.close_reason='declined' AND o.booking_id IS NULL
                               AND s.sender=? AND s.mid<? AND s.posted<=?)) LIMIT 2""",
-                         (chat,topic,code,day,evidence_mid,evidence_time,amount,amount,
+                         (chat,topic,code,day,evidence_mid,evidence_time,amount,amount,posted,
                           not decline,amount,sender,evidence_mid,evidence_time)).fetchall()
                 if len(offers) > 1:
                     return "ambiguous" if decline else "review"
@@ -4316,7 +4350,7 @@ class Ledger:
                     AND code=:code AND state IN {OCCUPIED} AND ends>:posted AND starts<:closes
                     ORDER BY starts,id""", dict(params,code=codes[0])).fetchall()
             other = db.execute("""SELECT 1 FROM mirror_candidate_status WHERE chat=:chat AND day=:day
-                    AND closed IS NULL AND peer_checkin IS NULL
+                    AND deadline>:posted AND closed IS NULL AND peer_checkin IS NULL
                 UNION ALL SELECT 1 FROM work_extensions WHERE chat=:chat AND day=:day AND status='pending'
                 UNION ALL SELECT 1 FROM work_outcalls WHERE chat=:chat AND closing>:posted AND cancelled=0 AND booking_id IS NULL
                 UNION ALL SELECT 1 FROM room_requests WHERE chat=:chat AND closed=0 AND posted>=:opens LIMIT 1""",
@@ -5843,6 +5877,8 @@ class BookingBot:
             return True
         if (not edited and not message.get("edit_date") and message.get("date")
                 and _direct_worker_author(message, allow_quote=True)):
+            if not message.get("quote"):
+                self.db.acknowledge_mirror(message, text)
             if self.db.short_mirror_followup(message, text):
                 return True
             trial = re.fullmatch(r"(?:(?P<h>\d{1,2})(?:[.:](?P<m>\d{2}))?\s*(?P<p>am|pm|点|點)(?:那单|那單)?\s*)?(?:cc|取消)", text, _FLAGS)
