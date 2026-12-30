@@ -34,6 +34,20 @@ class TestWorkExtension(unittest.TestCase):
         self.assertTrue(self.send(command, self.query_mid, when, chat=fixture.DESK))
         return booking._BOARD_FOOTER.sub('', self.wire.call_args.args[1]['text'])
 
+    def test_numbered_room_meal_breaks_release_on_time_without_creating_a_booking(self):
+        self.send("Now I go eat rnf na ka 1 hour", 10, at(17, 41, 26))
+        self.send("ไปกินข้าว 1ชั่วโมง", 20, at(18, 18, 42), chat=OTHER_WORK)
+        for command in ("/now", "/times 6.30pm", "/ovn"):
+            text = self.query(command, at(18, 30))
+            self.assertIn("222👉6:41pm", text)
+            self.assertIn("908👉7:18pm", text)
+        self.assertIn("暂停接单", self.query("/list 222", at(18, 30)))
+        self.assertEqual(self.db.available_codes(at(18, 41), 60), ["222"])
+        self.assertEqual(self.db.available_codes(at(19, 18), 60), ["222", "908"])
+        self.assertFalse(self.db.overnight_orders(fixture.DAY))
+        for text in ("Can I go eat 1 hour?", "customer go eat 1 hour", "ไปกินข้าว", "กินข้าวแล้ว"):
+            self.assertIsNone(booking.parse_work_resume(text, int(at(18).timestamp())))
+
     def test_screenshot_extension_starts_on_later_human_checkin(self):
         old_checkin = {'message_id': 3, 'text': 'In1.4', 'from': {'id': 75},
                        'date': int(at(11, 5).timestamp()), 'chat': {'id': WORK, 'type': 'supergroup'}}
