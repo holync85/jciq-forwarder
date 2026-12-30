@@ -400,6 +400,12 @@ _MIRROR_HEADER = re.compile(
 _MIRROR_SHORT = re.compile(r"(?:(rm)[ \t]*)?([1-9]\d{1,5})[ \t]+[1-9]\d?[ \t]*s[ \t]+mirror(?:[ \t]+r)?", _FLAGS)
 _LOCAL_MIRROR_PRICES = re.compile(r"(?P<code>[1-9]\d{2}|MM)\s*(?:看看|照镜|照鏡)\s*"
                                   r"(?:rm\s*)?[1-9]\d{1,3}\s*/\s*[1-9]\d{1,3}", _FLAGS)
+_MIRROR_PRICE_PAIR = re.compile(
+    r"(?:(?:bro|boss)\s+)?(?:(?:ctm|customer)\s+)?mirror\s+now\s+"
+    r"(?:rm\s*)?[1-9]\d{1,3}\s*/\s*(?:rm\s*)?[1-9]\d{1,3}", _FLAGS)
+_MIRROR_CODE_LIST = re.compile(
+    r"(?P<codes>[1-9]\d{2}(?:-[1-9]\d{2})+)\s+[1-9]\d?\s*shots?\s+rm\s*(?P<price>[1-9]\d{1,3})"
+    r"\s*(?:照镜|照鏡)\s*now", _FLAGS)
 _MIRROR_QUESTION = re.compile(r"(?:saw (?:the )?customer|(?:did you )?see (?:the )?customer)\s*[?？]", _FLAGS)
 _MIRROR_NO = re.compile(r"no(?:[ \t]+(?:ka|kha|na))?[.!]?", _FLAGS)
 _MIRROR_DECLINE = re.compile(r"no[ \t]+(?:see|sse)(?:[ \t]+customer)?(?:[ \t]+(?:na|ka|kha))*[.!]?", _FLAGS)
@@ -428,7 +434,13 @@ def _mirror_offer(message, text):
         return None
     compact = _MIRROR_SHORT.fullmatch(lines[0]) if len(lines) == 1 else None
     local_prices = _LOCAL_MIRROR_PRICES.fullmatch(lines[0]) if len(lines) == 1 else None
-    if local_prices:
+    pair = _MIRROR_PRICE_PAIR.fullmatch(" ".join(lines))
+    listed = _MIRROR_CODE_LIST.fullmatch(" ".join(lines))
+    if pair:
+        codes, minutes, amount = None, 60, ""
+    elif listed:
+        codes, minutes, amount = listed["codes"].split("-"), 60, listed["price"]
+    elif local_prices:
         codes, minutes, amount = [local_prices["code"].upper()], 60, ""
     elif compact:
         # The leading number can also be a worker number. The room determines
@@ -462,9 +474,9 @@ def _mirror_offer(message, text):
             or type(sent) is not int or not 0 < sent <= posted
             or duty_day(datetime.fromtimestamp(sent, MYT)) != duty_day(datetime.fromtimestamp(posted, MYT))):
         return None
-    label = "short:" + " ".join(lines[0].lower().split()) if compact or local_prices else "/".join(sorted(codes))
+    label = "short:" + " ".join(text.lower().split()) if compact or local_prices or pair else "/".join(sorted(codes))
     key = f"{sender['id']}:{sent}:{minutes}:{amount}:" + label
-    if (compact or local_prices) and not origin and not any(k.startswith("forward_") for k in message):
+    if (compact or local_prices or pair) and not origin and not any(k.startswith("forward_") for k in message):
         key += f":{message['chat']['id']}:{message['message_id']}"
     return codes, minutes, amount, key
 _WORK_PACKAGE_CHANGE = re.compile(
@@ -844,7 +856,7 @@ _WORK_CODE_CLOCK_PACKAGE = re.compile(
     rf"(?P<code>{_CODE})[ \t]+(?P<clock>{_AM_PM_CLOCK}|\d{{1,2}}[.:]\d{{2}}|\d{{3,4}}[ap]m)"
     rf"\s+{_WORK_PACKAGE_FIELD}[ \t]+{_WORK_PRICE_FIELD}", _FLAGS)
 _WORK_TIME_LAST = re.compile(
-    rf"(?P<code>{_CODE})[ \t]+{_WORK_PACKAGE_FIELD}[ \t]+{_WORK_PRICE_FIELD}[ \t]+{_WORK_CLOCK_FIELD}", _FLAGS)
+    rf"(?P<code>{_CODE})[ \t]+(?:[1-9]\d?[ \t]*shots?[ \t]+)?{_WORK_PACKAGE_FIELD}[ \t]+{_WORK_PRICE_FIELD}[ \t]+{_WORK_CLOCK_FIELD}", _FLAGS)
 _WORK_TIME_FIRST = re.compile(
     rf"{_WORK_CLOCK_FIELD}[ \t]+(?P<code>{_CODE})[ \t]+{_WORK_PACKAGE_FIELD}[ \t]+{_WORK_PRICE_FIELD}", _FLAGS)
 _WORK_SESSIONS_PRICE = re.compile(
@@ -3159,8 +3171,11 @@ class Ledger:
             candidates = db.execute("""SELECT o.mid FROM mirror_candidate_status o
                 WHERE o.chat=? AND o.topic=? AND o.code=? AND o.mid<? AND o.posted<=? AND o.deadline>?
                   AND o.closed IS NULL AND o.peer_checkin IS NULL
+                  AND (? IS NOT NULL OR NOT EXISTS (
+                      SELECT 1 FROM bookings b WHERE b.source_chat=o.chat AND b.code=o.code
+                      AND b.source_message>o.mid AND b.source_message<?))
                   AND (? IS NULL OR EXISTS (SELECT 1 FROM mirror_copies c WHERE c.chat=o.chat AND c.original=o.mid AND c.mid=?))
-                  LIMIT 2""", (chat,topic,code,mid,posted,posted,ref,ref)).fetchall()
+                  LIMIT 2""", (chat,topic,code,mid,posted,posted,ref,mid,ref,ref)).fetchall()
             if len(candidates) == 1:
                 db.execute("UPDATE mirror_offers SET acknowledged=coalesce(acknowledged,?) WHERE chat=? AND mid=?",
                            (posted,chat,candidates[0]["mid"]))
