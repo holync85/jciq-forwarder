@@ -228,29 +228,74 @@ def _resume_clock(text, day):
 
 
 _MEAL_ACTIVITY = (
-    r"(?:(?:now )?(?:i(?: am|'m)? )?(?:go(?:ing)? (?:to )?eat|go(?:ing)? for (?:lunch|dinner)|"
-    r"(?:take|taking) (?:a )?(?:meal|lunch|dinner) break)(?: (?:at )?r(?:n|&)f)?(?: (?:na )?ka)?(?: for)?|"
+    r"(?:(?:now )?(?:(?:i(?: am|'m|'ll| will)?|i'm) )?(?:go(?:ing)? (?:out )?(?:to )?(?:eat|have (?:lunch|dinner))|"
+    r"go(?:ing)? for (?:lunch|dinner)|(?:take|taking|on) (?:a )?(?:meal|lunch|dinner) break|"
+    r"(?:having|eating) (?:lunch|dinner)|(?:lunch|meal|dinner) break)"
+    r"(?: (?:at )?r(?:n|&)f)?(?: (?:na )?ka)?(?: for)?|"
     r"(?:หนู|ฉัน)?\s*(?:ขอ)?(?:ไป)?(?:กินข้าว|ทานข้าว)(?:ก่อน)?(?:นะคะ|ค่ะ)?|"
-    r"(?:我)?(?:现在|現在)?(?:先)?(?:去)?吃[饭飯])")
-_MEAL_BREAK = re.compile(_MEAL_ACTIVITY + r"\s*(?P<length>[1-9]\d{0,2}(?:\.5)?)\s*"
-                         r"(?P<unit>hours?|hrs?|h|ชั่วโมง|ชม\.?|小时|小時|minutes?|mins?|นาที|分钟|分鐘)"
-                         r"(?:\s*(?:na ka|ka|นะคะ|ค่ะ))?", _FLAGS)
+    r"(?:我)?(?:现在|現在)?(?:先)?(?:要)?(?:去)?(?:吃[饭飯]|用餐|休息)|"
+    r"(?:(?:saya|aku|sy|sya|nak|mau)\s+)*(?:pergi\s+|gi\s+)?(?:rehat(?:\s+makan)?|makan(?:\s+dulu)?)"
+    r"(?:\s+(?:sekarang|selama))?)")
+_MEAL_BREAK = re.compile(_MEAL_ACTIVITY + r"[ ,，]*(?P<length>[0-9]{1,3}(?:\.5)?|half|an?|one|two|"
+                         r"satu|dua|setengah|半|[一二三四五六七八九十两兩]{1,3})\s*(?:个|個)?\s*"
+                         r"(?P<unit>hours?|hrs?|h|jam|ชั่วโมง|ชม\.?|小时|小時|钟头|鐘頭|minutes?|mins?|minit|menit|นาที|分钟|分鐘)"
+                         r"(?:后回来|後回來|后回來|后回|後回|后继续|後繼續)?(?:\s*(?:na ka|ka|นะคะ|ค่ะ|先|啊))?", _FLAGS)
+_MEAL_NOTICE = re.compile(_MEAL_ACTIVITY, _FLAGS)
+_DURATION_CLUE = re.compile(r"(?<!\d)\d{1,2}(?!\d)|分[钟鐘]|小[时時]|ชั่วโมง|นาที|"
+                            r"\b(?:jam|minit|menit|hours?|minutes?|heures?|horas?|minutos?|giờ|phút|"
+                            r"stunden?|minuten|heure|ora|minuti|час\w*|минут\w*|ăn|makan|déjeuner|almorzar|manger)\b|時間|시간|분|吃饭|吃飯|กินข้าว|ご飯|食事|ຊົ່ວໂມງ|ນາທີ", re.I)
+
+
+def _meal_text(text):
+    text = " ".join(unicodedata.normalize("NFKC", text).casefold().replace("’", "'").split()).rstrip(".!。！")
+    text = re.sub(r"([一二两兩三四五六七八九1-9])个?半(?=小[时時]|[钟鐘][头頭])",
+                  lambda m: str(_meal_number(m[1]) + Decimal(".5")), text.replace("個", "个"))
+    text = re.sub(r"\bsejam\b", "1 jam", text)
+    text = re.sub(r"\bhalf (?:an? )?hour\b", "0.5 hour", text)
+    prefixed = re.fullmatch(r"(?:i(?: am|'m) )?taking (?:a |an )?([\d.]+|one|two)[ -](hour|minute)"
+                            r" (lunch|dinner|meal) break", text)
+    if prefixed:
+        return f"{prefixed[3]} break {prefixed[1]} {prefixed[2]}"
+    return text
+
+
+def _meal_number(text):
+    words = {"half": ".5", "半": ".5", "setengah": ".5", "a": "1", "an": "1", "one": "1",
+             "two": "2", "satu": "1", "dua": "2"}
+    if text in words:
+        return Decimal(words[text])
+    if re.fullmatch(r"[一二三四五六七八九十两兩]+", text):
+        digits = "零一二三四五六七八九"
+        text = text.replace("两", "二").replace("兩", "二")
+        if len(text) == 1 and text != "十":
+            return digits.index(text)
+        ten = re.fullmatch(r"([一二三四五六七八九]?)十([一二三四五六七八九]?)", text)
+        if not ten:
+            return 0
+        return (digits.index(ten[1]) if ten[1] else 1) * 10 + (digits.index(ten[2]) if ten[2] else 0)
+    return Decimal(text)
+
+
+def _meal_end(text, posted):
+    meal = _MEAL_BREAK.fullmatch(_meal_text(text))
+    if not meal:
+        return None
+    minutes = Decimal(_meal_number(meal["length"]))
+    if meal["unit"].lower().startswith("h") or meal["unit"] in {"jam","ชั่วโมง","ชม","ชม.","小时","小時","钟头","鐘頭"}:
+        minutes *= 60
+    if minutes != minutes.to_integral_value() or not 0 < minutes <= 1440:
+        return None
+    closing = datetime.combine(duty_day(datetime.fromtimestamp(posted, MYT)) + timedelta(days=1), time(3), MYT)
+    return min(posted // 60 * 60 + int(minutes) * 60, int(closing.timestamp()))
 
 
 def parse_work_resume(text, posted):
     if "\n" in text or len(text) > 100:
         return None
     text = " ".join(text.strip().rstrip(".!。！").split())
-    meal = _MEAL_BREAK.fullmatch(text)
-    if meal:
-        minutes = Decimal(meal["length"])
-        if meal["unit"].lower().startswith("h") or meal["unit"] in {"ชั่วโมง", "ชม", "ชม.", "小时", "小時"}:
-            minutes *= 60
-        if minutes != minutes.to_integral_value() or not 0 < minutes <= 24 * 60:
-            return None
-        day = duty_day(datetime.fromtimestamp(posted, MYT))
-        closing = datetime.combine(day + timedelta(days=1), time(3), MYT)
-        return min(posted // 60 * 60 + int(minutes) * 60, int(closing.timestamp())), False
+    until = _meal_end(text, posted)
+    if until is not None:
+        return until, False
     for pattern in (_RESUME_EN, _RESUME_EN_AFTER, _RESUME_TH, _RESUME_ZH_BEFORE, _RESUME_ZH_AFTER, _RESUME_SHORT):
         match = pattern.fullmatch(text)
         if match:
@@ -2484,6 +2529,41 @@ class Ledger:
             if ref == row["mid"] or (ref is None and mid-row["mid"] <= 2):
                 return row["until"]
         return None
+
+    def translated_meal_break(self, message, translate_to_english):
+        """Use only the author's current text. Translations never become separate Telegram events."""
+        raw = (message.get("text") or "").strip()
+        posted = message.get("date")
+        if (not posted or not raw or len(raw) > 100 or not group(message) or not _direct_worker_author(message)
+                or raw.startswith("/") or re.search(r"[?？@/#=+\n]|\d{3,}|https?:|\b(?:rm|booking|cash|customer)\b", raw, re.I)):
+            return
+        chat = message["chat"]["id"]
+        codes = self.work_codes(chat)
+        if len(codes) != 1 or self.is_roster_feed(chat) or self.is_ovn_source(chat, source_topic(message)):
+            return
+        if parse_work_resume(raw, posted) is not None:
+            return  # Already handled synchronously as part of the original update.
+        native_notice = _MEAL_NOTICE.fullmatch(_meal_text(raw))
+        if not native_notice and not _DURATION_CLUE.search(raw):
+            return
+        mid = message["message_id"]
+        if native_notice:
+            self.flag_unbooked_review(chat, mid, posted, codes[0], "shift", topic=source_topic(message))
+            return
+        english = translate_to_english(raw)
+        if not english:
+            return
+        until = _meal_end(english, posted)
+        if until is not None:
+            original_numbers = re.findall(r"\d+(?:[.,]\d+)?", unicodedata.normalize("NFKC", raw))
+            rendered_length = _meal_number(_MEAL_BREAK.fullmatch(_meal_text(english))["length"])
+            if original_numbers and (len(original_numbers) != 1 or
+                                     Decimal(original_numbers[0].replace(",", ".")) != rendered_length):
+                self.flag_unbooked_review(chat, mid, posted, codes[0], "shift", topic=source_topic(message))
+                return
+            self.record_work_resume(chat, mid, posted, message.get("edit_date") or posted, until)
+        elif _MEAL_NOTICE.fullmatch(_meal_text(english)):
+            self.flag_unbooked_review(chat, mid, posted, codes[0], "shift", topic=source_topic(message))
 
     def record_work_resume(self, chat, mid, posted, revision, until, *, reply_mid=None,
                            short=False, adopt_manual=False, review_reference=None):
