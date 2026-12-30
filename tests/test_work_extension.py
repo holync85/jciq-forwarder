@@ -109,6 +109,13 @@ class TestWorkExtension(unittest.TestCase):
         for text in ("客户生病了", "I'm not sick", "你生病了吗", "如果我堵车了", "I am sick of the food"):
             self.assertFalse(booking._delay_notice(text)[0])
 
+    def test_food_errand_waits_until_worker_returns(self):
+        self.send("i go buy food,come back i tell you", 10, at(18, 57))
+        self.assertTrue(self.db.pending_delay("222", int(at(19).timestamp())))
+        self.send("Just come back ka", 11, at(19, 20))
+        self.assertFalse(self.db.pending_delay("222", int(at(19, 20).timestamp())))
+        self.assertIn("222", self.db.available_codes(at(19, 20), 60))
+
     def test_screenshot_extension_starts_on_later_human_checkin(self):
         old_checkin = {'message_id': 3, 'text': 'In1.4', 'from': {'id': 75},
                        'date': int(at(11, 5).timestamp()), 'chat': {'id': WORK, 'type': 'supergroup'}}
