@@ -121,6 +121,23 @@ class JointOutcallTest(unittest.TestCase):
         self.assertNotIn('263',dict(self.db.overnight_codes(at(25,31))))
         self.assertIsNone(booking._joint_outcall(body.replace('850','950'),int(at(21).timestamp())))
 
+    def test_itemized_long_booking_without_ovn_label(self):
+        body = ("263\n9pm\n890 + 70 = 960\n12 hours\nLevel 23\nRoom vip 1\n"
+                "Send up tips customer pay cash\n960 I transfer to you")
+        self.message(mirror.ROOMS['263'], 31, body, at(16,56))
+        self.message(mirror.ROOMS['263'], 31, body, at(16,56))
+        order, = self.db.overnight_orders(mirror.fixture.DAY)
+        self.assertEqual((order.start, order.end, order.total),
+                         (int(at(21).timestamp()), int(at(33).timestamp()), 960))
+        self.assertNotIn('263', dict(self.db.overnight_codes(at(17))))
+        self.assertIn('263', self.db.available_codes(at(17), 60))
+        for bad in (body.replace('= 960', '= 860'), body + '\n10pm', body + '\ncancelled',
+                    body.replace('9pm', '11am'), body.replace('960 I', '900 I')):
+            self.assertIsNone(booking.parse_compact_overnight(bad, at(11)))
+        self.message(mirror.ROOMS['283'], 32, body.replace('263', '283').replace('= 960', '= 860'), at(16,56))
+        self.assertEqual(self.db._db.execute(
+            "SELECT group_code FROM pending_work_order_reviews WHERE message_id=32").fetchone()[0], '283')
+
     def test_field_order_and_cross_room_wording_are_independent(self):
         from itertools import permutations
         sent = int(at(16).timestamp())
