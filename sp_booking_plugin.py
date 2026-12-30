@@ -3833,6 +3833,10 @@ class Ledger:
                         LEFT JOIN duty_shift_ends s USING (day,code)
                         LEFT JOIN room_shift_starts a USING (day,code)
                         WHERE m.day=? AND (s.ended_at IS NULL OR s.ended_at>=?)
+                        AND NOT EXISTS (
+                            SELECT 1 FROM bookings b WHERE b.code=m.code AND b.state='sent'
+                            AND b.starts>=? AND b.starts<? AND b.ends>? AND {IS_OVERNIGHT_BOOKING}
+                        )
                     ), busy AS (
                         SELECT b.code,CASE WHEN {IS_OVERNIGHT_BOOKING} THEN b.starts-{OVERNIGHT_LEAD_SECONDS}
                                            ELSE b.starts END AS starts,b.ends FROM bookings b JOIN roster r USING (code)
@@ -3850,7 +3854,9 @@ class Ledger:
                     FROM roster r LEFT JOIN busy b ON b.code=r.code
                     WHERE r.eligible=1 AND r.first<r.closing
                     ORDER BY code, starts""",
-                (first, _timestamp(hotel_close), day.isoformat(), first + duration, duration, duration, day.isoformat()),
+                (first, _timestamp(hotel_close), day.isoformat(), first + duration,
+                 _timestamp(hotel_close-timedelta(days=1)), _timestamp(hotel_close), first,
+                 duration, duration, day.isoformat()),
             ).fetchall()
         if rows and rows[0]["code"] is None:
             return None
