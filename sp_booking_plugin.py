@@ -308,6 +308,78 @@ def parse_work_resume(text, posted):
     return None
 
 
+# Only direct status statements can start a pause. A reason from a customer,
+# a conditional, or a question is not evidence that the worker is unavailable.
+_DELAY_REASON = re.compile(
+    r"(?:(?:我)?(?:今天|现在|現在)?(?:突然)?(?:生病了?|病了|身体不舒服|身體不舒服|不舒服|肚子痛|发烧了?|發燒了?|要去看医生|要去看醫生|有事(?:情)?|有急事|"
+    r"堵车了?|堵車了?|塞车了?|塞車了?|车坏了|車壞了|要迟到|會遲到|会迟到|迟点开工|遲點開工|要晚点开工|要晚點開工|晚点上班|晚點上班|要迟点开工|要遲點開工)"
+    r"(?:了)?(?:[，, ]*(?:需要|想|要|得|先)?(?:休息(?:一下)?|晚[点點]开工|晚[点點]開工|推迟开工|推遲開工|迟点上班|遲點上班|晚点上班|晚點上班))?|"
+    r"(?:i(?:'m| am| feel) (?:sick|ill|unwell|not feeling well|running late|going to be late|stuck in traffic)|"
+    r"i (?:have something to do|have an emergency|have a fever|have a headache|need to rest|will (?:be late|start late))|"
+    r"something (?:has )?come up|something came up|stuck in traffic|running late)"
+    r"(?:[, ]+(?:i )?(?:need to |have to |will )?rest)?|"
+    r"(?:(?:saya|aku|sy) )?(?:sakit|kurang sihat|ada (?:hal|urusan|kecemasan)|lambat masuk kerja|tersangkut dalam kesesakan)"
+    r"(?:[, ]+(?:nak |perlu )?rehat)?|(?:หนู|ฉัน)?(?:ไม่สบาย|ป่วย|ติดธุระ|รถติด|มาทำงานสาย)(?:ค่ะ|คะ)?"
+    r"(?:\s*(?:ขอ)?พัก(?:ก่อน)?(?:ค่ะ)?)?)", re.I)
+_DELAY_HINT = re.compile(r"sick|unwell|late|delay|rest|urgent|emergency|traffic|sakit|sihat|urusan|"
+                         r"生病|有事|迟|遲|休息|不舒服|堵车|塞車|ป่วย|ไม่สบาย|ธุระ|รถติด|病|malade|retard|"
+                         r"bệnh|ốm|bận|enfermo|enferma|sakit|ປ່ວຍ", re.I)
+_BACK_NOW = re.compile(r"(?:我)?(?:回来了|回來了|到了可以开工|现在可以开工|現在可以開工)|"
+                       r"(?:i(?:'m| am) )?(?:back(?: now)?|ready (?:now|to work))|"
+                       r"(?:saya )?(?:dah|sudah) (?:balik|sampai)|กลับมาแล้ว(?:ค่ะ)?", re.I)
+
+
+def _delay_answer(text, posted, original):
+    value = _meal_text(text).strip(" ,，")
+    if _BACK_NOW.fullmatch(value):
+        return posted // 60 * 60
+    additional = re.match(r"^(?:再|还要|還要|another\s+|อีก\s*|lagi )", value)
+    if additional:
+        value = value[additional.end():]
+    duration = re.sub(r"(?:[后後](?:再)?(?:开工|開工|上班|回来|回來))$", "", value)
+    until = _meal_end("meal break " + duration, posted if additional else original)
+    if until is not None:
+        return until
+    value = re.sub(r"^(?:我)?(?:会在|會在|要到|大概|到达|到)|^(?:(?:i(?: will|\x27ll) )?(?:be back|start work) (?:at )?|until |at |pukul |jam |เวลา\s*)", "", value)
+    value = re.sub(r"\s*(?:才?[回返]来|才?[回返]來|开工|開工|上班|回来上班|回來上班|start work)$", "", value)
+    resume = parse_work_resume(value.strip(), posted)
+    if resume and resume[0] >= posted // 60 * 60:
+        return resume[0]
+    return None
+
+
+def _delay_notice(text):
+    value = _meal_text(text)
+    if not re.search(r"如果|可能|不是|不会|不會|客人|客户|顧客|她|他|你|妳|明天|明日|[?？]", value):
+        delayed = re.fullmatch(r"(?:[^,，。!?？]{1,40}[,，]\s*)?(?:我(?:今天)?)?(?:要|会|會|得)?"
+                               r"(?:晚一?[点點]|[迟遲]一?[点點]|推[迟遲])(?:才)?(?:开工|開工|上班|开始工作|開始工作)", value)
+        if delayed:
+            return True, ""
+    if _MEAL_NOTICE.fullmatch(value):
+        return True, ""
+    reason = _DELAY_REASON.match(value)
+    if reason:
+        tail = value[reason.end():].strip(" ,，")
+        # Reject trailing chat unless it is a concrete scheduling expression.
+        if not tail or _DELAY_TIME_TAIL.match(tail):
+            return True, tail
+    return False, ""
+
+
+_DELAY_TIME_TAIL = re.compile(r"^(?:[0-9半一二两兩三四五六七八九十]|(?:下午|晚上|今晚|早上|明早|到|再)|"
+                              r"(?:for|until|at|another|one|two|half|an?|pukul|satu|setengah|i\x27ll|i will|be back|start work)\b)", re.I)
+
+
+def _delay_question(raw):
+    if re.search(r"[\u0e00-\u0e7f]", raw):
+        return "กลับมาเริ่มงานได้กี่โมง หรือพักนานเท่าไรนับจากข้อความแรก? เช่น 30 นาที หรือ 8pm"
+    if re.search(r"[\u3400-\u9fff]", raw):
+        return "从刚才那条消息算起，要休息多久，或几点可以开工？例如：30分钟、8pm。"
+    if re.search(r"\b(?:saya|aku|makan|rehat|sakit|sihat|urusan|lambat)\b", raw, re.I):
+        return "Berapa lama dari mesej tadi, atau pukul berapa boleh mula kerja? Contoh: 30 minit atau 8pm."
+    return "When can you start work, or how long from your first message? For example, 30 min or 8pm."
+
+
 _WORK_EXTEND = re.compile(
     rf"(?:customer[ \t]+)?extend[ \t]+{_DURATION}(?:[ \t]*[1-9]\d?[ \t]*s)?"
     r"(?:[ \t]+(?:rm[ \t]*)?(?P<amount>\d{1,9}(?:\.\d{1,2})?))?", _FLAGS)
@@ -1706,6 +1778,14 @@ class Ledger:
                 sender INTEGER NOT NULL, posted INTEGER NOT NULL, until INTEGER NOT NULL,
                 PRIMARY KEY(chat,topic)
             );
+            CREATE TABLE IF NOT EXISTS room_delays (
+                chat INTEGER NOT NULL, mid INTEGER NOT NULL, topic INTEGER NOT NULL, sender INTEGER NOT NULL,
+                code TEXT NOT NULL, day TEXT NOT NULL, posted INTEGER NOT NULL, starts INTEGER NOT NULL,
+                ends INTEGER NOT NULL, pending INTEGER NOT NULL, question TEXT NOT NULL,
+                prompt INTEGER, retry_at INTEGER NOT NULL DEFAULT 0, last_mid INTEGER NOT NULL,
+                PRIMARY KEY(chat,mid)
+            );
+            CREATE INDEX IF NOT EXISTS room_delays_active ON room_delays(code,day,ends);
             CREATE TABLE IF NOT EXISTS staff_pauses (
                 code TEXT NOT NULL, starts INTEGER NOT NULL, ends INTEGER NOT NULL CHECK(ends > starts),
                 PRIMARY KEY(code,starts)
@@ -1921,6 +2001,12 @@ class Ledger:
         """)
         # Existing databases predate tracking edits that change a roster's date.
         with self._write() as db:
+            pause_sql = db.execute("SELECT sql FROM sqlite_master WHERE name='work_pauses'").fetchone()[0]
+            if "room_delays" not in pause_sql:
+                db.execute("DROP VIEW work_pauses")
+                db.execute("""CREATE VIEW work_pauses AS SELECT code,starts,ends FROM staff_pauses UNION ALL
+                    SELECT code,starts,ends FROM work_resume_updates WHERE ends>starts UNION ALL
+                    SELECT code,starts,ends FROM room_delays WHERE ends>starts""")
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='live_now'").fetchone():
                 db.execute("""INSERT OR IGNORE INTO live_availability(chat,topic,command_mid,kind,duration,pages)
                               SELECT chat,topic,command_mid,'now',duration,pages FROM live_now""")
@@ -2004,6 +2090,14 @@ class Ledger:
                 db.execute("""CREATE VIEW reported_starts AS
                     SELECT day,code,MIN(COALESCE(retrospective_start,ends)) AS opens
                     FROM work_resume_updates GROUP BY day,code""")
+
+            reported_sql = db.execute("SELECT sql FROM sqlite_master WHERE name='reported_starts'").fetchone()[0]
+            if "room_delays" not in reported_sql:
+                db.execute("DROP VIEW reported_starts")
+                db.execute("""CREATE VIEW reported_starts AS SELECT day,code,MIN(t) AS opens FROM (
+                    SELECT day,code,COALESCE(retrospective_start,ends) AS t FROM work_resume_updates
+                    UNION ALL SELECT day,code,ends FROM room_delays WHERE pending=0 AND last_mid>0)
+                    GROUP BY day,code""")
 
             # Only a real work event can advance a roster start. Future reservations,
             # Mirror offers and unrecognized messages carry no opening-time evidence.
@@ -2530,28 +2624,83 @@ class Ledger:
                 return row["until"]
         return None
 
+    def pending_delay(self, code, instant):
+        with self._lock:
+            return self._db.execute("""SELECT starts FROM room_delays WHERE code=? AND pending=1
+                AND starts<=? AND ends>? ORDER BY starts DESC LIMIT 1""", (code,instant,instant)).fetchone()
+
+    def room_delay(self, message, text):
+        if (not group(message) or not _direct_worker_author(message) or not message.get("date")
+                or not text or len(text) > 150 or re.search(r"[?？\n]", text)):
+            return False
+        chat, mid, posted = message["chat"]["id"], message["message_id"], message["date"]
+        codes = self.work_codes(chat)
+        if len(codes) != 1 or self.is_roster_feed(chat) or self.is_ovn_source(chat, source_topic(message)):
+            return False
+        code, topic, sender = codes[0], source_topic(message) or 0, message["from"]["id"]
+        day = duty_day(datetime.fromtimestamp(posted, MYT))
+        close = int(datetime.combine(day + timedelta(days=1), time(3), MYT).timestamp())
+        notice, tail = _delay_notice(text)
+        reply = message.get("reply_to_message") or {}
+        ref = reply.get("message_id")
+        key = (chat, code, day.isoformat(), topic, sender)
+        with self._write() as db:
+            previous = db.execute("""SELECT * FROM room_delays WHERE chat=? AND code=? AND day=?
+                AND topic=? AND sender=? ORDER BY mid DESC LIMIT 1""", key).fetchone()
+            if previous and previous["last_mid"] >= mid:
+                return mid == previous["mid"] and notice
+            if previous and previous["ends"] > posted // 60 * 60 and (ref is None or ref in (previous["mid"], previous["prompt"])):
+                end = None
+                checkin = _canonical_work_checkin(text)
+                if checkin or _BACK_NOW.fullmatch(_meal_text(text)):
+                    end = posted // 60 * 60
+                elif previous["pending"] or (ref is not None and ref in (previous["mid"], previous["prompt"])):
+                    end = _delay_answer(text, posted, previous["posted"])
+                    if _WORK_SHIFT_END.fullmatch(text):
+                        end = close
+                if end is not None:
+                    db.execute("""UPDATE room_delays SET pending=0, ends=?, last_mid=? WHERE chat=? AND mid=?""",
+                               (max(previous["starts"], min(end,close)),mid,chat,previous["mid"]))
+                    return not (checkin or _WORK_SHIFT_END.fullmatch(text))
+            if not notice or ref is not None:
+                return False
+            until = _delay_answer(re.sub(r"^for ", "", tail), posted, posted) if tail else None
+            if previous and previous["pending"] and until is None:
+                return True
+            if previous:
+                db.execute("UPDATE room_delays SET ends=min(ends,?),last_mid=CASE WHEN pending=1 THEN 0 ELSE last_mid END,pending=0 WHERE chat=? AND mid=?",
+                           (posted//60*60,chat,previous["mid"]))
+            db.execute("""INSERT INTO room_delays(chat,mid,topic,sender,code,day,posted,starts,ends,pending,question,last_mid)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""", (chat,mid,topic,sender,code,day.isoformat(),posted,posted//60*60,
+                min(until,close) if until is not None else close,int(until is None),_delay_question(message.get("text","")),mid))
+            return True
+
     def translated_meal_break(self, message, translate_to_english):
         """Use only the author's current text. Translations never become separate Telegram events."""
         raw = (message.get("text") or "").strip()
         posted = message.get("date")
         if (not posted or not raw or len(raw) > 100 or not group(message) or not _direct_worker_author(message)
-                or raw.startswith("/") or re.search(r"[?？@/#=+\n]|\d{3,}|https?:|\b(?:rm|booking|cash|customer)\b", raw, re.I)):
+                or raw.startswith("/") or re.search(r"[?？@/#=+\n]|(?<!\d)\d{5,}|https?:|\b(?:rm|booking|cash|customer)\b", raw, re.I)):
             return
         chat = message["chat"]["id"]
         codes = self.work_codes(chat)
         if len(codes) != 1 or self.is_roster_feed(chat) or self.is_ovn_source(chat, source_topic(message)):
             return
+        if self.room_delay(message, raw):
+            return
         if parse_work_resume(raw, posted) is not None:
-            return  # Already handled synchronously as part of the original update.
-        native_notice = _MEAL_NOTICE.fullmatch(_meal_text(raw))
-        if not native_notice and not _DURATION_CLUE.search(raw):
+            return
+        with self._lock:
+            pending = self._db.execute("""SELECT 1 FROM room_delays WHERE chat=? AND sender=? AND topic=?
+                AND mid<? AND ends>? AND pending=1""", (chat,message["from"]["id"],source_topic(message) or 0,
+                message["message_id"],posted)).fetchone()
+        if not pending and not (_DURATION_CLUE.search(raw) or _DELAY_HINT.search(raw)):
             return
         mid = message["message_id"]
-        if native_notice:
-            self.flag_unbooked_review(chat, mid, posted, codes[0], "shift", topic=source_topic(message))
-            return
         english = translate_to_english(raw)
         if not english:
+            return
+        if pending and self.room_delay(message, english):
             return
         until = _meal_end(english, posted)
         if until is not None:
@@ -2559,11 +2708,11 @@ class Ledger:
             rendered_length = _meal_number(_MEAL_BREAK.fullmatch(_meal_text(english))["length"])
             if original_numbers and (len(original_numbers) != 1 or
                                      Decimal(original_numbers[0].replace(",", ".")) != rendered_length):
-                self.flag_unbooked_review(chat, mid, posted, codes[0], "shift", topic=source_topic(message))
+                self.room_delay(message, "meal break")
                 return
             self.record_work_resume(chat, mid, posted, message.get("edit_date") or posted, until)
-        elif _MEAL_NOTICE.fullmatch(_meal_text(english)):
-            self.flag_unbooked_review(chat, mid, posted, codes[0], "shift", topic=source_topic(message))
+        else:
+            self.room_delay(message, english)
 
     def record_work_resume(self, chat, mid, posted, revision, until, *, reply_mid=None,
                            short=False, adopt_manual=False, review_reference=None):
@@ -4928,11 +5077,16 @@ class BookingBot:
         elif schedule.status == "off_duty":
             page += "\n当天未排班。"
 
+        pending = self.db.pending_delay(code, cutoff)
+        if pending:
+            page += "\n暂停接单，等待本人回复开工时间。"
         labels = {"free": "free", "booked": "booking", "overnight": "booking (OVN)", "buffer": "Ovn standby",
                   "pause": "暂停接单", "travel": "外出途中", "ovn_only": "只接 OVN"}
         lines = []
         for kind, start, end in schedule.slots:
             if end <= _timestamp(posted):
+                continue
+            if kind == "pause" and pending and end > pending["starts"]:
                 continue
             if kind == "mirror":
                 begin = datetime.fromtimestamp(max(start, cutoff), MYT)
@@ -5675,6 +5829,8 @@ class BookingBot:
         self.observe_sp_overnight(message, edited=edited)
         chat, mid = message["chat"]["id"], message["message_id"]
         text = (message.get("text") or "").strip()
+        if not edited and not message.get("edit_date") and self.db.room_delay(message, text):
+            return True
         if (not edited and not message.get("edit_date") and message.get("date")
                 and _direct_worker_author(message, allow_quote=True)):
             if self.db.short_mirror_followup(message, text):
@@ -6113,11 +6269,36 @@ class _LiveAvailabilityBoards:
                     continue
             self._deliver(key,command,duration,pages,private,index,body)
 
+    def ask_pending_delays(self, now):
+        stamp = int(now.timestamp())
+        with self.db._lock:
+            rows = self.db._db.execute("""SELECT * FROM room_delays WHERE pending=1 AND ends>?
+                AND prompt IS NULL AND retry_at<=? ORDER BY posted LIMIT 10""", (stamp,stamp)).fetchall()
+        for row in rows:
+            key = row["chat"], row["mid"]
+            with self.db._write() as db:
+                if not db.execute("""UPDATE room_delays SET retry_at=? WHERE chat=? AND mid=?
+                        AND pending=1 AND prompt IS NULL AND retry_at<=?""", (stamp+120,*key,stamp)).rowcount:
+                    continue
+            try:
+                mid = self.client.send(row["chat"], row["question"], reply_to=row["mid"],
+                                       message_thread_id=row["topic"] or None, require_reply=True)
+            except SendRejected as error:
+                retry = stamp + max(60,error.retry_after or 0) if error.code == 429 else row["ends"]
+                with self.db._write() as db:
+                    db.execute("UPDATE room_delays SET retry_at=? WHERE chat=? AND mid=?", (retry,*key))
+                continue
+            except SendUncertain:
+                continue
+            with self.db._write() as db:
+                db.execute("UPDATE room_delays SET prompt=? WHERE chat=? AND mid=?", (mid,*key))
+
     def refresh(self, now, stopped=None):
         self.db.release_no_shows(now)
         timestamp = now.timestamp()
         if timestamp < self.flood_until:
             return
+        self.ask_pending_delays(now)
         with self.db._lock:
             keys = self.db._db.execute("SELECT chat, topic, kind FROM live_availability ORDER BY chat,topic,kind").fetchall()
         rendered = {}
