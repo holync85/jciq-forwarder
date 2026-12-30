@@ -534,7 +534,7 @@ def _historical_work_signal(text):
         return None
     body = re.sub(r"\s*(?:[#%](?:bank|b)|/b|/tf)\Z", "", body)
     minutes = None
-    duration = re.search(r"\s+([1-9]\d?)\s*(?:h|hrs?|hours?)\Z", body)
+    duration = re.search(r"(?:\s*/\s*|\s+)([1-9]\d?)\s*(?:h|hrs?|hours?)\Z", body)
     if duration:
         hours = int(duration[1])
         if hours > 24:
@@ -643,6 +643,9 @@ _REVIEW_QUESTION = re.compile(
     r"[?？]|(?:吗|嗎|是否|如果|几点|幾點|ไหม|หรือเปล่า)|"
     r"\b(?:if|whether|what|why|how|when|maybe|might|not|never|yesterday|example)\b|n['’]t\b", _FLAGS)
 _WORK_PACKAGE_FIELD = rf"{_DURATION}(?:[ \t]*[1-9]\d?[ \t]*s)?"
+_WORK_CODE_CLOCK_PACKAGE = re.compile(
+    rf"(?P<code>{_CODE})[ \t]+(?P<clock>{_AM_PM_CLOCK}|\d{{1,2}}[.:]\d{{2}}|\d{{3,4}}[ap]m)"
+    rf"\s+{_WORK_PACKAGE_FIELD}[ \t]+{_WORK_PRICE_FIELD}", _FLAGS)
 _WORK_TIME_LAST = re.compile(
     rf"(?P<code>{_CODE})[ \t]+{_WORK_PACKAGE_FIELD}[ \t]+{_WORK_PRICE_FIELD}[ \t]+{_WORK_CLOCK_FIELD}", _FLAGS)
 _WORK_TIME_FIRST = re.compile(
@@ -694,6 +697,9 @@ def _ordinary_work_line(text, *, allow_source=True, posted=None):
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     while len(lines) > 1 and _is_work_order_note(lines[-1]):
         lines.pop()
+    package = _WORK_CODE_CLOCK_PACKAGE.fullmatch("\n".join(lines))
+    if package:
+        return f"{package['code']} {package['clock']} {package['price']} {package['duration']}{package['unit']}"
     # A session count describes the package. Only a separate time unit sets its duration.
     sessions = _WORK_SESSIONS_PRICE.fullmatch("\n".join(lines))
     if sessions:

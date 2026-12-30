@@ -42,6 +42,17 @@ class WorkReportFormatsTest(unittest.TestCase):
         self.post('263', 12, 'F:6,7/615', at(14))
         self.assertEqual(self.db.get(row.id).end, at(14))
 
+    def test_split_package_and_slash_duration_keep_one_checked_in_booking(self):
+        self.post('263', 10, '263 11.30 2hr ok?', at(11, 11))
+        self.assertFalse(self.db.upcoming('263', at(11)))
+        self.post('263', 11, '263 11.30\n2h 500', at(11, 12))
+        self.post('263', 12, 'In1,2 /2hr', at(11, 32), sender=fixture.WORKER)
+        self.db.release_no_shows(at(11, 50))
+        row, = self.db.upcoming('263', at(11))
+        self.assertEqual((row.start, row.end, row.amount), (at(11, 32), at(13, 32), '500'))
+        self.post('263', 13, 'Out1,2', at(13, 15), sender=fixture.WORKER)
+        self.assertEqual(self.db.get(row.id).end, at(13, 15))
+
     def test_price_after_bare_in_matches_by_amount(self):
         self.post('263', 10, 'Booking 263 at 1pm RM715 2hrs', at(12))
         self.post('263', 11, 'in 715', at(13, 6))
