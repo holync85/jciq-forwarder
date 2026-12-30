@@ -69,7 +69,45 @@ class TestWorkExtension(unittest.TestCase):
                       dict(msg, **{"from": {"id": 5, "is_bot": True}})):
             self.db.translated_meal_break(other, lambda raw: self.fail("not an original notice"))
         self.db.translated_meal_break(dict(msg, message_id=25, text="我先去吃饭"), lambda raw: self.fail())
-        self.assertEqual([r["message_id"] for r in self.db.open_order_reviews(fixture.DAY)], [25])
+        self.assertFalse(self.db.open_order_reviews(fixture.DAY))
+        self.assertTrue(self.db.pending_delay("222", posted))
+
+    def test_ask_in_original_topic_and_use_authors_answer(self):
+        self.send("我生病了，要休息", 10, at(17, 5), topic=21)
+        self.send("我生病了，要休息", 10, at(17, 5), topic=21)
+        self.assertNotIn("222", self.db.available_codes(at(17, 10), 60))
+        self.assertNotIn("222", dict(self.db.overnight_codes(at(17, 10))))
+        self.assertIn("等待本人回复", self.query("/list 222", at(17, 6)))
+        boards = booking._LiveAvailabilityBoards(self.db, booking.Telegram("test"), fixture.OWNER, "test")
+        self.wire.reset_mock()
+        boards.ask_pending_delays(at(17, 6))
+        boards.ask_pending_delays(at(17, 7))
+        self.assertEqual(self.wire.call_count, 1)
+        payload = self.wire.call_args.args[1]
+        self.assertEqual((payload["chat_id"], payload["reply_parameters"]["message_id"],
+                          payload["message_thread_id"]), (WORK, 10, 21))
+        self.send("30分钟", 11, at(17, 10), topic=21, **{"from":{"id":321}})
+        self.send("30分钟", 12, at(17, 10), topic=22)
+        self.assertTrue(self.db.pending_delay("222", int(at(17, 11).timestamp())))
+        self.send("半个小时", 13, at(17, 12), topic=21, reply_to_message={
+            "chat":{"id":WORK},"message_id":123})
+        self.assertNotIn("222", self.db.available_codes(at(17, 34), 60))
+        self.assertIn("222", self.db.available_codes(at(17, 35), 60))
+        self.assertFalse(self.db.open_order_reviews(fixture.DAY))
+
+    def test_delay_with_time_and_early_return(self):
+        self.send("Saya ada urusan", 10, at(14))
+        self.send("8pm", 11, at(14, 5))
+        self.assertNotIn("222", self.db.available_codes(at(19,59),60))
+        self.assertIn("222", self.db.available_codes(at(20),60))
+        self.send("我回来了", 12, at(18))
+        self.assertIn("222", self.db.available_codes(at(18),60))
+        self.send("我有事，晚上9点开工", 13, at(18,10))
+        self.assertFalse(self.db.pending_delay("222", int(at(18,15).timestamp())))
+        self.assertNotIn("222", self.db.available_codes(at(20),60))
+        self.assertIn("222", self.db.available_codes(at(21),60))
+        for text in ("客户生病了", "I'm not sick", "你生病了吗", "如果我堵车了", "I am sick of the food"):
+            self.assertFalse(booking._delay_notice(text)[0])
 
     def test_screenshot_extension_starts_on_later_human_checkin(self):
         old_checkin = {'message_id': 3, 'text': 'In1.4', 'from': {'id': 75},
