@@ -880,7 +880,7 @@ def parse_work_pair(message):
     except MorningFormatError as error:
         raise OrderError(_PAIR_HINT) from error
     if 3 <= start.hour < 11:
-        raise OrderError("双编号过夜单的开单时间须在 11:00 至次日 03:00 前。")
+        raise OrderError("双编号过夜单的开单时间须在 11:00 至 03:00 前。")
     if start.hour < 3:
         start += timedelta(days=1)
     if start + timedelta(hours=int(hours)) <= posted:
@@ -4385,7 +4385,7 @@ HELP = (
     "多人 Mirror 单会列在「Mirror 等待」。本群说 No see 会解除本编号等待。一人确认 In 后开始计时，同一张单的其他编号自动解除等待。\n"
     "发 /times 9.30pm 查本营业日指定时间起一小时的空档，查两小时可发 /times 9.30pm 2h。\n"
     "发 /list 222 查看编号 222 本营业日的空档和预约时间。\n"
-    "发 /ovn 查上午 11 点至次日凌晨 3 点前可以开单、连续有空 8 小时的当班编号。\n"
+    "发 /ovn 查上午 11 点至凌晨 3 点前可以开单、连续有空 8 小时的当班编号。\n"
     "授权账号也可以私聊发 /now 查当前空档，发 /ovn 查过夜空档，发 /ovnbook 查看本营业日已订过夜单，点「复制表格」复制。\n"
     "在工作编号群直接回复原预约「取消」或「cc」，即可释放该编号的时段。\n"
     "签到会自动匹配预约，找不到唯一原单也会从签到时间占位。私聊 /review 可查本营业日的异常记录。\n"
@@ -4442,16 +4442,14 @@ def _slot_time(value, day):
         clock += f".{value.second:02d}"
     clock += "am" if value.hour < 12 else "pm"
     days = (value.date() - day).days
-    if days == 1:
-        return "次日 " + clock
-    if days:
+    if days not in (0, 1):
         return f"{value:%d/%m} {clock}"
     return clock
 
 
 def _slot_range(start, end, day):
     end_day = end.date() if start.date() == end.date() else day
-    return f"{_slot_time(start, day)}–{_slot_time(end, end_day)}"
+    return f"{_slot_time(start, day)}-{_slot_time(end, end_day)}"
 
 
 def _report_rows(day, orders):
@@ -4873,7 +4871,7 @@ class BookingBot:
             self.reply(message, str(error))
             return
         if 3 <= start.hour < 11:
-            self.reply(message, "可查询的开始时间是上午 11:00 至次日凌晨 03:00 前。")
+            self.reply(message, "可查询的开始时间是上午 11:00 至凌晨 03:00 前。")
             return
         if start.hour < 3:
             start += timedelta(days=1)
