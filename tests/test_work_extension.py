@@ -48,6 +48,29 @@ class TestWorkExtension(unittest.TestCase):
         for text in ("Can I go eat 1 hour?", "customer go eat 1 hour", "ไปกินข้าว", "กินข้าวแล้ว"):
             self.assertIsNone(booking.parse_work_resume(text, int(at(18).timestamp())))
 
+    def test_multilingual_meal_duration_and_translated_original(self):
+        posted = int(at(16, 5, 38).timestamp())
+        for raw, minutes in (("我去吃饭半个小时", 30), ("我去吃飯，一個半小時後回來", 90),
+                             ("我去吃饭三十分钟", 30), ("Saya pergi makan satu jam", 60),
+                             ("makan dulu setengah jam", 30), ("Saya rehat makan 45 minit", 45),
+                             ("I'm going out to eat for an hour.", 60)):
+            with self.subTest(raw=raw):
+                self.assertEqual(booking.parse_work_resume(raw, posted), (posted // 60 * 60 + minutes*60, False))
+        msg = dict(chat=dict(id=WORK, type="supergroup"), date=posted, message_id=24,
+                   text="Je vais manger pendant une heure", **{"from": {"id": 75}})
+        self.db.translated_meal_break(msg, lambda raw: "I'm going to eat for one hour.")
+        self.db.translated_meal_break(msg, lambda raw: "I'm going to eat for one hour.")
+        self.assertNotIn("222", self.db.available_codes(at(17, 4), 60))
+        self.assertIn("222", self.db.available_codes(at(17, 5), 60))
+        self.assertEqual(self.db._db.execute("SELECT count(*) FROM work_resume_updates").fetchone()[0], 1)
+        for bad in ("顾客去吃饭半小时", "我一个小时后才去吃饭", "boleh pergi makan 1 jam?", "I will eat in one hour"):
+            self.assertIsNone(booking.parse_work_resume(bad, posted))
+        for other in (dict(msg, text="/now"), dict(msg, forward_date=posted),
+                      dict(msg, **{"from": {"id": 5, "is_bot": True}})):
+            self.db.translated_meal_break(other, lambda raw: self.fail("not an original notice"))
+        self.db.translated_meal_break(dict(msg, message_id=25, text="我先去吃饭"), lambda raw: self.fail())
+        self.assertEqual([r["message_id"] for r in self.db.open_order_reviews(fixture.DAY)], [25])
+
     def test_screenshot_extension_starts_on_later_human_checkin(self):
         old_checkin = {'message_id': 3, 'text': 'In1.4', 'from': {'id': 75},
                        'date': int(at(11, 5).timestamp()), 'chat': {'id': WORK, 'type': 'supergroup'}}
