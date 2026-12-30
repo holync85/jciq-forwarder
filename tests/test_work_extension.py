@@ -52,7 +52,7 @@ class TestWorkExtension(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertEqual(self.query(command, at(12)).splitlines()[1:],
                                  ['🇹🇭 908', '🇹🇭 222👉5:42pm'])
-        self.assertIn('12pm–5.42pm  booking', self.query('/list 222', at(12)))
+        self.assertIn('12pm-5.42pm  booking', self.query('/list 222', at(12)))
         self.assertEqual(self.query('/now', at(17, 42)), 'Now\n🇹🇭 222/908')
 
     def test_pending_survives_restart_and_only_accepts_direct_checkin_in_the_same_group(self):
