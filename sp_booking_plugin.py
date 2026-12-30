@@ -1886,6 +1886,33 @@ class Ledger:
                     SELECT day,code,MIN(COALESCE(retrospective_start,ends)) AS opens
                     FROM work_resume_updates GROUP BY day,code""")
 
+            # Only a real work event can advance a roster start. Future reservations,
+            # Mirror offers and unrecognized messages carry no opening-time evidence.
+            db.execute("""CREATE VIEW IF NOT EXISTS room_shift_starts AS
+                WITH checkins(day,code,posted) AS (
+                    SELECT day,code,posted FROM ordinary_visits
+                    UNION ALL
+                    SELECT r.day,r.group_code,r.posted FROM work_order_reviews r
+                    JOIN review_visit_signals v ON v.case_id=r.id
+                    WHERE r.reason='checkin' AND r.hold_ends IS NOT NULL
+                    UNION ALL
+                    SELECT e.day,e.code,b.starts FROM work_extensions e
+                    JOIN bookings b ON b.source_chat=e.chat AND b.source_message=e.message_id
+                    WHERE e.status='started'
+                    UNION ALL
+                    SELECT date(o.posted,'unixepoch','+5 hours'),o.code,b.starts
+                    FROM work_outcalls o JOIN bookings b ON b.id=o.booking_id
+                    UNION ALL
+                    SELECT date(b.starts,'unixepoch','+5 hours'),b.code,a.posted
+                    FROM booking_attendance a JOIN bookings b ON b.id=a.booking_id
+                ), openings(day,code,opens) AS (
+                    SELECT day,code,opens FROM reported_starts
+                    UNION ALL
+                    SELECT day,code,max((posted/60)*60,CAST(strftime('%s',day||'T11:00:00+08:00') AS INTEGER))
+                    FROM checkins
+                )
+                SELECT day,code,min(opens) AS opens FROM openings GROUP BY day,code""")
+
     def close(self):
         with self._lock:
             self._closing = True
@@ -3511,7 +3538,7 @@ class Ledger:
                     FROM segments JOIN duty_members USING (day)
                     JOIN routes USING (code) LEFT JOIN duty_windows AS w USING (day, code)
                     LEFT JOIN duty_shift_ends AS s USING (day, code)
-                    LEFT JOIN reported_starts a USING (day,code)
+                    LEFT JOIN room_shift_starts a USING (day,code)
                     LEFT JOIN duty_ovn_only AS restricted USING (day,code)
                     WHERE (w.code IS NULL OR (min(w.starts,coalesce(a.opens,w.starts)) <= segments.starts
                                               AND w.ends >= segments.ends))
@@ -3560,7 +3587,7 @@ class Ledger:
                         SELECT p.ends FROM availability_blocks p JOIN staff USING (code)
                         WHERE p.ends>:now AND p.ends<:close
                         UNION ALL
-                        SELECT a.opens FROM reported_starts a JOIN staff USING (code)
+                        SELECT a.opens FROM room_shift_starts a JOIN staff USING (code)
                         WHERE a.day=:day AND a.opens>:now AND a.opens<:close
                         UNION ALL
                         SELECT b.ends FROM bookings b JOIN staff USING (code)
@@ -3597,7 +3624,7 @@ class Ledger:
                    LEFT JOIN duty_overnight o USING (day,code)
                    LEFT JOIN duty_windows w USING (day,code)
                    LEFT JOIN duty_shift_ends s USING (day,code)
-                   LEFT JOIN reported_starts a USING (day,code)
+                   LEFT JOIN room_shift_starts a USING (day,code)
                    LEFT JOIN duty_ovn_only restricted USING (day,code)""",
                 (day.isoformat(), key),
             ).fetchone()
@@ -3770,7 +3797,7 @@ class Ledger:
                                min(o.closes,?) AS closing, s.ended_at
                         FROM duty_members m JOIN routes USING (code) LEFT JOIN duty_overnight o USING (day,code)
                         LEFT JOIN duty_shift_ends s USING (day,code)
-                        LEFT JOIN reported_starts a USING (day,code)
+                        LEFT JOIN room_shift_starts a USING (day,code)
                         WHERE m.day=? AND (s.ended_at IS NULL OR s.ended_at>=?)
                     ), busy AS (
                         SELECT b.code,CASE WHEN {IS_OVERNIGHT_BOOKING} THEN b.starts-{OVERNIGHT_LEAD_SECONDS}
