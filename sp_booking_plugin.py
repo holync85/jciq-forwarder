@@ -415,10 +415,53 @@ _COMPACT_ARRIVAL = re.compile(
     rf"(?P<code>{_CODE})\s+{_COMPACT_HOURS}\s+(?:oc|outcall)\s+{_COMPACT_TIME}\s*(?:到|到达|到達|reach)", _FLAGS)
 
 
+_LONG_TERM_LINE = re.compile(r"(?m)^\s*(?:6|8|10|12)\s*(?:hours?|hrs?|h|小时|小時)\s*$", _FLAGS)
+_OVN_MARKER = re.compile(r"\b(?:ovn|overnight|oc|outcall)\b", _FLAGS)
+
+
+def _itemized_overnight(lines, posted):
+    # Independent fields keep room numbers and amounts in payment notes out of the schedule.
+    if len(lines) < 4 or not re.fullmatch(r"(?:[0-9]{2,4}|MM)", lines[0], _FLAGS):
+        return None
+    clocks = [m for line in lines[1:] if (m := re.fullmatch(_COMPACT_TIME, line, _FLAGS))]
+    terms = [m for line in lines[1:] if (m := _LONG_TERM_LINE.fullmatch(line))]
+    sums = [m for line in lines[1:] if (m := _COMPACT_PRICE.fullmatch(line))]
+    if not (len(clocks) == len(terms) == len(sums) == 1):
+        return None
+    fields = {m[0] for m in (clocks[0], terms[0], sums[0])}
+    places = []
+    base, fee, total = (int(v.replace(",", "")) for v in sums[0].groups())
+    if not base or base + fee != total:
+        return None
+    for line in lines[1:]:
+        if line in fields:
+            continue
+        if re.fullmatch(r"(?:level|lvl|floor|room)\s+[\w -]{1,32}|[\w -]{1,50}\s+(?:ktv|hotel|club)", line, _FLAGS):
+            places.append(line)
+        elif not (re.fullmatch(r"(?:send up tips\s+)?customer pay cash", line, _FLAGS)
+                  or re.fullmatch(rf"(?:rm\s*)?{total}\s+i transfer to you", line, _FLAGS)):
+            return None
+    start = _hotel_clock(clocks[0]["clock"], duty_day(posted))
+    if start.hour < 3:
+        start += timedelta(days=1)
+    hours = int(re.search(r"\d+", terms[0][0])[0])
+    if start < posted.replace(second=0, microsecond=0) or 3 <= start.hour < 11 or not _crosses_duty_close(start, hours):
+        return None
+    service = f"OVN {hours}H" + ("；" + " ".join(places) if places else "")
+    return WorkOvernight(lines[0].upper(), "未注明", start, hours * 60, service, base, fee)
+
+
 def parse_compact_overnight(text, posted):
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if not lines or _NONBOOKING.search(text):
         return None
+    if _LONG_TERM_LINE.search(text):
+        try:
+            itemized = _itemized_overnight(lines, posted)
+        except MorningFormatError:
+            itemized = None
+        if itemized:
+            return itemized
     heading = _COMPACT_DAY.fullmatch(lines[0])
     if heading:
         lines = lines[1:]
@@ -5260,7 +5303,7 @@ class BookingBot:
         text = (message.get("text") or message.get("caption") or "").strip()
         edited = edited or bool(message.get("edit_date"))
         cancelled = not edited and text.lower() in ("cc", "取消") and bool(message.get("reply_to_message"))
-        if not edited and not cancelled and not re.search(r"\b(?:ovn|overnight|oc|outcall)\b", text, _FLAGS):
+        if not edited and not cancelled and not (_OVN_MARKER.search(text) or _LONG_TERM_LINE.search(text)):
             return
         chat = message["chat"]
         topic = source_topic(message)
@@ -5404,6 +5447,13 @@ class BookingBot:
         if type(posted) is not int or posted <= 0 or not _direct_worker_author(message, allow_quote=True):
             return
         text = (message.get("text") or (message.get("caption") if message.get("photo") else "") or "").strip()
+        if _LONG_TERM_LINE.search(text) and len(text) <= 1300 and not _NONBOOKING.search(text):
+            first = text.splitlines()[0].strip().upper()
+            chat = message["chat"]["id"]
+            if (self.db.work_codes(chat) == [first] and not message.get("quote")
+                    and not self.db.is_ovn_source(chat, source_topic(message)) and not self.db.is_roster_feed(chat)):
+                self.db.flag_unbooked_review(chat, message["message_id"], posted, first, "unparsed", topic=source_topic(message))
+                return
         if not text or len(text) > 200 or _REVIEW_QUESTION.search(text):
             return
         lines = [line.strip() for line in text.splitlines() if line.strip()]
@@ -5599,10 +5649,11 @@ class BookingBot:
         if edited and self.db.has_work_confirmation(chat, mid):
             self.reply(message, "这笔已登记。编辑消息不会改动预约，如需更改或取消请联系负责人。")
             return True
+        body = text or (message.get("caption") or "").strip()
         if (_direct_worker_author(message) and self.db.is_destination(chat)
-                and re.search(r"\b(?:ovn|overnight|oc|outcall)\b", text, _FLAGS)):
+                and (_OVN_MARKER.search(body) or _LONG_TERM_LINE.search(body))):
             try:
-                compact = parse_compact_overnight(text, datetime.fromtimestamp(message["date"], MYT))
+                compact = parse_compact_overnight(body, datetime.fromtimestamp(message["date"], MYT))
             except OrderError as error:
                 self.reply(message, str(error))
                 return True
