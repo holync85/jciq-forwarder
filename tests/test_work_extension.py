@@ -112,7 +112,11 @@ class TestWorkExtension(unittest.TestCase):
     def test_food_errand_waits_until_worker_returns(self):
         self.send("i go buy food,come back i tell you", 10, at(18, 57))
         self.assertTrue(self.db.pending_delay("222", int(at(19).timestamp())))
-        self.send("Just come back ka", 11, at(19, 20))
+        self.send("come back already ka", 11, at(19, 20))
+        for text in ("Just come back ka", "I came back already", "我回来了", "saya dah balik"):
+            self.assertTrue(booking._BACK_NOW.fullmatch(text))
+        for text in ("I will come back", "come back already?", "when I come back I tell you"):
+            self.assertFalse(booking._BACK_NOW.fullmatch(text))
         self.assertFalse(self.db.pending_delay("222", int(at(19, 20).timestamp())))
         self.assertIn("222", self.db.available_codes(at(19, 20), 60))
 
