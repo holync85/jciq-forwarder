@@ -550,6 +550,12 @@ def auto_translate(message):
     if current_text.startswith("/"):
         return
 
+    if booking_ledger is not None:
+        try:
+            booking_ledger.translated_meal_break(message.json, lambda raw: translate_text(raw, "auto", "en"))
+        except Exception as error:
+            print("Meal translation unavailable:", type(error).__name__)
+
     settings = load_translate_settings()
     key = get_chat_topic_key(message)
     mode = settings.get(key, {})
