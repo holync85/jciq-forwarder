@@ -407,10 +407,10 @@ _DELAY_REASON = re.compile(
     r"(?:[, ]+(?:nak |perlu )?rehat)?|(?:หนู|ฉัน)?(?:ไม่สบาย|ป่วย|ติดธุระ|รถติด|มาทำงานสาย)(?:ค่ะ|คะ)?"
     r"(?:\s*(?:ขอ)?พัก(?:ก่อน)?(?:ค่ะ)?)?)", re.I)
 _FOOD_ERRAND = re.compile(
-    r"(?:(?:now )?i(?: am|'m)? (?:go(?:ing)?(?: out)?(?: to)?|went to) (?:buy|get|pick up) (?:some )?food|"
+    r"(?:(?:now )?i(?: am|'m)? (?:go(?:ing)?(?: out)?(?: to)?|went to) (?:buy|get|pick up) (?:some )?food(?: (?:na )?kh?a)?|"
     r"(?:我)?(?:先)?(?:出去|去)買[飯餐]|(?:我)?(?:先)?(?:出去|去)买[饭餐])"
     r"(?:[,， ]+(?:(?:when )?(?:i )?(?:come|get) back[ ,]+i(?:'ll| will)? (?:tell|let) you(?: know)?|"
-    r"(?:i(?:'ll| will) (?:tell|let) you(?: know)? when i (?:come|get) back)|[回返][來来]再(?:通知|跟你[说說])))?", re.I)
+    r"(?:i(?:'ll| will) (?:tell|let) you(?: know)? when i (?:come|get) back)|[回返][來来]再(?:通知|跟你[说說])))?(?: (?:na )?kh?a)?", re.I)
 _DELAY_HINT = re.compile(r"sick|unwell|late|delay|rest|urgent|emergency|traffic|sakit|sihat|urusan|"
                          r"生病|有事|迟|遲|休息|不舒服|堵车|塞車|ป่วย|ไม่สบาย|ธุระ|รถติด|病|malade|retard|"
                          r"bệnh|ốm|bận|enfermo|enferma|sakit|ປ່ວຍ", re.I)
@@ -661,6 +661,39 @@ _COMPACT_ARRIVAL = re.compile(
 
 
 _LONG_TERM_LINE = re.compile(r"(?m)^\s*(?:6|8|10|12)\s*(?:hours?|hrs?|h|小时|小時)\s*$", _FLAGS)
+_ROOM_PACKAGE = re.compile(r"(?m)^[ \t]*(?P<hours>6|8|10|12)[ \t]*(?:hours?|hrs?|h)[ \t]*/[ \t]*(?P<sessions>[1-9]\d?)[ \t]*s[ \t]*$", _FLAGS)
+_ROOM_TIME_CODE = re.compile(rf"{_COMPACT_TIME}\s+(?P<code>[0-9]{{2,4}}|MM)", _FLAGS)
+_ROOM_ADDRESS_NOTE = re.compile(r"(?:blk|block|room|房号|房號)\s*(?:顾客|顧客|客人)?\s*(?:等下|稍后|稍後)\s*再?\s*(?:update|通知|更新)", _FLAGS)
+_ROOM_CONTACT_NOTE = re.compile(r"(?:cus(?:tomer)?\s*[:：]\s*[^@\n]{1,48}|[\w .-]{0,48}@[A-Za-z0-9_]{3,32})", re.I)
+
+
+def _room_package_overnight(lines, posted):
+    if not 4 <= len(lines) <= 10:
+        return None
+    header = _ROOM_TIME_CODE.fullmatch(lines[0])
+    term = _ROOM_PACKAGE.fullmatch(lines[1])
+    price = _WORK_PRICE.fullmatch(lines[2])
+    venue = lines[3]
+    if not (header and term and price and int(price[1].replace(",", ""))):
+        return None
+    if (len(venue) > 120 or not re.search(r"\b(?:blk|block|hotel|apartment|tower|residence|homestay|ktv)\b|酒店|公寓", venue, _FLAGS)
+            or re.search(r"[@#=]|\b(?:don't|test|tomorrow|cancel)\b|明天|明日", venue, _FLAGS)):
+        return None
+    notes = []
+    for line in lines[4:]:
+        if _ROOM_ADDRESS_NOTE.fullmatch(line):
+            notes.append(line)
+        elif not _ROOM_CONTACT_NOTE.fullmatch(line):
+            return None
+    start = _resume_clock(header["clock"], duty_day(posted))
+    hours = int(term["hours"])
+    if not start or start < posted.replace(second=0, microsecond=0) or not _crosses_duty_close(start, hours):
+        return None
+    service = "；".join([f"Outcall OVN {hours}H{term['sessions']}S", venue, *notes])
+    return WorkOvernight(header["code"].upper(), "未注明", start, hours * 60, service,
+                         int(price[1].replace(",", "")), int((price[2] or "0").replace(",", "")))
+
+
 _OVN_MARKER = re.compile(r"\b(?:ovn|overnight|oc|outcall)\b", _FLAGS)
 
 
@@ -700,6 +733,10 @@ def parse_compact_overnight(text, posted):
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if not lines or _NONBOOKING.search(text):
         return None
+    if _ROOM_PACKAGE.search(text):
+        order = _room_package_overnight(lines, posted)
+        if order:
+            return order
     if _LONG_TERM_LINE.search(text):
         try:
             itemized = _itemized_overnight(lines, posted)
@@ -5964,7 +6001,7 @@ class BookingBot:
         text = (message.get("text") or message.get("caption") or "").strip()
         edited = edited or bool(message.get("edit_date"))
         cancelled = not edited and text.lower() in ("cc", "取消") and bool(message.get("reply_to_message"))
-        if not edited and not cancelled and not (_OVN_MARKER.search(text) or _LONG_TERM_LINE.search(text)):
+        if not edited and not cancelled and not (_OVN_MARKER.search(text) or _LONG_TERM_LINE.search(text) or _ROOM_PACKAGE.search(text)):
             return
         chat = message["chat"]
         topic = source_topic(message)
@@ -6325,7 +6362,7 @@ class BookingBot:
             return True
         body = text or (message.get("caption") or "").strip()
         if (_direct_worker_author(message) and self.db.is_destination(chat)
-                and (_OVN_MARKER.search(body) or _LONG_TERM_LINE.search(body))):
+                and (_OVN_MARKER.search(body) or _LONG_TERM_LINE.search(body) or _ROOM_PACKAGE.search(body))):
             try:
                 compact = parse_compact_overnight(body, datetime.fromtimestamp(message["date"], MYT))
             except OrderError as error:
