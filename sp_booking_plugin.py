@@ -811,6 +811,25 @@ def _direct_worker_author(message, *, allow_quote=False):
             and (allow_quote or not message.get("quote")) and not any(k.startswith("forward_") for k in message))
 
 
+def _addressed_cancel_reply(message):
+    """Allow Telegram user mentions around a cancellation replying to a room order."""
+    target = message.get("reply_to_message")
+    if not target or source_topic(target) != source_topic(message):
+        return False
+    body = (message.get("text") or "").encode("utf-16-le")
+    mentions = [item for item in message.get("entities", ())
+                if item.get("type") in {"mention", "text_mention"}]
+    if not mentions:
+        return False
+    for item in sorted(mentions, key=itemgetter("offset"), reverse=True):
+        start = 2 * item["offset"]
+        end = start + 2 * item["length"]
+        if not 0 <= start < end <= len(body):
+            return False
+        body = body[:start] + b" \x00" + body[end:]
+    return body.decode("utf-16-le").strip().casefold() in {"cc", "取消"}
+
+
 def _numbered_checkin(text):
     body = re.sub(r"[ \t]+#?(?:bank|cash|b|trf|transfer)$", "", text, flags=_FLAGS)
     return _NUMBERED_IN.fullmatch(body)
@@ -6968,7 +6987,7 @@ class BookingBot:
         mirror = None if edited or message.get("edit_date") else self.observe_mirror(message, text)
         if mirror and mirror != "possible_return":
             return True
-        if text.lower() in ("cc", "取消"):
+        if text.lower() in ("cc", "取消") or _addressed_cancel_reply(message):
             if not edited and not message.get("edit_date"):
                 self.cancel_work_order(message)
             return True
