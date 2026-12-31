@@ -606,15 +606,21 @@ _NOW_SEND_PACKAGE = re.compile(
     r"(?:rm\s*)?(?P<fee>\d{1,7})\s*=\s*(?:rm\s*)?(?P<total>\d{1,7})", _FLAGS)
 
 
+_ZH_DISPATCH = re.compile(
+    r"(?P<code>[0-9]{2,4}|MM)\s+(?:包夜\s*)?现在送\s*(?P<hours>6|8|12)\s*(?:小时|小時)"
+    r"\s+(?P<venue>[^\n?？=@+]{1,90}?)\s+(?:rm\s*)?(?P<base>[1-9]\d{0,6})"
+    r"\s*\+\s*(?:rm\s*)?(?P<fee>\d{1,7})(?:\s*=\s*(?:rm\s*)?(?P<total>\d{1,7}))?", _FLAGS)
+
+
 def _immediate_package(text):
     if len(text) > 300 or _NONBOOKING.search(text):
         return None
-    match = _NOW_SEND_PACKAGE.fullmatch(text.strip())
+    match = _NOW_SEND_PACKAGE.fullmatch(text.strip()) or _ZH_DISPATCH.fullmatch(text.strip())
     if not match or not any(c.isalpha() for c in match["venue"]):
         return None
     if re.search(r"\b(?:cc|hold|tomorrow|tbc|test)\b|明天|取消|待定", match["venue"], _FLAGS):
         return None
-    if int(match["base"]) + int(match["fee"]) != int(match["total"]):
+    if match["total"] and int(match["base"]) + int(match["fee"]) != int(match["total"]):
         return None
     return match
 
@@ -943,6 +949,7 @@ def _historical_work_signal(text):
         minutes = hours * 60
         body = body[:duration.start()]
     # Keep the three-person indicator distinct from a decimal/list job number.
+    body = re.sub(r"^(in\s*[1-9][0-9.,-]*)\s+ovn\s*(?:rm\s*)?([1-9]\d{1,5})$", r"\1/\2", body)
     body = re.sub(r"(?<=\d)\.3p(?=/|$)", "", body)
     # In3/2s/320 reports job 3, two sessions and RM320. Only hours set duration.
     body = re.sub(r"(?<=\d)\s*/\s*[1-9]\d?\s*s\s*/\s*(?=(?:rm\s*)?[1-9]\d{1,5}$)", "/", body)
@@ -1098,6 +1105,13 @@ def _ordinary_work_line(text, *, allow_source=True, posted=None):
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     while len(lines) > 1 and _is_work_order_note(lines[-1]):
         lines.pop()
+    relative = re.fullmatch(
+        r"([0-9]{2,4}|MM)\s+([1-9]\d?)\s*min(?:utes?)?\s+(?:rm\s*)?([1-9]\d{1,5})"
+        r"\s+([1-9]\d?)\s*(?:hr?s?|hours?)\s*[1-9]\d?s(?:\s*\n(?:华人生客|華人生客))?",
+        "\n".join(lines), _FLAGS)
+    if relative and type(posted) is int:
+        start = datetime.fromtimestamp(posted, MYT).replace(second=0, microsecond=0) + timedelta(minutes=int(relative[2]))
+        return f"{relative[1]} {start:%Y-%m-%d %H:%M} {relative[3]} {relative[4]}h"
     package = _WORK_CODE_CLOCK_PACKAGE.fullmatch("\n".join(lines))
     if package:
         return f"{package['code']} {package['clock']} {package['price']} {package['duration']}{package['unit']}"
@@ -2028,6 +2042,23 @@ class Ledger:
             CREATE TABLE IF NOT EXISTS routes (
                 code TEXT PRIMARY KEY, target INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS board_sync_failures (
+                chat INTEGER NOT NULL, topic INTEGER NOT NULL, kind TEXT NOT NULL, command_mid INTEGER NOT NULL,
+                attempts INTEGER NOT NULL, warned INTEGER NOT NULL, PRIMARY KEY(chat,topic,kind)
+            );
+            CREATE TABLE IF NOT EXISTS booking_intake (
+                chat INTEGER NOT NULL, mid INTEGER NOT NULL, topic INTEGER NOT NULL, posted INTEGER NOT NULL,
+                revision INTEGER NOT NULL, day TEXT NOT NULL, code TEXT NOT NULL, source TEXT NOT NULL,
+                body TEXT NOT NULL, reply_mid INTEGER, status TEXT NOT NULL DEFAULT 'seen', notice INTEGER NOT NULL DEFAULT 0,
+                retry_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(chat,mid)
+            );
+            CREATE INDEX IF NOT EXISTS intake_due ON booking_intake(day,status,notice,retry_at);
+            CREATE TABLE IF NOT EXISTS dispatch_questions (
+                chat INTEGER NOT NULL, mid INTEGER NOT NULL, topic INTEGER NOT NULL, code TEXT NOT NULL,
+                posted INTEGER NOT NULL, expires INTEGER NOT NULL, venue TEXT, hours INTEGER, base INTEGER, fee INTEGER,
+                question TEXT NOT NULL, prompt INTEGER, retry_at INTEGER NOT NULL DEFAULT 0,
+                last_mid INTEGER NOT NULL, done INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(chat,mid)
+            );
             CREATE TABLE IF NOT EXISTS worker_checkin_aliases (
                 chat INTEGER NOT NULL, code TEXT NOT NULL, sender INTEGER NOT NULL, phrase TEXT NOT NULL,
                 learned_mid INTEGER NOT NULL, bare_ok INTEGER NOT NULL, PRIMARY KEY(chat,code,sender,phrase)
@@ -2343,11 +2374,12 @@ class Ledger:
             if not any(row["name"] == "proposed_markup" for row in db.execute("PRAGMA table_info(availability_board_history)")):
                 db.execute("ALTER TABLE availability_board_history ADD COLUMN proposed_markup TEXT")
             pause_sql = db.execute("SELECT sql FROM sqlite_master WHERE name='work_pauses'").fetchone()[0]
-            if "room_delays" not in pause_sql:
+            if "dispatch_questions" not in pause_sql:
                 db.execute("DROP VIEW work_pauses")
                 db.execute("""CREATE VIEW work_pauses AS SELECT code,starts,ends FROM staff_pauses UNION ALL
                     SELECT code,starts,ends FROM work_resume_updates WHERE ends>starts UNION ALL
-                    SELECT code,starts,ends FROM room_delays WHERE ends>starts""")
+                    SELECT code,starts,ends FROM room_delays WHERE ends>starts UNION ALL
+                    SELECT code,posted,expires FROM dispatch_questions WHERE done=0""")
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='live_now'").fetchone():
                 db.execute("""INSERT OR IGNORE INTO live_availability(chat,topic,command_mid,kind,duration,pages)
                               SELECT chat,topic,command_mid,'now',duration,pages FROM live_now""")
@@ -2823,6 +2855,160 @@ class Ledger:
                 (chat,code,sender,phrase,message["message_id"],not checkout))
             return {"reference": prompt["original_ref"] if prompt else None}
 
+    def track_order_input(self, message):
+        text = (message.get("text") or message.get("caption") or "").strip()
+        if not text or len(text)>1500 or not _sp_original(message):
+            return
+        chat, mid, posted = message["chat"]["id"], message["message_id"], message.get("date")
+        control = bool(re.fullmatch(r"(?:cc|取消|cancel|out(?:\s*\d+)?)",text,_FLAGS))
+        if not posted or text.startswith("/") or (not control and _NONBOOKING.search(text)):
+            return
+        day = duty_day(datetime.fromtimestamp(posted, MYT)).isoformat()
+        topic = source_topic(message)
+        candidates = set(re.findall(r"(?<![\w])(?:[0-9]{3}|MM)(?![\w])", text.upper(), _FLAGS))
+        signal = _historical_work_signal(text) or _canonical_work_checkin(text)
+        dispatch = re.match(r"^(?:(?:[0-9]{3}|MM)\s+)?(?:now send|send now|现在送|现在派车)",text,_FLAGS)
+        if not control and not signal and not dispatch and (not candidates or not re.search(
+                r"now|send|book|ovn|incall|outcall|mirror|\d\s*(?:[ap]m|hrs?|hour|min|s\b)|"
+                r"[0-9][.:][0-9]|现在送|包夜|小时|过夜|预约|派车|派車",text,_FLAGS)):
+            return
+        room = self.work_codes(chat)
+        sp = self.is_ovn_source(chat, topic)
+        if not sp and (len(room)!=1 or not _direct_worker_author(message,allow_quote=True)):
+            return
+        duty = set(self.read_duty(date.fromisoformat(day)) or ())
+        codes = sorted(candidates & duty) if sp else [room[0]] if room[0] in duty else []
+        if not codes or (not sp and not control and not signal and not dispatch and not candidates.intersection(room)):
+            return
+        revision = message.get("edit_date") or posted
+        with self._write() as db:
+            db.execute("""INSERT INTO booking_intake(chat,mid,topic,posted,revision,day,code,source,body,reply_mid)
+                VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(chat,mid) DO UPDATE SET revision=excluded.revision,
+                body=excluded.body,status='seen' WHERE booking_intake.revision<excluded.revision""",
+                (chat,mid,topic or 0,posted,revision,day,"/".join(codes),"sp" if sp else "room",text,(message.get("reply_to_message") or {}).get("message_id")))
+
+    def retry_dispatch_intake(self, now):
+        # Recover an interrupted, just-arrived dispatch only before another room event could supersede it.
+        with self._lock:
+            rows=self._db.execute("""SELECT * FROM booking_intake i WHERE source='room' AND status IN ('seen','review') AND notice=0 AND revision=posted
+                AND posted BETWEEN ? AND ? AND NOT EXISTS (SELECT 1 FROM booking_intake j
+                WHERE j.chat=i.chat AND j.mid>i.mid) AND NOT EXISTS (SELECT 1 FROM work_cancel_events c
+                WHERE c.chat=i.chat AND c.message_id>i.mid) AND NOT EXISTS (
+                SELECT 1 FROM work_outcalls o WHERE o.chat=i.chat AND o.original=i.mid)""",
+                (int(now.timestamp())-120,int(now.timestamp())-5)).fetchall()
+        for row in rows:
+            match=_immediate_package(row["body"])
+            if not match or match["code"].upper()!=row["code"]:
+                continue
+            sessions=match.groupdict().get("sessions")
+            hours=int(match["hours"])
+            service=f"Outcall {hours}H"+(f"{sessions}S" if sessions else "")+f"；{match['venue'].strip()}"
+            self.queue_outcall(row["chat"],row["mid"],row["topic"],row["posted"],row["code"],
+                               hours*60,int(match["base"]),int(match["fee"]),send_now=True,service=service)
+
+    def reconcile_intake(self, now):
+        day = duty_day(now).isoformat()
+        with self._write() as db:
+            # Compare the original message identity with durable records; a handler returning True is insufficient.
+            rows=db.execute("""SELECT * FROM booking_intake WHERE day=?
+                            ORDER BY posted,mid""",(day,)).fetchall()
+            for row in rows:
+                key = row["chat"],row["mid"]
+                evidence=db.execute("""SELECT state FROM bookings WHERE source_chat=:c AND source_message=:m
+                    UNION ALL SELECT b.state FROM work_ovn_receipts w JOIN bookings b ON b.id=w.booking_id
+                        WHERE w.chat=:c AND w.message_id=:m
+                    UNION ALL SELECT CASE WHEN cancelled THEN 'cancelled' ELSE 'sent' END FROM work_outcalls
+                        WHERE chat=:c AND original=:m
+                    UNION ALL SELECT 'sent' FROM ordinary_visits WHERE chat=:c AND (mid=:m OR checkout_mid=:m)
+                    UNION ALL SELECT 'closed' FROM review_visit_signals v JOIN work_order_reviews r ON r.id=v.case_id
+                        WHERE r.chat=:c AND v.checkout_mid=:m
+                    UNION ALL SELECT 'closed' FROM work_cancel_events WHERE chat=:c AND message_id=:m
+                    UNION ALL SELECT 'closed' FROM work_retime_events WHERE chat=:c AND message_id=:m AND applied=1
+                    UNION ALL SELECT 'sent' FROM mirror_copies WHERE chat=:c AND mid=:m
+                    UNION ALL SELECT 'closed' FROM mirror_offers WHERE chat=:c AND close_mid=:m
+                    UNION ALL SELECT 'closed' FROM cc_trials WHERE chat=:c AND mid=:m
+                    UNION ALL SELECT 'sent' FROM room_requests WHERE chat=:c AND mid=:m
+                    UNION ALL SELECT 'source' FROM sp_ovn_evidence WHERE chat=:c AND mid=:m AND revoked=0 AND codes IS NOT NULL
+                    UNION ALL SELECT 'source' FROM joint_outcall_notes WHERE chat=:c AND mid=:m AND revoked=0
+                    UNION ALL SELECT 'waiting' FROM dispatch_questions WHERE chat=:c AND mid=:m AND done=0
+                    UNION ALL SELECT 'closed' FROM dispatch_questions WHERE chat=:c AND mid=:m AND done=1
+                    UNION ALL SELECT 'closed' FROM work_order_reviews WHERE chat=:c AND message_id=:m AND closed=1
+                    LIMIT 1""",dict(c=key[0],m=key[1])).fetchone()
+                status = evidence[0] if evidence else 'review'
+                if status!=row["status"]:
+                    db.execute("UPDATE booking_intake SET status=? WHERE chat=? AND mid=?",(status,*key))
+            return db.execute("""SELECT * FROM booking_intake WHERE day=? AND status='review' AND notice=0
+                AND retry_at<=? AND posted<=? ORDER BY posted,mid LIMIT 10""",
+                (day,int(now.timestamp()),int(now.timestamp())-5)).fetchall()
+
+    def dispatch_question(self, message, text):
+        if not _direct_worker_author(message,allow_quote=True) or message.get("edit_date") or not message.get("date"):
+            return False
+        chat, mid, posted = message["chat"]["id"], message["message_id"], message["date"]
+        codes = self.work_codes(chat)
+        if len(codes)!=1 or self.is_ovn_source(chat,source_topic(message)):
+            return False
+        code, topic = codes[0],source_topic(message) or 0
+        reply = message.get("reply_to_message") or {}
+        ref = reply.get("message_id") if reply.get("chat",{}).get("id")==chat else None
+        with self._write() as db:
+            row = db.execute("""SELECT * FROM dispatch_questions WHERE chat=? AND topic=? AND code=? AND done=0
+                AND (mid=? OR prompt=?) AND last_mid<? AND expires>?""",(chat,topic,code,ref,ref,mid,posted)).fetchone() if ref else None
+            if row:
+                if text.strip().casefold() in ("cc","取消","cancel"):
+                    db.execute("UPDATE dispatch_questions SET done=1 WHERE chat=? AND mid=?",(chat,row["mid"]))
+                    return True
+                venue,hours,base,fee = (row[k] for k in ("venue","hours","base","fee"))
+                if not hours and (m:=re.fullmatch(r"(6|8|12)\s*(?:h|hrs?|hours?|小时|小時)",text,_FLAGS)):
+                    hours=int(m[1])
+                elif not venue and len(text)<=90 and not _NONBOOKING.search(text) and re.search(r"[^\W\d_]",text) and not _historical_work_signal(text) and not _canonical_work_checkin(text):
+                    venue=text.strip()
+                elif base is None and (m:=re.fullmatch(r"(?:rm\s*)?([1-9]\d{1,5})\s*\+\s*(\d{1,5})(?:\s*=\s*(\d{1,6}))?",text,_FLAGS)):
+                    base,fee=int(m[1]),int(m[2])
+                    if m[3] and base+fee!=int(m[3]):
+                        return False
+                else:
+                    return False
+                original,start=row["mid"],row["posted"]
+            else:
+                if _NONBOOKING.search(text) or _immediate_package(text):
+                    return False
+                partial=re.fullmatch(r"(?:([0-9]{3}|MM)\s+)?(?:now send|send now|现在送|现在派车)(?:\s*去)?"
+                    r"(?:[ \t]+([^\n?？+=]{1,80}?))?(?:\s+(6|8|12)\s*(?:h|hours?|hrs?|小时))?"
+                    r"(?:\s+([1-9]\d{1,5})\s*\+\s*(\d{1,5})(?:\s*=\s*(\d{1,6}))?)?",text,_FLAGS)
+                if not partial or partial[1] and partial[1].upper()!=code:
+                    return False
+                if code not in (self.read_duty(duty_day(datetime.fromtimestamp(posted,MYT))) or []):
+                    return False
+                venue,hours=partial[2],int(partial[3]) if partial[3] else None
+                if venue and not hours and (only_hours:=re.fullmatch(r"(6|8|12)\s*(?:hours?|hrs?|h|小时)",venue,_FLAGS)):
+                    venue,hours=None,int(only_hours[1])
+                if venue and (not any(ch.isalpha() for ch in venue) or re.search(r"\b(?:hold|if|don't|test|not|later|tomorrow)\b|不要|待定|明天",venue,_FLAGS)):
+                    return False
+                base,fee=(int(partial[4]),int(partial[5])) if partial[4] else (None,None)
+                if partial[6] and base+fee!=int(partial[6]):
+                    return False
+                original,start=mid,posted
+            question = "这张外出单是几小时？请回复时长，例如 8h。" if not hours else "这张外出单送到哪里？" if not venue else "请回复这单的金额和车费，例如 780+120。" if base is None else ""
+            if question:
+                end=int(datetime.combine(duty_day(datetime.fromtimestamp(start,MYT))+timedelta(days=1),time(3),MYT).timestamp())
+                db.execute("""INSERT INTO dispatch_questions(chat,mid,topic,code,posted,expires,venue,hours,base,fee,question,last_mid)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(chat,mid) DO UPDATE SET venue=excluded.venue,hours=excluded.hours,
+                    base=excluded.base,fee=excluded.fee,question=excluded.question,prompt=NULL,retry_at=0,last_mid=excluded.last_mid
+                    WHERE dispatch_questions.done=0 AND excluded.last_mid>dispatch_questions.last_mid""",
+                    (chat,original,topic,code,start,end,venue,hours,base,fee,question,mid))
+                return True
+            # Resolve the question and create its dispatch in one write transaction.
+            stamp=start//60*60
+            closing=int(datetime.combine(duty_day(datetime.fromtimestamp(start,MYT))+timedelta(days=1),time(3),MYT).timestamp())
+            db.execute("""INSERT OR IGNORE INTO work_outcalls(chat,original,topic,posted,closing,code,minutes,base,fee,
+                        departed,departure_mid,service) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       (chat,original,topic,start,max(closing,stamp+hours*3600),code,hours*60,base,fee,stamp,original,
+                        f"Outcall {hours}H；{venue}"))
+            db.execute("INSERT OR IGNORE INTO work_outcall_events VALUES(?,?,?)",(chat,original,original))
+            db.execute("UPDATE dispatch_questions SET done=1 WHERE chat=? AND mid=?",(chat,original))
+            return True
+
     def flag_order_review(self, chat, mid, posted, group_code, foreign_code, *, topic=None):
         return self._record_order_review(chat, mid, posted, group_code, foreign_code, "wrong_room", topic)
 
@@ -2905,6 +3091,8 @@ class Ledger:
         # Keep evidence for history. Never invent a booking for an expired,
         # ambiguous message and never alter its availability interval.
         with self._write() as db:
+            db.execute("DELETE FROM booking_intake WHERE day<?",((day-timedelta(days=14)).isoformat(),))
+
             db.execute("""UPDATE work_order_reviews SET closed=1, automatic_outcome='archived'
                           WHERE closed=0 AND day<?""", (day.isoformat(),))
 
@@ -4055,7 +4243,7 @@ class Ledger:
                     AND (? IS NULL OR EXISTS (SELECT 1 FROM work_ovn_receipts w WHERE w.chat=? AND w.booking_id=b.id
                         AND w.message_id=?))
                     AND NOT EXISTS(SELECT 1 FROM ordinary_visits v WHERE v.booking_id=b.id) LIMIT 2""",
-                    (chat,code,stamp-3600,stamp+900,stamp,amount,amount,amount,reference,chat,reference)).fetchall()
+                    (chat,code,stamp-3600,stamp+(3600 if amount else 900),stamp,amount,amount,amount,reference,chat,reference)).fetchall()
                 if len(matches)==1:
                     minutes = (matches[0]["ends"]-matches[0]["starts"])//60
             if not matches and not requests and not reference and arrived and amount:
@@ -6284,8 +6472,26 @@ class BookingBot:
         day = duty_day(self.now())
         rows = self.db.open_order_reviews(day)
         heading = f"{day:%d/%m} · 预约待核对"
+        with self.db._lock:
+            counts=self.db._db.execute("SELECT status,count(*) FROM booking_intake WHERE day=? GROUP BY status",
+                                       (day.isoformat(),)).fetchall()
+            missed=self.db._db.execute("""SELECT code,chat,mid,status FROM booking_intake WHERE day=?
+                AND status IN ('review','waiting','seen') ORDER BY posted""",(day.isoformat(),)).fetchall()
+        if counts:
+            missing=sum(count for status,count in counts if status in ('seen','review'))
+            waiting=sum(count for status,count in counts if status=='waiting')
+            total=sum(count for status,count in counts)
+            heading+=f"\n已收候选 {total} · 有处理记录 {total-missing-waiting} · 群内待补 {waiting} · 待核对 {missing}"
+        listed={(row["chat"],row["message_id"]) for row in rows}
+        for item in missed:
+            if (item["chat"],item["mid"]) not in listed:
+                if len(heading)>3000:
+                    self.reply(message,heading)
+                    heading="续表"
+                label="群内待补" if item["status"]=="waiting" else "待核对"
+                heading+=f"\n{item['code']} · {label} https://t.me/c/{str(item['chat'])[4:]}/{item['mid']}"
         if not rows:
-            self.reply(message, heading + "\n本营业日暂无待核对的预约。")
+            self.reply(message, heading + ("" if missed else "\n本营业日暂无待核对的预约。"))
             return
         lines = [heading]
         for row in rows:
@@ -6475,10 +6681,15 @@ class BookingBot:
                     when = _slot_time(clock, duty_day(now)).replace(".", ":")
                     code = f"{code}👉{when}（仍待确认）"
                 mirror.append((code, flags))
-        self.reply_grouped_codes(message, heading, ready, later=later, mirror=mirror)
+        with self.db._lock:
+            clarifying=self.db._db.execute("""SELECT DISTINCT q.code,o.flags FROM dispatch_questions q
+                JOIN duty_members d ON d.code=q.code AND d.day=? LEFT JOIN duty_overnight o USING(day,code)
+                WHERE q.done=0 AND q.posted<=? AND q.expires>? ORDER BY q.code""",
+                (duty_day(now).isoformat(),current+59,current)).fetchall()
+        self.reply_grouped_codes(message, heading, ready, later=later, mirror=mirror, clarifying=clarifying)
 
-    def reply_grouped_codes(self, message, heading, rows, *, later=(), mirror=()):
-        if not rows and not later and not mirror:
+    def reply_grouped_codes(self, message, heading, rows, *, later=(), mirror=(), clarifying=()):
+        if not rows and not later and not mirror and not clarifying:
             self.reply(message, heading + "\n暂无")
             return
         ranks = {"": 6, "🇲🇾": 0, "🇻🇳": 2, "🇹🇭": 3, "🇮🇩": 4, "🇱🇦": 5}
@@ -6518,6 +6729,10 @@ class BookingBot:
             section = "\n\nMirror 等待"
             append(section, section)
             append_groups(mirror, section)
+        if clarifying:
+            section="\n\n外出待确认"
+            append(section,section)
+            append_groups(clarifying,section)
         for page in pages:
             self.reply(message, page)
 
@@ -6621,7 +6836,8 @@ class BookingBot:
         package = _immediate_package(dispatch_text)
         if package and not edited and not message.get("edit_date") and _direct_worker_author(message):
             hours = int(package["hours"])
-            service = f"Outcall {hours}H{package['sessions']}S；{package['venue'].strip()}"
+            sessions = package.groupdict().get("sessions")
+            service = f"Outcall {hours}H" + (f"{sessions}S" if sessions else "") + f"；{package['venue'].strip()}"
             return self.db.queue_outcall(message["chat"]["id"], message["message_id"],
                                          source_topic(message) or 0, message["date"], package["code"],
                                          hours * 60, int(package["base"]), int(package["fee"]),
@@ -6964,6 +7180,7 @@ class BookingBot:
     def observe_work_order(self, message, *, edited=False):
         if not self.owner or not group(message):
             return False
+        self.db.track_order_input(message)
         self.db.observe_overnight_reference(message, edited=edited)
         if _OVN_QUESTION.fullmatch((message.get("text") or "").strip()):
             return False
@@ -7054,6 +7271,8 @@ class BookingBot:
     def _apply_work_order(self, message, *, edited):
         if not edited and message.get("date"):
             self.db.record_group_checkin(message, message.get("text") or message.get("caption") or "")
+        if not edited and self.db.dispatch_question(message, (message.get("text") or message.get("caption") or "").strip()):
+            return True
         if self.observe_booking_revision(message, edited):
             return True
         self.observe_joint_outcall(message, edited=edited)
@@ -7376,10 +7595,10 @@ def _board_states(pages):
     """Index exact worker tokens from the already rendered board, including named workers."""
     states = {}
     for _, page in pages:
-        mirror = False
+        waiting_section = ""
         for line in _BOARD_FOOTER.sub("",page).splitlines()[1:]:
-            if line=="Mirror 等待":
-                mirror = True
+            if line in ("Mirror 等待","外出待确认"):
+                waiting_section = line
                 continue
             prefix, _, members = line.partition(" ")
             if not (prefix=="国旗未注明" or re.fullmatch(r"[🇦-🇿]+",prefix)):
@@ -7387,9 +7606,9 @@ def _board_states(pages):
             for member in members.split("/"):
                 code, _, clock = member.partition("👉")
                 if valid_code(code):
-                    state = "Mirror 等待" if mirror else "有空"
+                    state = waiting_section or "有空"
                     if clock:
-                        state = ("Mirror 等待 " if mirror else "最早 ") + clock
+                        state = (waiting_section+" " if waiting_section else "最早 ") + clock
                     states[code] = state
     return states
 
@@ -7522,7 +7741,7 @@ class _LiveAvailabilityBoards:
             self._deliver(key,command,duration,pages,private,index,page)
 
     def ask_pending_delays(self, now):
-        for table,condition,expiry in (("room_delays","pending=1","ends"),
+        for table,condition,expiry in (("dispatch_questions","done=0","expires"),("room_delays","pending=1","ends"),
                                        ("shift_clarifications","done=0","expires")):
             self._send_due_questions(now, table, condition, expiry)
 
@@ -7550,12 +7769,45 @@ class _LiveAvailabilityBoards:
             with self.db._write() as db:
                 db.execute(f"UPDATE {table} SET prompt=? WHERE chat=? AND mid=?", (mid,*key))
 
+    def note_board_failure(self,key,board):
+        with self.db._write() as db:
+            row=db.execute("""INSERT INTO board_sync_failures VALUES(?,?,?,?,1,0)
+                ON CONFLICT(chat,topic,kind) DO UPDATE SET command_mid=excluded.command_mid,
+                attempts=CASE WHEN command_mid=excluded.command_mid THEN attempts+1 ELSE 1 END,
+                warned=CASE WHEN command_mid=excluded.command_mid THEN warned ELSE 0 END RETURNING attempts,warned""",
+                (*key,board["command_mid"])).fetchone()
+            if row["attempts"]<2 or row["warned"]:
+                return
+            db.execute("UPDATE board_sync_failures SET warned=1 WHERE chat=? AND topic=? AND kind=?",key)
+        link=f"https://t.me/c/{str(key[0])[4:]}/{board['command_mid']}" if str(key[0]).startswith("-100") else ""
+        try:
+            self.client.send(self.owner,f"/{key[2]} 上一条名单更新失败两次，正在重试。{link}")
+        except (SendRejected,SendUncertain):
+            log.warning("名单更新异常提醒送达未确认。")
+
     def refresh(self, now, stopped=None):
         self.db.release_no_shows(now)
         timestamp = now.timestamp()
         if timestamp < self.flood_until:
             return
         self.ask_pending_delays(now)
+        self.db.retry_dispatch_intake(now)
+        for row in self.db.reconcile_intake(now):
+            key=(row["chat"],row["mid"])
+            # Claim before sending. An uncertain acknowledgement must not repeat the same private alert.
+            with self.db._write() as db:
+                claimed=db.execute("UPDATE booking_intake SET notice=1 WHERE chat=? AND mid=? AND notice=0",key)
+                if not claimed.rowcount:
+                    continue
+            try:
+                link=f"https://t.me/c/{str(key[0])[4:]}/{key[1]}" if str(key[0]).startswith("-100") else ""
+                self.client.send(self.owner,f"{row['code']} 有疑似原单尚未对到账本。请核对原消息。{link}")
+            except SendRejected as exc:
+                with self.db._write() as db:
+                    db.execute("UPDATE booking_intake SET notice=0,retry_at=? WHERE chat=? AND mid=?",
+                               (int(timestamp)+max(60,exc.retry_after or 60),*key))
+            except SendUncertain:
+                log.warning("漏单提醒送达待确认。")
         with self.db._lock:
             keys = self.db._db.execute("SELECT chat, topic, kind FROM live_availability ORDER BY chat,topic,kind").fetchall()
         rendered = {}
@@ -7590,17 +7842,16 @@ class _LiveAvailabilityBoards:
                     self._sync(key, board["command_mid"], duration, json.loads(board["pages"]),
                                rendered[cache_key], private)
                     self.retry_at.pop(key, None)
+                    with self.db._lock:
+                        self.db._db.execute("DELETE FROM board_sync_failures WHERE chat=? AND topic=? AND kind=?",key)
                 except SendRejected as exc:
                     if exc.code == 429:
                         self.flood_until = datetime.now(MYT).timestamp() + max(1, exc.retry_after or 5)
                         return
-                    if exc.code in (400, 403):
-                        with self.db._lock:
-                            self.db._db.execute("DELETE FROM live_availability WHERE chat=? AND topic=? AND kind=?", key)
-                        self.retry_at.pop(key, None)
-                    else:
-                        self.retry_at[key] = timestamp + 10
+                    self.note_board_failure(key,board)
+                    self.retry_at[key] = timestamp + (300 if exc.code in (400,403) else 10)
                 except SendUncertain:
+                    self.note_board_failure(key,board)
                     self.retry_at[key] = timestamp + 10
 
     def run(self, stopped, initial_sync=None):
