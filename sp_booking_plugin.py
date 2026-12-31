@@ -2315,6 +2315,10 @@ class Ledger:
                 candidates TEXT NOT NULL, proposed INTEGER, quoted INTEGER, had_reply INTEGER NOT NULL,
                 decision TEXT NOT NULL, resolved TEXT, PRIMARY KEY(chat,mid)
             );
+            CREATE TABLE IF NOT EXISTS room_rebook_events (
+                booking_id INTEGER NOT NULL REFERENCES bookings(id), mid INTEGER NOT NULL, action TEXT NOT NULL,
+                posted INTEGER, PRIMARY KEY(booking_id,mid)
+            );
             CREATE TABLE IF NOT EXISTS work_cancel_events (
                 chat INTEGER NOT NULL, message_id INTEGER NOT NULL, PRIMARY KEY(chat, message_id)
             );
@@ -5140,6 +5144,46 @@ class Ledger:
         if len(rows) == 1 and rows[0]["target_chat"] == chat and self.get_route(rows[0]["code"]) == chat:
             return rows[0]
 
+    def _restore_room_arrival(self, db, row, message, target):
+        """A new desk R after an explicit room cancellation starts a fresh check-in window."""
+        chat, mid, posted = message["chat"]["id"], message["message_id"], message["date"]
+        bid = row["id"]
+        day = duty_day(datetime.fromtimestamp(posted, MYT))
+        if (duty_day(datetime.fromtimestamp(row["starts"], MYT)) != day
+                or target.get("edit_date")):
+            return False
+        # cc_trials retains the quoted booking for cancellations recorded by older releases.
+        last = db.execute("""SELECT mid,action FROM (
+                SELECT mid,action FROM room_rebook_events WHERE booking_id=?
+                UNION ALL SELECT t.mid,'cancel' FROM cc_trials t JOIN work_cancel_events c
+                    ON c.chat=t.chat AND c.message_id=t.mid WHERE t.chat=? AND t.quoted=?
+            ) ORDER BY mid DESC LIMIT 1""", (bid,chat,bid)).fetchone()
+        if not last or last["action"] != "cancel" or mid <= last["mid"]:
+            return False
+        if db.execute("""SELECT 1 FROM ordinary_visits WHERE booking_id=?
+                UNION ALL SELECT 1 FROM booking_attendance WHERE booking_id=?
+                UNION ALL SELECT 1 FROM work_outcalls WHERE booking_id=? LIMIT 1""",
+                (bid,bid,bid)).fetchone():
+            return False
+        begin = posted
+        end = begin + row["ends"] - row["starts"]
+        if db.execute(f"SELECT 1 FROM bookings WHERE code=? AND {OVERLAPS_BOOKING} LIMIT 1",
+                      (row["code"],end,begin)).fetchone():
+            return False
+        db.execute("INSERT INTO room_rebook_events VALUES(?,?,'arrival',?)", (bid,mid,posted))
+        db.execute("UPDATE bookings SET state='sent',starts=?,ends=? WHERE id=?", (begin,end,bid))
+        return True
+
+    def waiting_room_arrivals(self, instant):
+        stamp = _timestamp(instant)
+        with self._lock:
+            return self._db.execute("""SELECT DISTINCT b.code,o.flags FROM room_rebook_events e
+                JOIN bookings b ON b.id=e.booking_id JOIN duty_members m ON m.code=b.code AND m.day=?
+                LEFT JOIN duty_overnight o USING(day,code)
+                WHERE e.action='arrival' AND b.state='sent' AND b.starts=e.posted AND e.posted<=?
+                AND e.posted+?>? AND NOT EXISTS(SELECT 1 FROM ordinary_visits v WHERE v.booking_id=b.id)
+                ORDER BY b.code""", (duty_day(instant).isoformat(),stamp,CHECKIN_GRACE_SECONDS,stamp)).fetchall()
+
     def note_ordinary_arrival(self, message, target):
         """Keep the exact booking and worker from a desk's native arrival reply."""
         chat = message["chat"]["id"]
@@ -5151,7 +5195,8 @@ class Ledger:
             return
         with self._write() as db:
             row = self._routed_work_reply(self._work_reply_candidates(db, chat, ref, include_retimes=True), chat)
-            if row and row["state"] == "sent" and not row["overnight"]:
+            if row and not row["overnight"] and (row["state"] == "sent" or (
+                    row["state"] == "cancelled" and self._restore_room_arrival(db, row, message, target))):
                 if len(mentions)==1 and type(mentions[0]) is int and mentions[0]>0:
                     db.execute("INSERT OR IGNORE INTO ordinary_arrivals VALUES(?,?,?,?,?,?)",
                                (chat, topic, mid, message["date"], mentions[0], row["id"]))
@@ -5484,6 +5529,7 @@ class Ledger:
                 return Result("unbooked_overlap" if overlaps else "unbooked")
             changed = db.execute(f"UPDATE bookings SET state='cancelled' WHERE id=? AND state IN {OCCUPIED}",
                                  (booking.id,)).rowcount
+            db.execute("INSERT OR IGNORE INTO room_rebook_events VALUES(?,?,'cancel',NULL)", (booking.id,command_mid))
             if not changed:
                 return Result("inactive", booking)
             others = db.execute(
@@ -5519,7 +5565,7 @@ class Ledger:
                                   AND e.message_id=b.source_message AND e.status='started')
                 """, (stamp-CHECKIN_GRACE_SECONDS,)).fetchall()
             for row in rows:
-                db.execute("INSERT INTO no_show_releases VALUES(?,?,?)",
+                db.execute("INSERT OR REPLACE INTO no_show_releases VALUES(?,?,?)",
                            (row["id"],row["starts"]+CHECKIN_GRACE_SECONDS,stamp))
                 db.execute("UPDATE bookings SET state='cancelled' WHERE id=?", (row["id"],))
             return len(rows)
@@ -6277,6 +6323,9 @@ class BookingBot:
         elif schedule.status == "off_duty":
             page += "\n当天未排班。"
 
+        waiting = any(row[0] == code for row in self.db.waiting_room_arrivals(posted))
+        if waiting:
+            page += "\n有单，待签到"
         pending = self.db.pending_delay(code, cutoff)
         if pending:
             page += "\n暂停接单，等待本人回复开工时间。"
@@ -6285,6 +6334,8 @@ class BookingBot:
         lines = []
         for kind, start, end in schedule.slots:
             if end <= _timestamp(posted):
+                continue
+            if waiting and kind == "booked" and start <= _timestamp(posted) < end:
                 continue
             if kind == "pause" and pending and end > pending["starts"]:
                 continue
@@ -6670,6 +6721,9 @@ class BookingBot:
         self.reply_available_starts(message, "Ovn list", now, rows, waiting=waiting)
 
     def reply_available_starts(self, message, heading, now, rows, *, waiting=()):
+        pending = self.db.waiting_room_arrivals(self.now() if heading in ("Now", "Ovn list") else now)
+        pending_codes = {row[0] for row in pending}
+        rows = [row for row in rows if row[0] not in pending_codes]
         current = _timestamp(now)
         ready = [(code, flags) for code, flags, start in rows if start == current and code not in waiting]
         later = [(code, flags or "", start) for code, flags, start in rows if start > current and code not in waiting]
@@ -6686,10 +6740,10 @@ class BookingBot:
                 JOIN duty_members d ON d.code=q.code AND d.day=? LEFT JOIN duty_overnight o USING(day,code)
                 WHERE q.done=0 AND q.posted<=? AND q.expires>? ORDER BY q.code""",
                 (duty_day(now).isoformat(),current+59,current)).fetchall()
-        self.reply_grouped_codes(message, heading, ready, later=later, mirror=mirror, clarifying=clarifying)
+        self.reply_grouped_codes(message, heading, ready, later=later, mirror=mirror, clarifying=clarifying, pending=pending)
 
-    def reply_grouped_codes(self, message, heading, rows, *, later=(), mirror=(), clarifying=()):
-        if not rows and not later and not mirror and not clarifying:
+    def reply_grouped_codes(self, message, heading, rows, *, later=(), mirror=(), clarifying=(), pending=()):
+        if not rows and not later and not mirror and not clarifying and not pending:
             self.reply(message, heading + "\n暂无")
             return
         ranks = {"": 6, "🇲🇾": 0, "🇻🇳": 2, "🇹🇭": 3, "🇮🇩": 4, "🇱🇦": 5}
@@ -6729,6 +6783,10 @@ class BookingBot:
             section = "\n\nMirror 等待"
             append(section, section)
             append_groups(mirror, section)
+        if pending:
+            section = "\n\n有单，待签到"
+            append(section, section)
+            append_groups(pending, section)
         if clarifying:
             section="\n\n外出待确认"
             append(section,section)
