@@ -2212,6 +2212,16 @@ class Ledger:
             CREATE TABLE IF NOT EXISTS work_cancel_events (
                 chat INTEGER NOT NULL, message_id INTEGER NOT NULL, PRIMARY KEY(chat, message_id)
             );
+            CREATE TABLE IF NOT EXISTS ovn_reference_groups (chat INTEGER PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS ovn_reference_messages (
+                chat INTEGER NOT NULL, mid INTEGER NOT NULL, version INTEGER NOT NULL,
+                cancelled INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(chat,mid)
+            );
+            CREATE TABLE IF NOT EXISTS ovn_reference_slots (
+                chat INTEGER NOT NULL, mid INTEGER NOT NULL, code TEXT NOT NULL, day TEXT NOT NULL,
+                starts INTEGER, minutes INTEGER, PRIMARY KEY(chat,mid,code)
+            );
+            CREATE INDEX IF NOT EXISTS ovn_reference_by_day ON ovn_reference_slots(day,code);
             CREATE TABLE IF NOT EXISTS ovn_source_topics (
                 chat INTEGER NOT NULL, topic INTEGER NOT NULL CHECK(topic>0), PRIMARY KEY(chat,topic)
             );
@@ -4648,6 +4658,50 @@ class Ledger:
             ordered.append((order.start, first["id"], order))
         return [order for _, _, order in sorted(ordered, key=itemgetter(0, 1))]
 
+    def bind_overnight_reference_group(self, chat):
+        with self._write() as db:
+            db.execute("INSERT OR IGNORE INTO ovn_reference_groups VALUES (?)", (chat,))
+
+    def observe_overnight_reference(self, message, *, edited=False):
+        chat = message["chat"]["id"]
+        with self._lock:
+            if not self._db.execute("SELECT 1 FROM ovn_reference_groups WHERE chat=?", (chat,)).fetchone():
+                return
+        pinned = message.get("pinned_message")
+        if pinned and pinned.get("chat", {}).get("id") == chat:
+            message = pinned
+        if message.get("from", {}).get("is_bot") or not message.get("date"):
+            return
+        text = (message.get("text") or message.get("caption") or "").strip()
+        mid = message["message_id"]
+        revision = message.get("edit_date") or message["date"]
+        cancelled = text.casefold() in {"cc", "cancel", "cancelled", "取消"}
+        reply = message.get("reply_to_message") or {}
+        if cancelled and reply.get("chat", {}).get("id") == chat and not pinned:
+            mid = reply["message_id"]
+        rows = [] if cancelled else _dated_reference_rows(text, datetime.fromtimestamp(message["date"], MYT))
+        if not (rows or cancelled or edited or message.get("edit_date")):
+            return
+        with self._write() as db:
+            prior = db.execute("SELECT version,cancelled FROM ovn_reference_messages WHERE chat=? AND mid=?",
+                               (chat, mid)).fetchone()
+            if prior and (prior["cancelled"] or prior["version"] > revision):
+                return
+            if not (rows or prior or cancelled):
+                return
+            db.execute("INSERT OR REPLACE INTO ovn_reference_messages VALUES(?,?,?,?)",
+                       (chat, mid, revision, int(cancelled)))
+            db.execute("DELETE FROM ovn_reference_slots WHERE chat=? AND mid=?", (chat, mid))
+            db.executemany("INSERT INTO ovn_reference_slots VALUES(?,?,?,?,?,?)",
+                           [(chat, mid, code, day.isoformat(), starts, minutes)
+                            for code, day, starts, minutes in rows if self.get_route(code) is not None])
+
+    def overnight_reference_slots(self, code, day):
+        with self._lock:
+            return self._db.execute("""SELECT DISTINCT starts,minutes FROM ovn_reference_slots
+                JOIN ovn_reference_groups USING(chat) WHERE code=? AND day=? ORDER BY starts""",
+                (code, day.isoformat())).fetchall()
+
     def overnight_slots_for_code(self, code, day):
         opening = datetime.combine(day, time(3), MYT)
         with self._lock:
@@ -5377,6 +5431,46 @@ _OVN_QUESTION = re.compile(
     r"(?:\s*(?:ada(?:\s+(?:sis|bro))?|available|吗|嗎|吗姐|了没|了沒))?\s*[?？]?", _FLAGS)
 
 
+def _dated_reference_rows(text, posted):
+    # Only date-specific declarations from the owner's selected prebooking group.
+    if (not text or re.search(r"[?？]|有没有|有沒有|待确认|待確認|取消|\b(?:ada|can|available|ask|wait|pending|cancel\w*|cc)\b", text, _FLAGS)):
+        return []
+    stamp = re.search(rf"(?<![\d/])({_OVN_DATE})(?![\d/])", text, _FLAGS)
+    if not stamp:
+        return []
+    try:
+        day = _ovn_query_day(stamp[1], duty_day(posted))
+        if len(stamp[1].split("/")) == 2 and (day - duty_day(posted)).days > 330:
+            day = day.replace(year=day.year-1)
+    except (ValueError, OverflowError):
+        return []
+    weekday = re.match(r"\s*\(([a-z]+)\)", text[stamp.end():], _FLAGS)
+    if weekday and weekday[1].lower() not in {day.strftime("%A").lower(), day.strftime("%a").lower()}:
+        return []
+    # Codes occupy the leading booking field or start an individual package line.
+    body = (text[:stamp.start()] + " " + text[stamp.end():]).strip()
+    body = re.sub(r"^\([a-z]+\)\s*", "", body, flags=_FLAGS)
+    heading = re.match(r"(?:book\s+)?((?:\d{3}|MM)(?:[ +,&]+(?:\d{3}|MM))*)(?=\s|$)", body, _FLAGS)
+    codes = re.findall(r"\d{3}|MM", heading[1], _FLAGS) if heading else []
+    codes.extend(re.findall(r"^\s*(\d{3}|MM)\s+(?=(?:6|8|10|12)\s*(?:h|小))", body, _FLAGS | re.M))
+    term = re.search(r"(?<!\d)(6|8|10|12)\s*(?:hours?|hrs?|h|小时|小時)(?![A-Za-z])", body, _FLAGS)
+    if not codes or not (term or re.search(r"\b(?:ovn|overnight)\b|过夜|過夜", body, _FLAGS)):
+        return []
+    clocks = list(re.finditer(rf"(?<![0-9]){_COMPACT_TIME}(?![A-Za-z0-9])", body, _FLAGS))
+    if len(clocks) > 1:
+        return []
+    starts = None
+    if clocks:
+        try:
+            start = _hotel_clock(clocks[0]["clock"], day)
+        except MorningFormatError:
+            return []
+        if start.hour < 3:
+            start += timedelta(days=1)
+        starts = _timestamp(start)
+    return [(code.upper(), day, starts, int(term[1])*60 if term else None) for code in set(codes)]
+
+
 def _ovn_query_day(value, today):
     fields = [int(n) for n in value.split("/")]
     d, m = fields[:2]
@@ -5650,6 +5744,11 @@ class BookingBot:
             if (can_view_overnight_orders(message, self.owner, self.report_user_id)
                     and _direct_worker_author(message) and not message.get("edit_date")):
                 self.review_orders(message, args)
+            return
+        if command == "/ovnfeed":
+            if owner and group(message) and not args and _direct_worker_author(message):
+                self.db.bind_overnight_reference_group(chat)
+                self.reply(message, "已绑定本群为按日期查询 OVN 的预订群。")
             return
         if command in {"/sp", "/unsp"}:
             if not owner or message.get("edit_date") or not _direct_worker_author(message):
@@ -6053,7 +6152,8 @@ class BookingBot:
         probe = now if day == today else datetime.combine(day, time(11), MYT)
         with self.db.read_snapshot():
             slots = self.db.overnight_slots_for_code(code, day)
-            if slots:
+            references = self.db.overnight_reference_slots(code, day)
+            if slots or references:
                 lines = []
                 for starts, ends, state in slots:
                     start = datetime.fromtimestamp(starts, MYT)
@@ -6062,6 +6162,19 @@ class BookingBot:
                     begin = ("次日 " if start.date() > day else "") + _slot_time(start, day)
                     finish = ("次日 " if end.date() > day else "") + _slot_time(end, day)
                     lines.append(f"{label} · {begin}–{finish}")
+                known = {(a, (b-a)//60) for a, b, _ in slots}
+                for stamp, minutes in references:
+                    if (stamp, minutes) in known:
+                        continue
+                    details = []
+                    if stamp is not None:
+                        start = datetime.fromtimestamp(stamp, MYT)
+                        details.append(("次日 " if start.date() > day else "") + _slot_time(start, day))
+                    else:
+                        details.append("开始时间待确认")
+                    if minutes:
+                        details.append(f"{minutes//60} 小时")
+                    lines.append("预订群有 OVN 记录 · " + " · ".join(details))
             else:
                 lines = ["暂无已登记的过夜单。"]
                 if day >= today:
@@ -6594,6 +6707,7 @@ class BookingBot:
     def observe_work_order(self, message, *, edited=False):
         if not self.owner or not group(message):
             return False
+        self.db.observe_overnight_reference(message, edited=edited)
         if _OVN_QUESTION.fullmatch((message.get("text") or "").strip()):
             return False
         if edited and message.get("edit_date"):
@@ -7375,7 +7489,7 @@ def install(bot, owner_id=None):
             cmd, _, recipient = text.split(None, 1)[0].lower().partition("@")
             if recipient and recipient != username:
                 return False
-            if cmd in {"/sp", "/unsp"}:
+            if cmd in {"/sp", "/unsp", "/ovnfeed"}:
                 return is_owner and _direct_worker_author(data)
             if cmd == "/cctest":
                 return can_view_overnight_orders(data, owner, report_user_id)
@@ -7416,7 +7530,7 @@ def install(bot, owner_id=None):
         return BookingBot(db, _MessageSender(client, message.json, boards), owner, username,
                           report_user_id=report_user_id)
 
-    roster_content = ["text", "photo", "video", "animation", "document"]
+    roster_content = ["text", "photo", "video", "animation", "document", "pinned_message"]
 
     polling = getattr(bot, "infinity_polling", None)
     if callable(polling):

@@ -102,6 +102,49 @@ class TestOvernightBook(unittest.TestCase):
         self.private(OWNER, '/ovn A2 31/2')
         self.assertIn('请核对日期', self.wire.call_args.args[1]['text'])
 
+    def test_bound_prebooking_group_queries_forwarded_records_and_tracks_edits(self):
+        now = datetime(2026, 12, 31, 15, tzinfo=booking.MYT)
+        booking.datetime.now.return_value = now
+        host_date = sys.modules['test_source_topics'].datetime.now
+        host_date.return_value = now
+        self.db.set_route('908', ROOM)
+        text = '908 3/1 11pm 8h ic ovn 750'
+        self.host.dispatch(text, chat=-501, mid=40)
+        self.private(OWNER, '/ovn 908 3/1')
+        self.assertNotIn('预订群有', self.wire.call_args.args[1]['text'])
+        self.assertTrue(self.host.dispatch('/ovnfeed', chat=-501, owner=True))
+        self.host.dispatch(text, chat=-501, mid=40, forward_origin={'type':'user'})
+        self.private(OWNER, '/ovn 908 3/1')
+        self.assertIn('预订群有 OVN 记录 · 11pm · 8 小时', self.wire.call_args.args[1]['text'])
+        self.assertIsNone(self.db.lookup(-501, 40))
+        self.host.dispatch(text.replace('3/1','4/1'), chat=-501, mid=40, edited=True,
+                           edit_date=int(now.timestamp())+10)
+        self.private(OWNER, '/ovn 908 3/1')
+        self.assertNotIn('预订群有', self.wire.call_args.args[1]['text'])
+        self.private(OWNER, '/ovn 908 4/1')
+        self.assertIn('预订群有', self.wire.call_args.args[1]['text'])
+        host_date.return_value = now + timedelta(seconds=20)
+        self.host.dispatch('cc', chat=-501, mid=51,
+                           reply_to_message={'chat': {'id': -501}, 'message_id':40})
+        self.private(OWNER, '/ovn 908 4/1')
+        self.assertNotIn('预订群有', self.wire.call_args.args[1]['text'])
+
+    def test_reference_group_package_lines_pins_and_questions(self):
+        now = datetime(2026, 12, 31, 15, tzinfo=booking.MYT)
+        rows = booking._dated_reference_rows('2/1 拜6\n275 12hr 1100\n283 12hr 1100', now)
+        self.assertEqual(sorted((c, d.isoformat(), t, m) for c,d,t,m in rows),
+                         [(c,'2027-01-02',None,720) for c in ('275','283')])
+        for line in ['251 4/1 ovn ada sis?', '268 12h date 11-13 wait confirm',
+                     '3/1 11pm reach 8hour 3shot 980-810', '31/12/2027 (Thursday)\n280 11pm 800 8hrs3s']:
+            self.assertEqual(booking._dated_reference_rows(line, now), [])
+        self.db.set_route('280', ROOM)
+        self.db.bind_overnight_reference_group(-501)
+        row = dict(chat={'id':-501}, date=int(now.timestamp()), message_id=11,
+                   text='01/01/2027 (Friday)\n280 11pm 800 8hrs3s')
+        self.db.observe_overnight_reference(dict(chat=row['chat'], pinned_message=row))
+        self.db.observe_overnight_reference(row)
+        self.assertEqual(len(self.db.overnight_reference_slots('280', now.date()+timedelta(days=1))),1)
+
     def test_pair_is_one_order_and_amount_once_even_with_an_explicit_tag(self):
         first, second = self.grouped_order()
         self.assertTrue(self.private(VIEWER))
