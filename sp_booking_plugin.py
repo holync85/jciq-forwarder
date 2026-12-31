@@ -4648,6 +4648,13 @@ class Ledger:
             ordered.append((order.start, first["id"], order))
         return [order for _, _, order in sorted(ordered, key=itemgetter(0, 1))]
 
+    def overnight_slots_for_code(self, code, day):
+        opening = datetime.combine(day, time(3), MYT)
+        with self._lock:
+            return self._db.execute(f"""SELECT b.starts,b.ends,b.state FROM bookings b WHERE b.code=?
+                AND b.starts>=? AND b.starts<? AND b.state IN {OCCUPIED} AND {IS_OVERNIGHT_BOOKING}
+                ORDER BY b.starts,b.id""", (code,_timestamp(opening),_timestamp(opening+timedelta(days=1)))).fetchall()
+
     def overnight_codes(self, instant: datetime) -> list[tuple[str, str]] | None:
         """Find staff with an eight-hour gap starting before their shift closes."""
         rows = self.overnight_starts(instant)
@@ -5362,11 +5369,30 @@ def _passive_sp_order(message, text):
     return _sp_original(message) and isinstance(_sp_overnight_order(message, text), (WorkOvernight, WorkPair))
 
 
+_OVN_DATE = r"\d{1,2}/\d{1,2}(?:/\d{4})?"
+_OVN_QUERY_ARGS = re.compile(rf"(?P<code>{_CODE})\s+(?P<day>{_OVN_DATE})", _FLAGS)
+_OVN_QUESTION = re.compile(
+    rf"(?P<code>{_CODE})\s+(?:(?:检查|查|check)\s*)?(?P<day>{_OVN_DATE})\s*"
+    r"(?:(?:有没有|有沒有|有|可以接|能接|还有|還有|ada)\s*)?(?:ovn|overnight|过夜|過夜)"
+    r"(?:\s*(?:ada(?:\s+(?:sis|bro))?|available|吗|嗎|吗姐|了没|了沒))?\s*[?？]?", _FLAGS)
+
+
+def _ovn_query_day(value, today):
+    fields = [int(n) for n in value.split("/")]
+    d, m = fields[:2]
+    if len(fields) == 3:
+        return date(fields[2], m, d)
+    # A short date names the upcoming occurrence, including across New Year.
+    year = today.year + ((m, d) < (today.month, today.day))
+    return date(year, m, d)
+
+
 HELP = (
     "在有本机器人的群或话题发 /now 查当班编号接下来一小时的空档，/now 2小时 查两小时。\n"
     "多人 Mirror 单会列在「Mirror 等待」。本群说 No see 会解除本编号等待。一人确认 In 后开始计时，同一张单的其他编号自动解除等待。\n"
     "发 /times 9.30pm 查本营业日指定时间起一小时的空档，查两小时可发 /times 9.30pm 2h。\n"
     "发 /list 222 查看编号 222 本营业日的空档和预约时间。\n"
+    "发「251 4/1 ovn ada sis?」或 /ovn 251 4/1 查指定营业日的过夜预约和空档。日期为日/月。\n"
     "发 /ovn 查上午 11 点至凌晨 3 点前可以开单、连续有空 8 小时的当班编号。\n"
     "授权账号也可以私聊发 /now 查当前空档，发 /ovn 查过夜空档，发 /ovnbook 查看本营业日已订过夜单，点「复制表格」复制。\n"
     "在工作编号群直接回复原预约「取消」或「cc」，即可释放该编号的时段。\n"
@@ -5581,6 +5607,9 @@ class BookingBot:
         if text == "更新" and (group(message) or can_view_overnight_orders(message, self.owner, self.report_user_id)):
             if kind := _replied_board_kind(message, self.username):
                 self.show_board(message, kind)
+        elif inquiry := _OVN_QUESTION.fullmatch(text):
+            if self.owner and (group(message) or can_view_overnight_orders(message, self.owner, self.report_user_id)):
+                self.show_dated_overnight(message, inquiry)
         elif text.startswith("/"):
             self.command(message, text)
         elif self.owner and group(message) and self.db.is_source(message["chat"]["id"], source_topic(message)):
@@ -5667,7 +5696,11 @@ class BookingBot:
                 elif command == "/times":
                     self.show_times(message, args)
                 elif args:
-                    self.reply(message, "查询今晚的过夜名单请发送 /ovn。")
+                    inquiry = _OVN_QUERY_ARGS.fullmatch(" ".join(args))
+                    if inquiry:
+                        self.show_dated_overnight(message, inquiry)
+                    else:
+                        self.reply(message, "今晚名单请发 /ovn。查指定日期请发 /ovn 251 4/1（日/月）。")
                 else:
                     self.show_overnight(message)
             return
@@ -6001,6 +6034,57 @@ class BookingBot:
             except (SendRejected, SendUncertain):
                 log.warning("过夜订单表发送未确认。")
                 return
+
+    def show_dated_overnight(self, message, inquiry):
+        now = self.now().astimezone(MYT)
+        today = duty_day(now)
+        try:
+            day = _ovn_query_day(inquiry["day"], today)
+            if day.year not in range(2,9999):
+                raise ValueError("unsupported date")
+        except (ValueError, OverflowError):
+            self.reply(message, "请核对日期，按日/月填写，例如 4/1 或 4/1/2027。")
+            return
+        code = inquiry["code"].upper()
+        if self.db.get_route(code) is None:
+            self.reply(message, f"未找到工作编号 {code}。")
+            return
+        heading = f"{code} · {day:%d/%m/%Y} · OVN"
+        probe = now if day == today else datetime.combine(day, time(11), MYT)
+        with self.db.read_snapshot():
+            slots = self.db.overnight_slots_for_code(code, day)
+            if slots:
+                lines = []
+                for starts, ends, state in slots:
+                    start = datetime.fromtimestamp(starts, MYT)
+                    end = datetime.fromtimestamp(ends, MYT)
+                    label = "已订过夜" if state == "sent" else "过夜已占位，待确认"
+                    begin = ("次日 " if start.date() > day else "") + _slot_time(start, day)
+                    finish = ("次日 " if end.date() > day else "") + _slot_time(end, day)
+                    lines.append(f"{label} · {begin}–{finish}")
+            else:
+                lines = ["暂无已登记的过夜单。"]
+                if day >= today:
+                    roster = self.db.read_duty(day)
+                    if roster is None:
+                        lines.append("当天 Working List 尚未录入，能否接 OVN 待确认。")
+                    elif code not in roster:
+                        lines.append("当天未排班。")
+                    else:
+                        starts = self.db.overnight_starts(probe)
+                        if starts is None:
+                            lines.append("当天的过夜资格资料未齐，能否接 OVN 待确认。")
+                        elif day == today and code in self.db.mirror_waiting_codes(now):
+                            lines.append("Mirror 等待，能否接 OVN 待确认。")
+                        else:
+                            earliest = next((t for worker,_,t in starts if worker == code),None)
+                            if earliest is None:
+                                lines.append("按当前排班，没有可接的 8 小时 OVN 时段。")
+                            else:
+                                clock = datetime.fromtimestamp(earliest,MYT)
+                                begin = ("次日 " if clock.date() > day else "") + _slot_time(clock, day)
+                                lines.append(f"按当前排班可接 8 小时 OVN，最早 {begin} 开始。")
+        self.reply(message, "\n".join([heading,*lines]))
 
     def show_overnight(self, message):
         self.show_board(message, "ovn")
@@ -6509,6 +6593,8 @@ class BookingBot:
 
     def observe_work_order(self, message, *, edited=False):
         if not self.owner or not group(message):
+            return False
+        if _OVN_QUESTION.fullmatch((message.get("text") or "").strip()):
             return False
         if edited and message.get("edit_date"):
             with self.db._write() as db:
@@ -7270,6 +7356,8 @@ def install(bot, owner_id=None):
         if (not edited and text == "更新" and (group(data) or can_view_overnight_orders(data, owner, report_user_id))
                 and _replied_board_kind(data, username)):
             return True
+        if _OVN_QUESTION.fullmatch(text):
+            return not edited and (group(data) or can_view_overnight_orders(data, owner, report_user_id))
         if text.lower() in ("cc", "取消"):
             return False  # The work observer handles replies; let the translator see the message.
         chat = data["chat"]

@@ -68,6 +68,40 @@ class TestOvernightBook(unittest.TestCase):
         self.db._db.execute("INSERT INTO booking_attendance VALUES(?,?,?,?)",
                             (bid, ROOM, 200+bid, int(row.start.timestamp())))
 
+    def test_dated_inquiry_on_new_year_with_and_without_booking(self):
+        now = datetime(2026, 12, 31, 15, 2, tzinfo=booking.MYT)
+        booking.datetime.now.return_value = now
+        self.db.set_route('251', ROOM)
+        self.assertTrue(self.host.dispatch('251 4/1 ovn ada sis?', chat=DESK, mid=89))
+        answer = self.wire.call_args.args[1]['text']
+        self.assertIn('04/01/2027', answer)
+        self.assertIn('暂无已登记', answer)
+        self.assertIn('Working List 尚未录入', answer)
+        self.assertIsNone(self.db.lookup(DESK, 89))
+        start = datetime(2027, 1, 5, 1, tzinfo=booking.MYT)
+        bid = self.db.reserve(DESK, 90, '251', start, 480, '990', overnight=True,
+                              record_only=True, origin='private-source').booking.id
+        self.assertTrue(self.host.dispatch('251 检查 4/1 有没有ovn', chat=-101, topic=3))
+        answer = self.wire.call_args.args[1]['text']
+        self.assertIn('已订过夜 · 次日 1am–次日 9am', answer)
+        self.assertNotIn('private-source', answer)
+        self.assertNotIn('990', answer)
+        self.assertTrue(self.db.cancel(bid))
+        self.assertTrue(self.private(OWNER, '/ovn 251 4/1'))
+        self.assertIn('暂无已登记', self.wire.call_args.args[1]['text'])
+
+    def test_dated_inquiry_uses_requested_days_overnight_roster(self):
+        start = datetime(2028, 2, 13, 11, tzinfo=booking.MYT)
+        self.db.import_duty(start.date(), ['A1'], 100, 1, 100,
+                            windows={'A1': (start, start + timedelta(hours=16))},
+                            overnight={'A1': ('🇹🇭', True)})
+        self.private(OWNER, '/ovn A1 13/2')
+        self.assertIn('可接 8 小时 OVN，最早 11am', self.wire.call_args.args[1]['text'])
+        self.private(OWNER, '/ovn A2 13/2')
+        self.assertIn('当天未排班', self.wire.call_args.args[1]['text'])
+        self.private(OWNER, '/ovn A2 31/2')
+        self.assertIn('请核对日期', self.wire.call_args.args[1]['text'])
+
     def test_pair_is_one_order_and_amount_once_even_with_an_explicit_tag(self):
         first, second = self.grouped_order()
         self.assertTrue(self.private(VIEWER))
