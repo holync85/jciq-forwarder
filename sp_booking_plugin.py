@@ -1237,6 +1237,70 @@ _RETIME_CHANGE = re.compile(rf"(?:{_RETIME_ACTION}){_RETIME_DAY}{_RESUME_CLOCK}(
 _RETIME_ARRIVAL = re.compile(rf"{_RETIME_DAY}{_RESUME_CLOCK}\s*{_RETIME_REACH}", _FLAGS)
 
 
+_REVISION_PACKAGE = re.compile(
+    rf"(?P<code>{_CODE})\s+{_DURATION}(?:\s*/?\s*(?P<sessions>[1-9]\d?)s)?\s+{_COMPACT_TIME}\s+{_WORK_PRICE_FIELD}", _FLAGS)
+_CHANGE_PREFIX = re.compile(rf"^(?:{_RETIME_ACTION})", _FLAGS)
+
+
+def _booking_revision_fields(message, anchor, reply):
+    text = (message.get("text") or message.get("caption") or "").strip()
+    if not text or text.startswith("/"):
+        return None
+    if reply:
+        prefix = _CHANGE_PREFIX.match(text)
+        if not prefix:
+            return None
+        text = text[prefix.end():]
+    if _NONBOOKING.search(text):
+        return None
+    if not reply:
+        detailed = _sp_overnight_order(message, text)
+        if detailed:
+            return detailed
+        joint = _joint_outcall(text, message["date"])
+        if joint and joint.hours:
+            codes, shares = zip(*joint.shares)
+            service = f"Outcall OVN {joint.hours}H" + (f" {joint.sessions}S" if joint.sessions else "")
+            if joint.venue:
+                service += "；" + joint.venue
+            return WorkPair(codes,"",joint.start,joint.hours*60,service,(*shares,joint.fee,sum(shares)+joint.fee))
+    lines = text.splitlines()
+    heading = _COMPACT_DAY.fullmatch(lines[0].strip())
+    if heading:
+        lines = lines[1:]
+    body = " ".join(line.strip() for line in lines)
+    if reply:
+        body = anchor["code"] + " " + body
+    package = _REVISION_PACKAGE.fullmatch(body)
+    when = datetime.fromtimestamp(message["date"], MYT)
+    if package:
+        day = duty_day(datetime.fromtimestamp(anchor["starts"],MYT))
+        if heading:
+            d,m,y = heading.groups()
+            day = date(int(y or day.year),int(m),int(d))
+        start = _hotel_clock(package["clock"],day)
+        if 3 <= start.hour < 11:
+            return None
+        if start.hour < 3:
+            start += timedelta(days=1)
+        amount = re.sub(r"^rm\s*|,", "", package["price"], flags=_FLAGS)
+        if Decimal(amount) <= 0:
+            return None
+        minutes = duration_minutes(package)
+        if package["sessions"] and anchor["overnight"] and minutes % 60 == 0 and Decimal(amount)==int(Decimal(amount)):
+            return WorkOvernight(package["code"].upper(),"未注明",start,minutes,
+                                 f"OVN {minutes//60}H{package['sessions']}S",int(Decimal(amount)),0)
+        return Order(package["code"].upper(), start, amount, minutes, bool(anchor["overnight"]))
+    if heading:
+        return None
+    line = _ordinary_work_line(text, posted=message["date"]) if not reply else body
+    parsed = parse_order(line, when, allow_past=True) if line else None
+    if parsed is None:
+        normalized = _room_booking_fields(body,anchor["code"])
+        parsed = parse_order(normalized, when) if normalized else None
+    return parsed
+
+
 def _retime_clock(message):
     text = message.get("text") or ""
     if not text or len(text) > 400:
@@ -2148,6 +2212,10 @@ class Ledger:
                 minutes INTEGER NOT NULL, total TEXT, mode TEXT, venue TEXT, sessions TEXT, price_split TEXT
             );
             CREATE INDEX IF NOT EXISTS work_ovn_signature ON work_ovn_originals(day,codes,starts,minutes);
+            CREATE TABLE IF NOT EXISTS booking_revisions (
+                booking_id INTEGER PRIMARY KEY REFERENCES bookings(id), version INTEGER NOT NULL,
+                seq INTEGER NOT NULL, mid INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS work_retime_events (
                 chat INTEGER NOT NULL, message_id INTEGER NOT NULL, posted INTEGER NOT NULL,
                 booking_id INTEGER NOT NULL REFERENCES bookings(id), applied INTEGER NOT NULL DEFAULT 0,
@@ -4673,6 +4741,131 @@ class Ledger:
                 db.execute("INSERT OR IGNORE INTO ordinary_arrivals VALUES(?,?,?,?,?,?)",
                            (chat, topic, mid, message["date"], mentions[0], row["id"]))
 
+    def revise_booking(self, message, reference, *, reply=False):
+        """Replace one identified reservation, its occupied slot and its commercial details together."""
+        chat, mid = message["chat"]["id"], message["message_id"]
+        posted = message["date"]
+        version = message.get("edit_date") or posted
+        sequence = message.get("_update_id", 0)
+        if version < posted or not 0 < reference <= mid:
+            return Result("unmatched")
+        with self._write() as db:
+            ids = db.execute("""SELECT id FROM bookings WHERE source_chat=? AND source_message=?
+                UNION SELECT booking_id FROM work_ovn_receipts WHERE chat=? AND message_id=? AND booking_id IS NOT NULL
+                UNION SELECT booking_id FROM work_retime_events WHERE chat=? AND message_id=? AND applied=1""",
+                (chat,reference,chat,reference,chat,reference)).fetchall()
+            if not ids and self.is_source(chat, source_topic(message)):
+                ids = db.execute("SELECT min(booking_id) FROM ovn_order_members WHERE order_key=? HAVING count(*)>0",
+                                 (f"sp:{chat}:{reference}",)).fetchall()
+            if len(ids) != 1:
+                return Result("unmatched")
+            bid = ids[0][0]
+            anchor = db.execute(f"SELECT b.*, {IS_OVERNIGHT_BOOKING} AS overnight FROM bookings b WHERE id=?", (bid,)).fetchone()
+            if self.get_route(anchor["code"]) != anchor["target_chat"] or (
+                    chat != anchor["target_chat"] and not self.is_source(chat, source_topic(message))):
+                return Result("unmatched")
+            key_row = db.execute("""SELECT order_key FROM ovn_order_members WHERE booking_id=?
+                UNION SELECT order_key FROM pending_ovn_pair_members WHERE booking_id=?""", (bid,bid)).fetchone()
+            key = key_row[0] if key_row else None
+            members = db.execute("""SELECT * FROM bookings WHERE id IN (
+                SELECT booking_id FROM ovn_order_members WHERE order_key=?
+                UNION SELECT booking_id FROM pending_ovn_pair_members WHERE order_key=?)""",(key,key)).fetchall() or [anchor]
+            for row in members:
+                if self.get_route(row["code"]) != row["target_chat"]:
+                    return Result("unclear")
+                latest = db.execute("""SELECT version,seq,mid FROM booking_revisions WHERE booking_id=?""",(row["id"],)).fetchone()
+                if latest and (version, sequence, mid) <= tuple(latest):
+                    return Result("stale")
+                if db.execute("""SELECT 1 FROM work_retime_events WHERE booking_id=? AND applied=1 AND
+                        (posted>? OR (posted=? AND chat=? AND message_id>?))""",(row["id"],version,version,chat,mid)).fetchone():
+                    return Result("stale")
+            if any(row["state"] != "sent" or row["ends"] <= version for row in members):
+                return Result("inactive")
+            db.executemany("INSERT OR REPLACE INTO booking_revisions VALUES(?,?,?,?)",
+                           [(row["id"],version,sequence,mid) for row in members])
+            if not reply and (message.get("text") or message.get("caption") or "").strip().casefold() in {"cc","取消","cancel","cancelled"}:
+                if len(members) != 1 or anchor["starts"] <= version:
+                    return Result("unclear")
+                db.execute("UPDATE bookings SET state='cancelled' WHERE id=?", (bid,))
+                return Result("cancelled", self.get(bid))
+            try:
+                clock = _retime_clock(message) if reply else None
+                if clock:
+                    old_day = duty_day(datetime.fromtimestamp(anchor["starts"], MYT))
+                    start = datetime.combine(old_day + timedelta(days=clock.hour < 3), clock, MYT)
+                    updated = Order(anchor["code"],start,anchor["amount"],None,bool(anchor["overnight"]))
+                else:
+                    updated = _booking_revision_fields(message, anchor, reply)
+            except (OrderError, MorningFormatError, ValueError):
+                updated = None
+            if not updated:
+                return Result("unclear")
+            if isinstance(updated, WorkPair):
+                if set(updated.codes) != {r["code"] for r in members} or not updated.amounts or not key:
+                    return Result("unclear")
+                shares = updated.amounts[:-2]
+                amounts = dict(zip(updated.codes, map(str, shares), strict=True))
+                base, fee = sum(shares), updated.amounts[-2]
+            else:
+                if len(members) != 1 or updated.code != anchor["code"]:
+                    return Result("unclear")
+                if isinstance(updated, WorkOvernight):
+                    base, fee = updated.base, updated.supplement
+                    amounts = {updated.code:str(base+fee)}
+                else:
+                    amounts = {updated.code:updated.amount}
+                    base, fee = Decimal(updated.amount), 0
+            start = _timestamp(updated.start)
+            seconds = updated.minutes * 60 if updated.minutes else anchor["ends"] - anchor["starts"]
+            end = start + seconds
+            overnight = anchor["overnight"] or not isinstance(updated, Order) or updated.overnight
+            day = duty_day(updated.start).isoformat()
+            header = db.execute("SELECT * FROM ovn_orders WHERE order_key=?", (key,)).fetchone()
+            if header and isinstance(updated, Order):
+                # A bare amount cannot distinguish a changed fare from a changed surcharge.
+                if header["supplement_rm"] and base != header["total_rm"]:
+                    return Result("unclear")
+                fee = header["supplement_rm"]
+                base -= fee
+            for row in members:
+                changed_slot = (row["starts"],row["ends"]) != (start,end) or bool(overnight) != bool(anchor["overnight"])
+                if changed_slot and (start + 60 <= version or db.execute(
+                        "SELECT 1 FROM booking_attendance WHERE booking_id=?", (row["id"],)).fetchone()):
+                    return Result("inactive")
+                hold = start - (OVERNIGHT_LEAD_SECONDS if overnight else 0)
+                if changed_slot and db.execute(f"""SELECT 1 FROM bookings b WHERE b.code=:code AND b.id!=:id
+                        AND b.state IN {OCCUPIED} AND b.ends>:hold AND (b.starts<:end OR
+                        (b.starts<:lead AND {IS_OVERNIGHT_BOOKING}))
+                        UNION ALL SELECT 1 FROM work_unavailable WHERE code=:code AND starts<:end AND ends>:hold LIMIT 1""",
+                        dict(code=row["code"],id=row["id"],hold=hold,end=end,lead=end+OVERNIGHT_LEAD_SECONDS)).fetchone():
+                    return Result("conflict")
+            db.executemany("UPDATE bookings SET starts=?,ends=?,amount=? WHERE id=?",
+                           [(start,end,amounts[r["code"]],r["id"]) for r in members])
+            if isinstance(updated,(WorkOvernight,WorkPair)):
+                agent = updated.agent if updated.agent not in ("","未注明") else (header["agent"] if header else "未注明")
+                key = key or f"work:{chat}:{reference}"
+                db.execute("""INSERT INTO ovn_orders VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(order_key) DO UPDATE SET
+                    duty_day=excluded.duty_day,agent=excluded.agent,service=excluded.service,base_rm=excluded.base_rm,
+                    supplement_rm=excluded.supplement_rm,total_rm=excluded.total_rm""",
+                    (key,day,agent,"worker group",updated.service,base,fee,base+fee))
+                db.executemany("INSERT OR IGNORE INTO ovn_order_members VALUES(?,?)",[(r["id"],key) for r in members])
+                db.execute("DELETE FROM pending_ovn_pair_members WHERE order_key=?", (key,))
+            elif header:
+                service = header["service"]
+                if seconds != anchor["ends"] - anchor["starts"]:
+                    term = f"{seconds//3600}H" if seconds%3600==0 else f"{seconds//60}min"
+                    service = re.sub(r"(OVN\s+)\d+(?:H|min)(?:\s*\d+S)?",lambda m:m[1]+term,service,count=1,flags=_FLAGS)
+                db.execute("""UPDATE ovn_orders SET duty_day=?,service=?,base_rm=?,supplement_rm=?,total_rm=?
+                            WHERE order_key=?""",(day,service,str(base),fee,str(base+fee),key))
+            if overnight:
+                db.execute("UPDATE ovn_booking_tags SET duty_day=? WHERE booking_id=?", (day,bid))
+                if not key:
+                    db.execute("INSERT OR IGNORE INTO ovn_booking_tags VALUES(?,?,?)",
+                               (bid,day,_sp_source_title(message["chat"].get("title") or "") if chat!=anchor["target_chat"] else ""))
+            db.execute("""INSERT INTO work_retime_events VALUES(?,?,?,?,1) ON CONFLICT(chat,message_id)
+                DO UPDATE SET posted=excluded.posted,applied=1""",(chat,mid,version,bid))
+            return Result("revised",self.get(bid))
+
     def reschedule_work_reply(self, chat, mid, original_mid, clock_time, posted):
         """Move the original appointment and its active co-booked workers in one transaction."""
         if not (type(original_mid) is int and type(mid) is int and 0 < original_mid < mid
@@ -4703,6 +4896,9 @@ class Ledger:
             if start + 60 <= posted:
                 return Result("past")
             for row in members:
+                if db.execute("SELECT 1 FROM booking_revisions WHERE booking_id=? AND version>?",
+                              (row["id"],posted)).fetchone():
+                    return Result("stale")
                 if (row["state"] != "sent" or self.get_route(row["code"]) != row["target_chat"]
                         or row["starts"] != anchor["starts"]):
                     return Result("unmatched_group")
@@ -5341,7 +5537,7 @@ class BookingBot:
             return
         existing = self.db.lookup(message["chat"]["id"], message["message_id"])
         if existing:
-            self.reply(message, f"原订单 #{existing.id} 的记录未更改。改期请先让负责人核实并释放原时段，再发新订单。")
+            self.observe_booking_revision(message, True)
             return
         text = (message.get("text") or "").strip()
         if text and not text.startswith("/"):
@@ -6304,9 +6500,46 @@ class BookingBot:
         fields = _HEADER.fullmatch(line)
         return fields and _BODY.fullmatch(fields["body"])
 
+    def observe_booking_revision(self, message, edited):
+        text = (message.get("text") or message.get("caption") or "").strip()
+        target = message.get("reply_to_message") or {}
+        reply = bool(target and _CHANGE_PREFIX.match(text))
+        if not (edited or reply) or not message.get("date"):
+            return False
+        chat = message["chat"]["id"]
+        source = self.db.is_source(chat, source_topic(message))
+        if not (source or self.db.is_destination(chat)) or not (
+                _sp_original(message) if source else _direct_worker_author(message, allow_quote=True)):
+            return False
+        if reply:
+            if (target.get("chat",{}).get("id") != chat or source_topic(target) != source_topic(message)
+                    or target.get("is_automatic_forward") or any(k.startswith("forward_") for k in target)
+                    or not 0 < target.get("message_id",0) < message["message_id"]):
+                return False
+            if _retime_clock(message) is not None and not edited:
+                return False  # Time-only replies already move linked bookings together.
+        ref = target["message_id"] if reply else message["message_id"]
+        result = self.db.revise_booking(message,ref,reply=reply)
+        if result.status == "unmatched":
+            return False
+        if result.status == "cancelled":
+            self.reply(message,f"已按编辑后的原单取消预约 #{result.booking.id} · {result.booking.code}。")
+        elif result.status == "revised":
+            item = result.booking
+            self.reply(message,f"已更新预约 #{item.id} · {item.code} · {_slot_range(item.start,item.end,duty_day(item.start))} · RM{item.amount}")
+        elif result.status == "unclear":
+            self.reply(message,"未能从这次修改核实完整预约，请核对原消息中的编号、时间、时长和金额。原时段已保留。")
+        elif result.status == "conflict":
+            self.reply(message,"新时段与已有占位冲突，原预约已保留。请核对新时间。")
+        elif result.status == "inactive":
+            self.reply(message,"请核对这笔预约的签到、结束或取消状态和新时间，原记录已保留。")
+        return True
+
     def _apply_work_order(self, message, *, edited):
         if not edited and message.get("date"):
             self.db.record_group_checkin(message, message.get("text") or message.get("caption") or "")
+        if self.observe_booking_revision(message, edited):
+            return True
         self.observe_joint_outcall(message, edited=edited)
         self.observe_sp_overnight(message, edited=edited)
         chat, mid = message["chat"]["id"], message["message_id"]
@@ -6388,9 +6621,6 @@ class BookingBot:
                                               until, reply_mid=reply_mid, short=short,
                                               review_reference=_shift_review_reference(message, self.owner)):
                     return True
-        if edited and self.db.has_work_confirmation(chat, mid):
-            self.reply(message, "这笔已登记。编辑消息不会改动预约，如需更改或取消请联系负责人。")
-            return True
         body = text or (message.get("caption") or "").strip()
         if (_direct_worker_author(message) and self.db.is_destination(chat)
                 and (_OVN_MARKER.search(body) or _LONG_TERM_LINE.search(body) or _ROOM_PACKAGE.search(body))):
@@ -7106,7 +7336,7 @@ def install(bot, owner_id=None):
                     message = getattr(update, "edited_message", None)
                 if message is None or getattr(message, "content_type", "text") not in roster_content:
                     continue
-                data = message.json
+                data = dict(message.json, _update_id=update.update_id)
                 prepared = _PreparedBookingUpdate()
                 try:
                     if not edited and group(data) and data.get("date"):

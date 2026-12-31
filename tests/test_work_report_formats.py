@@ -106,6 +106,47 @@ class WorkReportFormatsTest(unittest.TestCase):
         self.post('263', 44, 'Out 2', at(17,20), sender=fixture.WORKER)
         self.assertEqual(self.db.get(item.id).end, at(17,20))
 
+    def test_edited_overnight_and_native_change_reply_update_one_record(self):
+        room = fixture.ROOMS['263']
+        original = self.post('263', 31, '263 OVN 8hrs 11pm 800', at(12,28))
+        first, = self.db.upcoming('263',at(12))
+        day = fixture.fixture.DAY
+        text = f'{day:%d/%m/%Y} (Thursday)\n263 12hrs 9pm 1000'
+        edited = dict(original,text=text,edit_date=int(at(13,30).timestamp()),_update_id=10)
+        self.bot.on_edit(edited)
+        self.assertEqual(self.db.get(first.id).amount,'1000')
+        self.assertEqual(self.db.get(first.id).start,at(21))
+        self.post('263', 35, 'Change 12hrs 9pm 1000', at(13,31), reply_to_message=edited)
+        row, = self.db.overnight_orders(day)
+        self.assertEqual((row.service,str(row.total),row.end),('OVN 12H','1000',int(at(33).timestamp())))
+        self.bot.on_edit(dict(edited,text='263 OVN 8h 11pm 800'))
+        self.assertEqual(self.db.lookup(room,31).amount,'1000')
+        self.assertEqual(len(self.db.upcoming('263',at(12))),1)
+
+    def test_latest_same_second_edit_wins_and_conflict_keeps_previous_slot(self):
+        order = self.post('263', 31, '263 8pm 250', at(12))
+        bid = self.db.lookup(order['chat']['id'],31).id
+        for seq,price in [(10,270),(11,300),(10,270)]:
+            self.bot.on_edit(dict(order,text=f'263 8pm {price}',edit_date=int(at(13).timestamp()),_update_id=seq))
+        self.assertEqual(self.db.get(bid).amount,'300')
+        self.post('263',33,'263 9pm 250',at(13,30))
+        self.bot.on_edit(dict(order,text='263 8pm 500 2h',edit_date=int(at(14).timestamp())))
+        self.assertEqual((self.db.get(bid).amount,self.db.get(bid).end),('300',at(21)))
+        self.bot.on_edit(dict(order,text='cc',edit_date=int(at(14,3).timestamp())))
+        self.assertEqual(self.db.get(bid).state,'cancelled')
+        self.bot.on_edit(dict(order,text='263 8pm 350',edit_date=int(at(14,5).timestamp())))
+        self.assertEqual(self.db.get(bid).state,'cancelled')
+
+    def test_edited_sp_original_changes_only_that_booking(self):
+        desk = fixture.fixture.DESK
+        self.db.add_source(desk)
+        self.db.set_default(60)
+        data = self.post(None,39,'263 8pm 255',at(12))
+        before = self.db.lookup(desk,39)
+        self.bot.on_edit(dict(data,text='263 9pm 355 2h',edit_date=int(at(14).timestamp())))
+        after = self.db.lookup(desk,39)
+        self.assertEqual((after.id,after.start,after.end,after.amount),(before.id,at(21),at(23),'355'))
+
     def test_session_count_is_independent_of_duration(self):
         for form, minutes in [('263 4.45pm 3s 315', None), ('263 4:45pm\n2h3s RM315', 120)]:
             parsed = booking.parse_order(booking._ordinary_work_line(form), at(16))
