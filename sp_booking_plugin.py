@@ -5147,6 +5147,15 @@ class Ledger:
     def _restore_room_arrival(self, db, row, message, target):
         """A new desk R after an explicit room cancellation starts a fresh check-in window."""
         chat, mid, posted = message["chat"]["id"], message["message_id"], message["date"]
+        body = message.get("text", "").strip()
+        if body.casefold() != "r":
+            raw = message.get("text", "").encode("utf-16-le")
+            tags = [tag for tag in message.get("entities", ()) if tag.get("type") in ("mention", "text_mention")]
+            for tag in sorted(tags, key=itemgetter("offset"), reverse=True):
+                offset = 2 * tag["offset"]
+                raw = raw[:offset] + raw[offset + 2 * tag["length"]:]
+            if raw.decode("utf-16-le").strip().casefold() != "r":
+                return False
         bid = row["id"]
         day = duty_day(datetime.fromtimestamp(posted, MYT))
         if (duty_day(datetime.fromtimestamp(row["starts"], MYT)) != day
@@ -5183,6 +5192,36 @@ class Ledger:
                 WHERE e.action='arrival' AND b.state='sent' AND b.starts=e.posted AND e.posted<=?
                 AND e.posted+?>? AND NOT EXISTS(SELECT 1 FROM ordinary_visits v WHERE v.booking_id=b.id)
                 ORDER BY b.code""", (duty_day(instant).isoformat(),stamp,CHECKIN_GRACE_SECONDS,stamp)).fetchall()
+
+    def cancel_pending_room_arrival(self, message):
+        """A worker's unquoted CC can close the sole reopened order still awaiting them."""
+        chat, mid, posted = message["chat"]["id"], message["message_id"], message["date"]
+        topic, sender = source_topic(message) or 0, message["from"]["id"]
+        with self._write() as db:
+            codes = self.work_codes(chat)
+            if len(codes) != 1:
+                return
+            code = codes[0]
+            known = (code,chat,sender) in self.numeric_checkin_scopes or db.execute(
+                "SELECT 1 FROM ordinary_visits WHERE code=? AND chat=? AND topic=? AND sender=? LIMIT 1",
+                (code,chat,topic,sender)).fetchone()
+            if not known:
+                return
+            rows = db.execute(f"""SELECT b.id FROM bookings b JOIN room_rebook_events e ON e.booking_id=b.id
+                WHERE b.code=? AND b.target_chat=? AND e.action='arrival' AND b.starts=e.posted
+                AND b.state='sent' AND e.mid<? AND e.posted<=? AND e.posted+?>?
+                AND EXISTS(SELECT 1 FROM arrival_prices a WHERE a.chat=? AND a.topic=? AND a.mid=e.mid
+                           UNION ALL SELECT 1 FROM ordinary_arrivals a WHERE a.chat=? AND a.topic=? AND a.mid=e.mid)
+                AND NOT EXISTS(SELECT 1 FROM ordinary_visits v WHERE v.booking_id=b.id)
+                AND NOT EXISTS(SELECT 1 FROM bookings x WHERE x.code=b.code AND x.id!=b.id
+                    AND x.state IN {OCCUPIED} AND x.starts<=? AND x.ends>?) LIMIT 2""",
+                (code,chat,mid,posted,CHECKIN_GRACE_SECONDS,posted,chat,topic,chat,topic,posted,posted)).fetchall()
+            if len(rows) != 1:
+                return
+            bid = rows[0][0]
+            db.execute("UPDATE bookings SET state='cancelled' WHERE id=?", (bid,))
+            db.execute("INSERT INTO room_rebook_events VALUES(?,?,'cancel',?)", (bid,mid,posted))
+            return bid
 
     def note_ordinary_arrival(self, message, target):
         """Keep the exact booking and worker from a desk's native arrival reply."""
@@ -6852,7 +6891,11 @@ class BookingBot:
 
     def cancel_work_order(self, message):
         target = message.get("reply_to_message")
-        if not target or not _direct_worker_author(message, allow_quote=True):
+        if not _direct_worker_author(message, allow_quote=True):
+            return
+        if not target:
+            if message.get("date") and not message.get("quote"):
+                self.db.cancel_pending_room_arrival(message)
             return
         chat = message["chat"]["id"]
         mid = target.get("message_id")
