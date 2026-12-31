@@ -34,6 +34,96 @@ class TestWorkExtension(unittest.TestCase):
         self.assertTrue(self.send(command, self.query_mid, when, chat=fixture.DESK))
         return booking._BOARD_FOOTER.sub('', self.wire.call_args.args[1]['text'])
 
+    def test_contextual_clock_and_mixed_conversation_confirmation(self):
+        staff = {"from":{"id":10,"language_code":"th"}}
+        self.db.numeric_checkin_scopes.add(("222",WORK,10))
+        self.send("start work time?",20,at(9,40))
+        self.send("2pm",21,at(9,44),**staff)
+        self.assertIn("222👉2pm",self.query("/now",at(10)))
+        self.send("start work time?",25,at(10,5))
+        self.send("222 5pm 250",26,at(10,6))
+        self.send("3",27,at(10,7),**staff)
+        self.assertIn("222👉2pm",self.query("/now",at(10,8)))
+        boards = booking._LiveAvailabilityBoards(self.db,booking.Telegram("test"),fixture.OWNER,"test")
+        self.wire.return_value={"message_id":30}
+        boards.ask_pending_delays(at(10,8))
+        self.assertIn("3pm",self.wire.call_args.args[1]["text"])
+        self.assertIn("เริ่มงาน",self.wire.call_args.args[1]["text"])
+        self.wire.reset_mock()
+        boards.ask_pending_delays(at(10,9))
+        self.wire.assert_not_called()
+        reply = {"chat":{"id":WORK},"message_id":30}
+        self.send("yes",31,at(10,10),reply_to_message=reply,**{"from":{"id":11}})
+        self.assertIn("222👉2pm",self.query("/now",at(10,10)))
+        self.send("ใช่ค่ะ",32,at(10,11),reply_to_message=reply,**staff)
+        self.assertIn("222👉3pm",self.query("/now",at(10,12)))
+        self.send("start work time?",35,at(10,13))
+        self.send("3",36,at(10,14),**staff)
+        self.assertEqual(self.db._db.execute("select max(message_id) from work_resume_updates").fetchone()[0],36)
+        self.send("start work time?",37,at(10,15))
+        self.send("3",38,at(10,16),**{"from":{"id":11}})
+        self.assertIsNotNone(self.db._db.execute("select 1 from shift_clarifications where mid=38 and done=0").fetchone())
+
+    def test_translation_retry_preserves_source_and_checks_the_clock(self):
+        self.send("Je commence le travail à 14:30",10,at(9,40))
+        self.db.process_shift_translations(at(9,41),lambda raw:None)
+        self.assertFalse(self.db._db.execute("select 1 from work_resume_updates").fetchone())
+        self.db.process_shift_translations(at(9,43),lambda raw:"I start work at 2.30pm.")
+        self.assertIn("222👉2:30pm",self.query("/now",at(10)))
+        self.assertEqual(self.db._db.execute("select message_id from work_resume_updates").fetchone()[0],10)
+        self.send("Je commence le travail à 16:00",11,at(10,2))
+        self.db.process_shift_translations(at(10,3),lambda raw:"I start work at 5pm.")
+        self.assertIn("222👉2:30pm",self.query("/now",at(10,4)))
+        self.assertIsNotNone(self.db._db.execute("select 1 from shift_clarifications where mid=11 and done=0").fetchone())
+        self.send("我晚一点到",12,at(10,5))
+        self.assertTrue(self.db.pending_delay("222",int(at(10,6).timestamp())))
+        self.send("我回来了",13,at(10,8))
+        self.assertFalse(self.db.pending_delay("222",int(at(10,9).timestamp())))
+
+    def test_ambiguous_personal_phrase_and_targeted_shift_question(self):
+        self.send("我两点才来",20,at(9,15))
+        row = self.db._db.execute("select question from shift_clarifications where mid=20").fetchone()
+        self.assertIn("2pm",row[0])
+        self.assertFalse(self.db._db.execute("select 1 from work_resume_updates").fetchone())
+        target = {"type":"text_mention","offset":0,"length":3,"user":{"id":12}}
+        self.send("May start work time?",25,at(9,20),entities=[target])
+        self.send("4pm",26,at(9,21),**{"from":{"id":12}})
+        self.assertIn("222👉4pm",self.query("/now",at(10)))
+        self.send("222 6pm 250",27,at(10))
+        self.send("5pm",28,at(10,2),reply_to_message={"chat":{"id":WORK},"message_id":27,"text":"222 6pm 250"},**{"from":{"id":12}})
+        self.assertIn("222👉4pm",self.query("/now",at(10,3)))
+
+    def test_confirmed_personal_phrase_and_stale_question(self):
+        worker = {"from":{"id":10,"language_code":"en"}}
+        self.send("start work time?",20,at(9,10))
+        self.send("blue 2pm",21,at(9,11),**worker)
+        boards = booking._LiveAvailabilityBoards(self.db,booking.Telegram("test"),fixture.OWNER,"test")
+        self.wire.return_value = {"message_id":22}
+        boards.ask_pending_delays(at(9,12))
+        self.send("yes",23,at(9,13),**worker)
+        self.assertIn("222👉2pm",self.query("/now",at(9,14)))
+        self.send("blue 4pm",24,at(9,15),**worker)
+        self.assertIn("222👉4pm",self.query("/now",at(9,16)))
+        self.send("blue 5pm",25,at(9,17),**{"from":{"id":11}})
+        self.assertIn("222👉4pm",self.query("/now",at(9,18)))
+        self.send("start work time?",26,at(9,19))
+        self.send("blue 1",27,at(9,20),**worker)
+        self.wire.return_value = {"message_id":28}
+        boards.ask_pending_delays(at(9,21))
+        self.send("no",29,at(9,22),**worker)
+        self.wire.return_value = {"message_id":30}
+        boards.ask_pending_delays(at(9,23))
+        self.assertIn("What time",self.wire.call_args.args[1]["text"])
+        self.send("I start work at 6pm",31,at(9,24),**worker)
+        self.send("yes",32,at(9,25),reply_to_message={"chat":{"id":WORK},"message_id":30},**worker)
+        self.assertIn("222👉6pm",self.query("/now",at(9,26)))
+
+    def test_edit_discards_pending_language_job(self):
+        self.send("Je commence le travail à 14:30",10,at(9,40))
+        self.send("booking 3pm",10,at(9,40),edited=True,edit_date=int(at(9,41).timestamp()))
+        self.db.process_shift_translations(at(9,42),lambda raw:self.fail("superseded text translated"))
+        self.assertFalse(self.db._db.execute("select 1 from work_resume_updates").fetchone())
+
     def test_punctuated_room_start_wakes_live_boards(self):
         self.db.import_duty(fixture.DAY, None, 101, 2, 101)
         self.db.availability_changed.clear()
