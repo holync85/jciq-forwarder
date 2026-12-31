@@ -48,6 +48,15 @@ class CancelledRoomArrivalTest(unittest.TestCase):
         self.post(5, "R", 28, self.order)
         self.assertEqual(self.db.get(self.item.id).state, "cancelled")
 
+    def test_worker_cc_after_room_arrival(self):
+        self.db.numeric_checkin_scopes = {("275", self.room["id"], 200)}
+        self.post(3, "R", 26, self.order)
+        self.post(4, "Cc", 30, sender=345)
+        self.assertEqual(self.db.get(self.item.id).state, "sent")
+        self.post(5, "Cc", 37, sender=200)
+        self.assertEqual(self.db.get(self.item.id).state, "cancelled")
+        self.assertIn("275", self.db.available_codes(self.now, 60))
+
     def test_question_and_unquoted_r_do_not_restore(self):
         self.post(3, "in sis?", 26, self.order)
         self.post(4, "R", 27)
