@@ -529,6 +529,10 @@ def translate_text(text, source, target):
         print("Google translate error:", repr(e))
         return None
 
+if booking_ledger is not None:
+    booking_ledger.shift_translator = lambda raw: translate_text(raw, "auto", "en")
+
+
 def translate_to_chinese_better(text, source):
     en = translate_text(text, source, "en")
     zh = translate_text(text, source, "zh-CN")
