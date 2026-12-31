@@ -158,6 +158,26 @@ class WorkReportFormatsTest(unittest.TestCase):
         item, = self.db.upcoming('263',at(13))
         self.assertEqual((item.id,item.start,item.end,item.amount),(bid,at(14,30),at(15,30),'250'))
 
+    def test_reply_to_applied_time_change_cancels_only_its_original(self):
+        first = self.post('263',10,'145pm 263 250',at(12,47))
+        other = self.post('263',11,'263 5pm 250',at(12,48))
+        change = self.post('263',12,'换230pm 263 250',at(12,51),reply_to_message=first)
+        room = fixture.ROOMS['263']
+        bid = self.db.lookup(room,10).id
+        for _ in range(2):
+            self.post('263',13,'Cc',at(13,51),reply_to_message=change)
+        self.assertEqual(self.db.get(bid).state,'cancelled')
+        self.assertEqual(self.db.lookup(room,other['message_id']).state,'sent')
+        self.assertEqual(self.db._db.execute(
+            'SELECT quoted FROM cc_trials WHERE chat=? AND mid=13',(room,)).fetchone()[0],bid)
+
+    def test_reply_to_conflicting_retime_does_not_cancel_either_booking(self):
+        first = self.post('263',10,'263 2pm 250',at(12))
+        self.post('263',11,'263 4pm 250',at(12,1))
+        change = self.post('263',12,'Change 4pm',at(12,2),reply_to_message=first)
+        self.post('263',13,'取消',at(12,3),reply_to_message=change)
+        self.assertEqual(len(self.db.upcoming('263',at(13))),2)
+
     def test_confirmed_price_attaches_native_in_and_out_and_prevents_no_show(self):
         original = self.post('263',10,'1pm 263 250',at(12,47))
         room = fixture.ROOMS['263']

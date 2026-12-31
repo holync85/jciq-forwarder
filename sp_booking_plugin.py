@@ -4758,7 +4758,7 @@ class Ledger:
                 SELECT id FROM bookings WHERE target_chat=:chat AND target_message=:mid
                 UNION SELECT id FROM bookings WHERE source_chat=:chat AND source_message=:mid AND target_chat=:chat
                 UNION SELECT booking_id FROM work_ovn_receipts WHERE chat=:chat AND message_id=:mid
-                UNION SELECT booking_id FROM work_retime_events WHERE :include_retimes AND chat=:chat AND message_id=:mid
+                UNION SELECT booking_id FROM work_retime_events WHERE :include_retimes AND chat=:chat AND message_id=:mid AND applied=1
             ) LIMIT 2""", {"chat": chat, "mid": mid, "include_retimes": include_retimes}).fetchall()
 
     def _routed_work_reply(self, rows, chat):
@@ -5013,7 +5013,8 @@ class Ledger:
             reply = message.get("reply_to_message") or {}
             quoted = None
             if reply.get("chat", {}).get("id")==chat and type(reply.get("message_id")) is int:
-                anchor = self._routed_work_reply(self._work_reply_candidates(db,chat,reply["message_id"]),chat)
+                anchors = self._work_reply_candidates(db, chat, reply["message_id"], include_retimes=True)
+                anchor = self._routed_work_reply(anchors, chat)
                 if anchor is not None:
                     quoted = anchor["id"]
             snapshots = [(r["id"],r["starts"],r["ends"]) for r in matching if r["state"]=="sent" and r["starts"]>posted]
@@ -5086,7 +5087,7 @@ class Ledger:
             )
             if trip.rowcount:
                 return Result("cancelled_outcall")
-            rows = self._work_reply_candidates(db, chat, original_mid)
+            rows = self._work_reply_candidates(db, chat, original_mid, include_retimes=True)
             booking = _booking(self._routed_work_reply(rows, chat))
             if booking is None:
                 if rows or not quoted_order:
