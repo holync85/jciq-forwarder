@@ -5553,7 +5553,7 @@ HELP = (
     "发 /times 9.30pm 查本营业日指定时间起一小时的空档，查两小时可发 /times 9.30pm 2h。\n"
     "发 /list 222 查看编号 222 本营业日的空档和预约时间。\n"
     "发「251 4/1 ovn ada sis?」或 /ovn 251 4/1 查指定营业日的过夜预约和空档。日期为日/月。\n"
-    "发 /Ovndates 4/1 查看该晚可接 OVN 的编号，按国旗分组。\n"
+    "发 /ovndates 4/1 查当天名单，发 /ovndates 251 查该编号未来 15 天的过夜预约。\n"
     "发 /ovn 查上午 11 点至凌晨 3 点前可以开单、连续有空 8 小时的当班编号。\n"
     "授权账号也可以私聊发 /now 查当前空档，发 /ovn 查过夜空档，发 /ovnbook 查看本营业日已订过夜单，点「复制表格」复制。\n"
     "在工作编号群直接回复原预约「取消」或「cc」，即可释放该编号的时段。\n"
@@ -6203,9 +6203,29 @@ class BookingBot:
                 log.warning("过夜订单表发送未确认。")
                 return
 
+    def show_overnight_calendar(self, message, code, today):
+        if self.db.get_route(code) is None:
+            self.reply(message, f"未找到工作编号 {code}。")
+            return
+        lines = [code]
+        with self.db.read_snapshot():
+            for offset in range(15):
+                day = today + timedelta(days=offset)
+                if self.db.overnight_roster_status(day).get(code) == "out":
+                    continue
+                booked = self.db.overnight_reference_slots(code, day) or self.db.overnight_slots_for_code(code, day)
+                status = "book" if booked else "free"
+                lines.append(f"{day.day}/{day.month} {status}")
+        if len(lines) == 1:
+            lines.append("已 OUT")
+        self.reply(message, "\n".join(lines))
+
     def show_overnight_dates(self, message, args):
         now = self.now().astimezone(MYT)
         today = duty_day(now)
+        if len(args) == 1 and valid_code(args[0]):
+            self.show_overnight_calendar(message, args[0].upper(), today)
+            return
         try:
             if len(args) != 1 or not re.fullmatch(_OVN_DATE, args[0]):
                 raise ValueError
@@ -6213,7 +6233,7 @@ class BookingBot:
             if not 2 <= day.year <= 9998:
                 raise ValueError
         except (ValueError, OverflowError):
-            self.reply(message, "请发 /Ovndates 4/1（日/月），也可以写完整年份。")
+            self.reply(message, "请发 /Ovndates 4/1 查当天名单，或 /Ovndates 251 查编号未来 15 天。")
             return
         probe = now if day == today else datetime.combine(day, time(11), MYT)
         with self.db.read_snapshot():

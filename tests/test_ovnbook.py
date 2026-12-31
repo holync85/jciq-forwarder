@@ -145,6 +145,30 @@ class TestOvernightBook(unittest.TestCase):
         self.db.observe_overnight_reference(row)
         self.assertEqual(len(self.db.overnight_reference_slots('280', now.date()+timedelta(days=1))),1)
 
+    def test_worker_overnight_calendar_across_new_year_departure_and_return(self):
+        now = datetime(2027, 1, 1, 1, tzinfo=booking.MYT)
+        booking.datetime.now.return_value = now
+        self.db.set_route('251', ROOM)
+        self.db.bind_overnight_reference_group(-501)
+        original = dict(chat={'id':-501}, date=int(now.timestamp()))
+        def record(mid, text):
+            self.db.observe_overnight_reference(dict(original, message_id=mid, text=text))
+        def calendar():
+            self.assertTrue(self.private(OWNER, '/Ovndates 251'))
+            return self.wire.call_args.args[1]['text'].splitlines()
+        start = datetime(2027, 1, 3, 1, tzinfo=booking.MYT)
+        bid = self.db.reserve(DESK, 90, '251', start, 480, '990', overnight=True, record_only=True).booking.id
+        record(1, '251 4/1 11pm 8h ic ovn 750')
+        self.assertEqual(len(calendar()), 16)
+        self.assertEqual(calendar()[-1], '14/1 free')
+        record(2, '251 5/1 Out')
+        self.assertEqual(calendar(), ['251', '31/12 free', '1/1 free', '2/1 book', '3/1 free', '4/1 book'])
+        self.db.cancel(bid)
+        self.assertIn('2/1 free', calendar())
+        record(3, '251 12/1 Return')
+        self.assertEqual(calendar()[-3:], ['12/1 free', '13/1 free', '14/1 free'])
+        self.assertNotIn('5/1 free', calendar())
+
     def test_ovndates_omits_departed_codes_and_skips_new_overnights_for_them(self):
         now = datetime(2026, 12, 31, 15, tzinfo=booking.MYT)
         booking.datetime.now.return_value = now
