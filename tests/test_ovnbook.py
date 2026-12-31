@@ -145,7 +145,7 @@ class TestOvernightBook(unittest.TestCase):
         self.db.observe_overnight_reference(row)
         self.assertEqual(len(self.db.overnight_reference_slots('280', now.date()+timedelta(days=1))),1)
 
-    def test_ovndates_uses_source_departures_and_keeps_conflicting_booking(self):
+    def test_ovndates_omits_departed_codes_and_skips_new_overnights_for_them(self):
         now = datetime(2026, 12, 31, 15, tzinfo=booking.MYT)
         booking.datetime.now.return_value = now
         day = now.date()
@@ -165,15 +165,22 @@ class TestOvernightBook(unittest.TestCase):
         result = self.wire.call_args.args[1]['text']
         self.assertIn('按 31/12 名单', result)
         self.assertIn('预计可接：908', result)
-        self.assertIn('预约与排班冲突，待处理：251', result)
+        self.assertNotIn('251', result)
+        self.assertFalse(self.db.overnight_reference_slots('251', day+timedelta(days=4)))
         self.assertIn('跨到 OUT 当天，待确认：222', result)
         self.private(OWNER, '/ovn 251 4/1')
-        self.assertIn('预约与排班冲突', self.wire.call_args.args[1]['text'])
+        self.assertEqual(self.wire.call_args.args[1]['text'].splitlines()[1:], ['已 OUT。'])
         self.db.observe_overnight_reference(dict(original,message_id=14,text='251 4/1 Return'))
         self.private(OWNER, '/Ovndates 4/1')
         result = self.wire.call_args.args[1]['text']
         self.assertNotIn('冲突', result)
-        self.assertIn('已有过夜记录：251', result)
+        self.assertIn('预计可接：251', result)
+        self.db.observe_overnight_reference(dict(original,message_id=15,text='251 4/1 11pm 8h ic ovn 750'))
+        self.private(OWNER, '/Ovndates 4/1')
+        self.assertIn('已有过夜记录：251', self.wire.call_args.args[1]['text'])
+        self.db.observe_overnight_reference(dict(original,message_id=16,text='251 4/1 OUT'))
+        self.private(OWNER, '/Ovndates 4/1')
+        self.assertNotIn('251', self.wire.call_args.args[1]['text'])
         self.assertTrue(self.host.dispatch('/OVNDATES@testbot 31/2', chat=-501))
         self.assertIn('请发 /Ovndates', self.wire.call_args.args[1]['text'])
 

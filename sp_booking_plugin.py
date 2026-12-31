@@ -4711,7 +4711,8 @@ class Ledger:
 
             db.executemany("INSERT INTO ovn_reference_slots VALUES(?,?,?,?,?,?)",
                            [(chat, mid, code, day.isoformat(), starts, minutes)
-                            for code, day, starts, minutes in rows if self.get_route(code) is not None])
+                            for code, day, starts, minutes in rows
+                            if self.get_route(code) is not None and self.overnight_roster_status(day).get(code) != "out"])
 
     def overnight_roster_status(self, day):
         with self._lock:
@@ -6241,9 +6242,8 @@ class BookingBot:
             next_out = {c for c,v in tomorrow.items() if v == "out"} - out
             candidates = [c for c,_,_ in rows or [] if c not in booked|out|mirror]
             ready = [c for c in candidates if c not in next_out]
-            conflicts = booked & out
-            if basis == day:
-                conflicts |= booked - roster
+            booked -= out
+            conflicts = booked - roster if basis == day else set()
             waiting = booked & next_out | set(candidates) & next_out
         lines = [f"{day:%d/%m/%Y} · OVN"]
         if basis and basis != day:
@@ -6253,7 +6253,7 @@ class BookingBot:
         else:
             lines.append(("预计可接" if basis != day else "可接") + "：" + (" / ".join(ready) or "暂无"))
         for label, codes in (("已报 Work，OVN 资格待确认", recent_work), ("已有过夜记录", booked), ("跨到 OUT 当天，待确认", waiting),
-                             ("预约与排班冲突，待处理", conflicts), ("已 OUT", out)):
+                             ("预约与排班冲突，待处理", conflicts)):
             if codes:
                 lines.append(label + "：" + " / ".join(sorted(codes)))
         self.reply(message, "\n".join(lines))
@@ -6279,7 +6279,9 @@ class BookingBot:
             references = self.db.overnight_reference_slots(code, day)
             out = self.db.overnight_roster_status(day).get(code) == "out"
             next_out = not out and self.db.overnight_roster_status(day+timedelta(days=1)).get(code) == "out"
-            if slots or references:
+            if out:
+                lines = ["已 OUT。"]
+            elif slots or references:
                 lines = []
                 for starts, ends, state in slots:
                     start = datetime.fromtimestamp(starts, MYT)
@@ -6303,7 +6305,7 @@ class BookingBot:
                     lines.append("预订群有 OVN 记录 · " + " · ".join(details))
             else:
                 lines = ["暂无已登记的过夜单。"]
-                if day >= today and not (out or next_out):
+                if day >= today and not next_out:
                     roster = self.db.read_duty(day)
                     if roster is None:
                         lines.append("当天 Working List 尚未录入，能否接 OVN 待确认。")
@@ -6323,9 +6325,7 @@ class BookingBot:
                                 clock = datetime.fromtimestamp(earliest,MYT)
                                 begin = ("次日 " if clock.date() > day else "") + _slot_time(clock, day)
                                 lines.append(f"按当前排班可接 8 小时 OVN，最早 {begin} 开始。")
-            if out:
-                lines.append("已 OUT；预约与排班冲突，待处理。" if slots or references else "已 OUT。")
-            elif next_out:
+            if next_out:
                 lines.append("跨到 OUT 当天，待确认。")
         self.reply(message, "\n".join([heading,*lines]))
 
