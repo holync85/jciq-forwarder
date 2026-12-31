@@ -3877,6 +3877,28 @@ class Ledger:
         self._store_overnight(db, key, set(windows), windows, overnight)
         return True
 
+    def reported_times_before_roster(self, day, code=None):
+        """Show current room reports without promoting them to roster membership or OVN eligibility."""
+        with self._lock:
+            return self._db.execute("""
+                WITH reports AS (
+                    SELECT day,code,chat,revision AS updated,message_id AS mid,
+                           coalesce(retrospective_start,ends) AS opens FROM work_resume_updates WHERE day=:day
+                    UNION ALL
+                    SELECT day,code,chat,CASE WHEN pending=0 AND last_mid>mid THEN ends ELSE posted END,
+                           max(mid,last_mid),CASE WHEN pending=0 AND last_mid>0 THEN ends END
+                    FROM room_delays WHERE day=:day
+                ), ranked AS (
+                    SELECT reports.*,row_number() OVER (PARTITION BY reports.code ORDER BY mid DESC,updated DESC) AS rank
+                    FROM reports JOIN routes ON routes.target=reports.chat AND routes.code=reports.code
+                )
+                SELECT r.code,r.opens,(SELECT o.flags FROM duty_overnight o WHERE o.code=r.code AND o.day<r.day
+                                       ORDER BY day DESC LIMIT 1) AS flags
+                FROM ranked r WHERE rank=1 AND opens IS NOT NULL AND (:code IS NULL OR r.code=:code)
+                  AND NOT EXISTS (SELECT 1 FROM duty_days WHERE day=r.day)
+                  AND NOT EXISTS (SELECT 1 FROM duty_shift_ends s WHERE s.day=r.day AND s.code=r.code)
+                ORDER BY opens,r.code""", {"day":day.isoformat(),"code":code}).fetchall()
+
     def read_duty(self, day: date) -> list[str] | None:
         with self._lock:
             rows = self._db.execute(
@@ -5132,7 +5154,9 @@ class BookingBot:
         heading = f"{schedule.flags} {code}" if schedule.flags else code
         page = heading
         if schedule.status == "missing_roster":
-            page += "\n当天的上班名单还没录入。"
+            reports = self.room_report_lines(day, code)
+            page += "\n" + ("编号群已报开工时间（待 Working List）\n" + reports[0]
+                            if reports else "当天的上班名单还没录入。")
         elif schedule.status == "off_duty":
             page += "\n当天未排班。"
 
@@ -5253,12 +5277,18 @@ class BookingBot:
             return
         self.reply_available_starts(message, heading, start, starts, waiting=waiting)
 
+    def room_report_lines(self, day, code=None):
+        return [f"{flags + ' ' if flags else ''}{worker}👉{_slot_time(datetime.fromtimestamp(opens, MYT), day)}"
+                for worker, opens, flags in self.db.reported_times_before_roster(day, code)]
+
     def reply_missing_roster(self, message, start, minutes):
         end = start + timedelta(minutes=minutes)
         if duty_day(start) != duty_day(end - timedelta(microseconds=1)):
             self.reply(message, "查询跨过凌晨 3 点换班，所需的上班名单还没齐。")
         else:
-            self.reply(message, "今天的上班名单还没录入，暂时无法确认谁有空。")
+            reports = self.room_report_lines(duty_day(start))
+            self.reply(message, "\n".join(["编号群已报开工时间（待 Working List）", *reports])
+                       if reports else "今天的上班名单还没录入，暂时无法确认谁有空。")
 
     def duty(self, message, args):
         day = duty_day(self.now())
@@ -5344,7 +5374,9 @@ class BookingBot:
             rows = self.db.overnight_starts(now)
             waiting = self.db.mirror_waiting_codes(queried)
         if rows is None:
-            self.reply(message, "今晚的完整上班名单或过夜资料尚未录入。")
+            reports = self.room_report_lines(duty_day(now))
+            self.reply(message, "\n".join(["OVN 资格待确认 · 编号群已报开工时间", *reports])
+                       if reports else "今晚的完整上班名单或过夜资料尚未录入。")
             return
         self.reply_available_starts(message, "Ovn list", now, rows, waiting=waiting)
 
