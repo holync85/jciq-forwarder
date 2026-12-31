@@ -34,6 +34,22 @@ class TestWorkExtension(unittest.TestCase):
         self.assertTrue(self.send(command, self.query_mid, when, chat=fixture.DESK))
         return booking._BOARD_FOOTER.sub('', self.wire.call_args.args[1]['text'])
 
+    def test_early_room_report_visible_until_working_list_arrives(self):
+        self.db.import_duty(fixture.DAY, None, 101, 2, 101)
+        self.send("เริ่มงาน2pm", 10, at(9,44))
+        for command in ("/now", "/times 2pm", "/list 222", "/ovn"):
+            reply = self.query(command, at(10,10))
+            self.assertIn("222👉2pm", reply)
+            self.assertNotIn("908", reply)
+        self.assertIsNone(self.db.read_duty(fixture.DAY))
+        self.send("เริ่มงาน3pm", 11, at(10,15))
+        self.assertIn("222👉3pm", self.query("/now", at(10,16)))
+        self.assertNotIn("222👉2pm", self.query("/now", at(10,16)))
+        self.db.import_duty(fixture.DAY, ["222"], 102, 3, 102,
+                            windows={"222":(at(11),at(27))}, overnight={"222":("🇹🇭",False)})
+        self.assertIn("222👉3pm", self.query("/now", at(11)))
+        self.assertNotIn("222", self.query("/ovn", at(11)))
+
     def test_numbered_room_meal_breaks_release_on_time_without_creating_a_booking(self):
         self.send("Now I go eat rnf na ka 1 hour", 10, at(17, 41, 26))
         self.send("ไปกินข้าว 1ชั่วโมง", 20, at(18, 18, 42), chat=OTHER_WORK)
