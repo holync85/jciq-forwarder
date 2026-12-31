@@ -77,7 +77,7 @@ class TestOvernightBook(unittest.TestCase):
         text = payload['text']
         source = 'North, "Night" 🧸'
         service = '=Two workers package, "choice"'
-        self.assertEqual(text.split('\n\n'), [
+        self.assertEqual(booking._BOARD_FOOTER.sub('', text).split('\n\n'), [
             '10/02 · OVN 已订',
             f'A2 + A1 · {source}\n11pm-7am\n{service}\nRM100 + RM20 = RM120',
             '1 单 · 2 个编号 · RM120',
@@ -103,6 +103,31 @@ class TestOvernightBook(unittest.TestCase):
         self.assertNotIn('A1', text)
         self.assertTrue(self.db.cancel(first))
         self.private(VIEWER)
+        self.assertIn('暂无已登记过夜订单', self.wire.call_args.args[1]['text'])
+
+    def test_latest_book_refreshes_in_place_with_updated_copy_after_restart(self):
+        first, second = self.grouped_order()
+        self.wire.side_effect = [{'message_id': 401}, {'message_id': 402}]
+        self.private(VIEWER)
+        self.private(VIEWER)
+        self.wire.side_effect = None
+        self.wire.reset_mock()
+        self.assertTrue(self.db.cancel(second))
+        boards = booking._LiveAvailabilityBoards(self.db, booking.Telegram("test"), OWNER, "testbot", VIEWER)
+        boards.refresh(CLOCK)
+        method, payload = self.wire.call_args.args
+        self.wire.assert_called_once()
+        self.assertEqual((method, payload['chat_id'], payload['message_id']), ('editMessageText', VIEWER, 402))
+        self.assertIn('1 单 · 1 个编号 · RM120', payload['text'])
+        self.assertIn('最后更新', payload['text'])
+        copied = payload['reply_markup']['inline_keyboard'][0][0]['copy_text']['text']
+        self.assertIn('A2', copied)
+        self.assertNotIn('A1', copied)
+        self.wire.reset_mock()
+        boards.refresh(CLOCK)
+        self.wire.assert_not_called()
+        self.assertTrue(self.db.cancel(first))
+        boards.refresh(CLOCK)
         self.assertIn('暂无已登记过夜订单', self.wire.call_args.args[1]['text'])
 
     def test_group_with_different_actual_end_times_shows_each_member_once(self):

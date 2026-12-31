@@ -2161,6 +2161,8 @@ class Ledger:
         """)
         # Existing databases predate tracking edits that change a roster's date.
         with self._write() as db:
+            if not any(row["name"] == "proposed_markup" for row in db.execute("PRAGMA table_info(availability_board_history)")):
+                db.execute("ALTER TABLE availability_board_history ADD COLUMN proposed_markup TEXT")
             pause_sql = db.execute("SELECT sql FROM sqlite_master WHERE name='work_pauses'").fetchone()[0]
             if "room_delays" not in pause_sql:
                 db.execute("DROP VIEW work_pauses")
@@ -5571,6 +5573,11 @@ class BookingBot:
                 self.reply(message, _stamp_board(page,self.now()))
 
     def board_pages(self, message, kind, duration, minutes):
+        if kind == "ovnbook":
+            if not can_view_overnight_orders(message, self.owner, self.report_user_id):
+                return []
+            day = duty_day(self.now())
+            return list(overnight_report_messages(day, self.db.overnight_orders(day)))
         output = _PreparedBookingUpdate()
         renderer = BookingBot(self.db, output, self.owner, self.username, self.now,
                               report_user_id=self.report_user_id)
@@ -5707,9 +5714,13 @@ class BookingBot:
         self.reply(message, "\n".join(lines))
 
     def show_overnight_orders(self, message):
-        day = duty_day(self.now())
-        orders = self.db.overnight_orders(day)
-        for page, keyboard in overnight_report_messages(day, orders):
+        pages = self.board_pages(message, "ovnbook", "", 60)
+        if not pages:
+            return
+        if hasattr(self.tg, "publish_board"):
+            self.tg.publish_board("ovnbook", "", pages)
+            return
+        for page, keyboard in pages:
             try:
                 self.tg.send(message["chat"]["id"], page, reply_to=message["message_id"],
                              reply_markup=keyboard)
@@ -6629,7 +6640,7 @@ class _LiveAvailabilityBoards:
                    (chat,topic,kind,command_mid,duration,pages,private) VALUES (?,?,?,?,?,?,?)""",
                    (*key, command, duration, json.dumps(pages,ensure_ascii=False), private))
 
-    def _deliver(self, key, command, duration, pages, private, index, body, *, publish=False, pending=None):
+    def _deliver(self, key, command, duration, pages, private, index, page, *, publish=False, pending=None):
         # A saved intent distinguishes an uncertain HTTP result from a confirmed edit.
         chat, topic, _ = key
         before = json.dumps(pages,ensure_ascii=False)
@@ -6637,24 +6648,28 @@ class _LiveAvailabilityBoards:
             mode = "publish" if publish else "append" if index==len(pages) else "edit"
             mid = pages[index][0] if mode=="edit" else None
             now = datetime.now(MYT)
+            body, markup = page if isinstance(page, tuple) else (page, None)
             text = _stamp_board(body, now)
             with self.db._write() as db:
                 event = db.execute("""INSERT INTO availability_board_history
-                        (chat,topic,kind,command_mid,duration,page_no,action,mid,stamp,before_pages,proposed_text)
-                        VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
-                        (*key,command,duration,index,mode,mid,_timestamp(now),before,text)).lastrowid
+                        (chat,topic,kind,command_mid,duration,page_no,action,mid,stamp,before_pages,proposed_text,proposed_markup)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (*key,command,duration,index,mode,mid,_timestamp(now),before,text, json.dumps(markup) if markup is not None else None)).lastrowid
         else:
             event, mid, text = pending["id"], pending["mid"], pending["proposed_text"]
+            markup = json.loads(pending["proposed_markup"]) if pending["proposed_markup"] else None
             mode = "edit"
 
+        options = {"reply_markup": markup} if markup is not None else {}
         try:
             if mode=="edit":
-                acknowledgement = self.client._call("editMessageText", {"chat_id":chat,"message_id":mid,"text":text})
+                acknowledgement = self.client._call("editMessageText", {"chat_id":chat,"message_id":mid,"text":text,**options})
                 if isinstance(acknowledgement,dict) and "text" in acknowledgement and (
                         acknowledgement.get("message_id")!=mid or acknowledgement["text"]!=text):
                     raise SendUncertain("Telegram 返回的名单与本次更新不一致")
             else:
-                options = {"message_thread_id":topic} if topic>1 else {}
+                if topic > 1:
+                    options["message_thread_id"] = topic
                 mid = self.client.send(chat,text,reply_to=command,**options)
                 if type(mid) is not int:
                     raise SendUncertain("名单发送结果缺少消息编号")
@@ -6664,12 +6679,13 @@ class _LiveAvailabilityBoards:
             raise
 
         after = [] if mode=="publish" else list(pages)
+        delivered = [mid, text] if markup is None else [mid, text, markup]
         if mode=="edit":
-            after[index] = [mid,text]
+            after[index] = delivered
         else:
-            after.append([mid,text])
-        old_states = _board_states(pages)
-        new_states = _board_states(after)
+            after.append(delivered)
+        old_states = {} if key[2] == "ovnbook" else _board_states(pages)
+        new_states = {} if key[2] == "ovnbook" else _board_states(after)
         with self.db._write() as db:
             db.execute("""UPDATE availability_board_history SET status='confirmed',mid=?,confirmed_at=?,after_pages=?
                           WHERE id=?""",(mid,_timestamp(datetime.now(MYT)),json.dumps(after,ensure_ascii=False),event))
@@ -6682,7 +6698,7 @@ class _LiveAvailabilityBoards:
 
     def _resume_edits(self, key, command, duration, pages, private):
         with self.db._lock:
-            pending = self.db._db.execute("""SELECT id,mid,page_no,proposed_text FROM availability_board_history
+            pending = self.db._db.execute("""SELECT id,mid,page_no,proposed_text,proposed_markup FROM availability_board_history
                      WHERE chat=? AND topic=? AND kind=? AND command_mid=? AND action='edit' AND status='pending'
                      ORDER BY id""", (*key,command)).fetchall()
         for row in pending:
@@ -6693,6 +6709,8 @@ class _LiveAvailabilityBoards:
     def publish(self, message, kind, duration, texts):
         key = (message["chat"]["id"], source_topic(message) or 0, kind)
         private = message["chat"]["type"] == "private"
+        if kind == "ovnbook" and not can_view_overnight_orders(message, self.owner, self.report_user_id):
+            return
         command = message["message_id"]
         with self.lock:
             with self.db._lock:
@@ -6718,14 +6736,19 @@ class _LiveAvailabilityBoards:
 
     def _sync(self, key, command, duration, pages, texts, private):
         self._resume_edits(key,command,duration,pages,private)
+        retired = "本页已并入前页。"
+        if key[2] == "ovnbook":
+            retired = (retired, {"inline_keyboard": []})
         for index in range(max(len(pages),len(texts))):
-            body = texts[index] if index<len(texts) else "本页已并入前页。"
+            page = texts[index] if index<len(texts) else retired
+            body, markup = page if isinstance(page, tuple) else (page, None)
             if index<len(pages):
                 old = pages[index][1]
                 # On upgrade even an unchanged legacy page needs its first timestamp.
-                if old != body and _BOARD_FOOTER.sub("",old)==body:
+                old_markup = pages[index][2] if len(pages[index]) > 2 else None
+                if old_markup == markup and old != body and _BOARD_FOOTER.sub("",old)==body:
                     continue
-            self._deliver(key,command,duration,pages,private,index,body)
+            self._deliver(key,command,duration,pages,private,index,page)
 
     def ask_pending_delays(self, now):
         for table,condition,expiry in (("room_delays","pending=1","ends"),
@@ -6778,6 +6801,8 @@ class _LiveAvailabilityBoards:
                     continue
                 duration = board["duration"]
                 private = bool(board["private"])
+                if kind == "ovnbook" and not private:
+                    continue
                 audience = chat if private else None
                 cache_key = kind, duration, audience
                 if cache_key not in rendered:
