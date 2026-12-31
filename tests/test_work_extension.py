@@ -34,6 +34,19 @@ class TestWorkExtension(unittest.TestCase):
         self.assertTrue(self.send(command, self.query_mid, when, chat=fixture.DESK))
         return booking._BOARD_FOOTER.sub('', self.wire.call_args.args[1]['text'])
 
+    def test_punctuated_room_start_wakes_live_boards(self):
+        self.db.import_duty(fixture.DAY, None, 101, 2, 101)
+        self.db.availability_changed.clear()
+        self.send("เริ่มงาน. 11.00", 10, at(10,31,37))
+        self.assertTrue(self.db.availability_changed.is_set())
+        for command in ("/now", "/ovn", "/list 222"):
+            self.assertIn("222👉11am", self.query(command, at(10,32)))
+        posted = int(at(10,31,37).timestamp())
+        for raw in ("เริ่มงาน:11:00", "Start work: 11.00", "开工：11am"):
+            self.assertEqual(booking.parse_work_resume(raw, posted), (int(at(11).timestamp()), False))
+        for raw in ("เริ่มงาน. 11.00?", "客户开工：11am", "เริ่มงาน. 11.90"):
+            self.assertIsNone(booking.parse_work_resume(raw, posted))
+
     def test_early_room_report_visible_until_working_list_arrives(self):
         self.db.import_duty(fixture.DAY, None, 101, 2, 101)
         self.send("เริ่มงาน2pm", 10, at(9,44))
