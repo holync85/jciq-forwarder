@@ -3977,13 +3977,13 @@ class Ledger:
                     minutes = minutes or (priced[0]["ends"]-priced[0]["starts"])//60
             quoted_mid = None
             if not matches and not requests and (arrived or bare_in):
-                # A single-worker outcall may report the total collected,
-                # including transport, while the member booking stores base pay.
+                # A single-worker overnight can be checked in at either its
+                # base price or its total. Shared orders require the member price.
                 matches = db.execute(f"""SELECT b.* FROM bookings b LEFT JOIN ovn_order_members m ON m.booking_id=b.id
                     LEFT JOIN ovn_orders o ON o.order_key=m.order_key WHERE b.target_chat=? AND b.code=?
                     AND {IS_OVERNIGHT_BOOKING}
                     AND b.state='sent' AND b.starts BETWEEN ? AND ? AND b.ends>?
-                    AND (? IS NULL OR b.amount=? OR (o.total_rm=CAST(? AS INTEGER) AND NOT EXISTS
+                    AND (? IS NULL OR b.amount=? OR (CAST(? AS INTEGER) IN (o.base_rm, o.total_rm) AND NOT EXISTS
                         (SELECT 1 FROM ovn_order_members x WHERE x.order_key=m.order_key AND x.booking_id!=b.id)))
                     AND (? IS NULL OR EXISTS (SELECT 1 FROM work_ovn_receipts w WHERE w.chat=? AND w.booking_id=b.id
                         AND w.message_id=?))
