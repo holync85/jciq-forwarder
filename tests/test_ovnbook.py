@@ -145,6 +145,38 @@ class TestOvernightBook(unittest.TestCase):
         self.db.observe_overnight_reference(row)
         self.assertEqual(len(self.db.overnight_reference_slots('280', now.date()+timedelta(days=1))),1)
 
+    def test_ovndates_uses_source_departures_and_keeps_conflicting_booking(self):
+        now = datetime(2026, 12, 31, 15, tzinfo=booking.MYT)
+        booking.datetime.now.return_value = now
+        day = now.date()
+        start = now.replace(hour=11)
+        codes = ['251', '222', '908']
+        for code in codes:
+            self.db.set_route(code, ROOM)
+        self.db.import_duty(day, codes, 100, 1, 100,
+                            windows=dict.fromkeys(codes, (start,start+timedelta(hours=16))),
+                            overnight=dict.fromkeys(codes, ('🇹🇭',True)))
+        self.db.bind_overnight_reference_group(-501)
+        original = {'chat':{'id':-501}, 'date':int(now.timestamp()), 'message_id':11}
+        self.db.observe_overnight_reference(dict(original,text='251 X.Niu 03/01 Out\n222 Koy 05/01 Out'))
+        self.db.observe_overnight_reference(dict(original,message_id=12,text='251 4/1 11pm 8h ic ovn 750'))
+        self.db.observe_overnight_reference(dict(original,message_id=13,text='Out 1'))
+        self.assertTrue(self.private(OWNER, '/Ovndates 4/1'))
+        result = self.wire.call_args.args[1]['text']
+        self.assertIn('按 31/12 名单', result)
+        self.assertIn('预计可接：908', result)
+        self.assertIn('预约与排班冲突，待处理：251', result)
+        self.assertIn('跨到 OUT 当天，待确认：222', result)
+        self.private(OWNER, '/ovn 251 4/1')
+        self.assertIn('预约与排班冲突', self.wire.call_args.args[1]['text'])
+        self.db.observe_overnight_reference(dict(original,message_id=14,text='251 4/1 Return'))
+        self.private(OWNER, '/Ovndates 4/1')
+        result = self.wire.call_args.args[1]['text']
+        self.assertNotIn('冲突', result)
+        self.assertIn('已有过夜记录：251', result)
+        self.assertTrue(self.host.dispatch('/OVNDATES@testbot 31/2', chat=-501))
+        self.assertIn('请发 /Ovndates', self.wire.call_args.args[1]['text'])
+
     def test_pair_is_one_order_and_amount_once_even_with_an_explicit_tag(self):
         first, second = self.grouped_order()
         self.assertTrue(self.private(VIEWER))

@@ -2217,6 +2217,10 @@ class Ledger:
                 chat INTEGER NOT NULL, mid INTEGER NOT NULL, version INTEGER NOT NULL,
                 cancelled INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(chat,mid)
             );
+            CREATE TABLE IF NOT EXISTS ovn_roster_events (
+                chat INTEGER NOT NULL, mid INTEGER NOT NULL, code TEXT NOT NULL, day TEXT NOT NULL,
+                status TEXT NOT NULL, PRIMARY KEY(chat,mid,code,day)
+            );
             CREATE TABLE IF NOT EXISTS ovn_reference_slots (
                 chat INTEGER NOT NULL, mid INTEGER NOT NULL, code TEXT NOT NULL, day TEXT NOT NULL,
                 starts INTEGER, minutes INTEGER, PRIMARY KEY(chat,mid,code)
@@ -4679,22 +4683,42 @@ class Ledger:
         reply = message.get("reply_to_message") or {}
         if cancelled and reply.get("chat", {}).get("id") == chat and not pinned:
             mid = reply["message_id"]
-        rows = [] if cancelled else _dated_reference_rows(text, datetime.fromtimestamp(message["date"], MYT))
-        if not (rows or cancelled or edited or message.get("edit_date")):
+        posted = datetime.fromtimestamp((message.get("forward_origin") or {}).get("date")
+                                        or message.get("forward_date") or message["date"], MYT)
+        rows = [] if cancelled else _dated_reference_rows(text, posted)
+        extra = re.fullmatch(r"\+\s*(\d{3}|MM)", text, _FLAGS)
+        if extra and reply.get("chat", {}).get("id") == chat and reply.get("date"):
+            original = _dated_reference_rows(reply.get("text", ""), datetime.fromtimestamp(reply["date"], MYT))
+            if len(original) == 1:
+                rows = [(extra[1].upper(), *original[0][1:])]
+
+        events = [] if cancelled else _dated_roster_events(text, posted)
+        if not (rows or events or cancelled or edited or message.get("edit_date")):
             return
         with self._write() as db:
             prior = db.execute("SELECT version,cancelled FROM ovn_reference_messages WHERE chat=? AND mid=?",
                                (chat, mid)).fetchone()
             if prior and (prior["cancelled"] or prior["version"] > revision):
                 return
-            if not (rows or prior or cancelled):
+            if not (rows or events or prior or cancelled):
                 return
             db.execute("INSERT OR REPLACE INTO ovn_reference_messages VALUES(?,?,?,?)",
                        (chat, mid, revision, int(cancelled)))
             db.execute("DELETE FROM ovn_reference_slots WHERE chat=? AND mid=?", (chat, mid))
+            db.execute("DELETE FROM ovn_roster_events WHERE chat=? AND mid=?", (chat, mid))
+            db.executemany("INSERT OR REPLACE INTO ovn_roster_events VALUES(?,?,?,?,?)",
+                           [(chat, mid, code, day.isoformat(), status) for code, day, status in events])
+
             db.executemany("INSERT INTO ovn_reference_slots VALUES(?,?,?,?,?,?)",
                            [(chat, mid, code, day.isoformat(), starts, minutes)
                             for code, day, starts, minutes in rows if self.get_route(code) is not None])
+
+    def overnight_roster_status(self, day):
+        with self._lock:
+            rows = self._db.execute("""SELECT e.code,e.status FROM ovn_roster_events e
+                JOIN ovn_reference_groups USING(chat) JOIN ovn_reference_messages m USING(chat,mid)
+                WHERE e.day<=? ORDER BY e.day,m.version,e.mid""", (day.isoformat(),)).fetchall()
+            return dict(rows)
 
     def overnight_reference_slots(self, code, day):
         with self._lock:
@@ -4714,21 +4738,23 @@ class Ledger:
         rows = self.overnight_starts(instant)
         return None if rows is None else [(code, flags) for code, flags, _ in rows]
 
-    def overnight_starts(self, instant: datetime) -> list[tuple[str, str, int]] | None:
+    def overnight_starts(self, instant: datetime, *, roster_day=None, references=False) -> list[tuple[str, str, int]] | None:
         """Return each eligible worker's earliest full eight-hour start as a Unix timestamp."""
         day = duty_day(instant)
         hotel_open = datetime.combine(day, time(11), _LEDGER_MYT)
         hotel_close = datetime.combine(day + timedelta(days=1), time(3), _LEDGER_MYT)
+        roster_day = roster_day or day
+        shift = (day-roster_day).days * 86400
         first = max(_timestamp(hotel_open), _timestamp(instant.replace(second=0, microsecond=0)))
         duration = 8 * 3600
         with self._lock:
             rows = self._db.execute(
                 f"""WITH roster AS (
-                        SELECT m.code, o.flags, o.eligible, max(min(o.opens,coalesce(a.opens,o.opens)),?) AS first,
-                               min(o.closes,?) AS closing, s.ended_at
+                        SELECT m.code, o.flags, o.eligible, max(min(o.opens+?,coalesce(a.opens,o.opens+?)),?) AS first,
+                               min(o.closes+?,?) AS closing, s.ended_at
                         FROM duty_members m JOIN routes USING (code) LEFT JOIN duty_overnight o USING (day,code)
-                        LEFT JOIN duty_shift_ends s USING (day,code)
-                        LEFT JOIN room_shift_starts a USING (day,code)
+                        LEFT JOIN duty_shift_ends s ON s.day=? AND s.code=m.code
+                        LEFT JOIN room_shift_starts a ON a.day=? AND a.code=m.code
                         WHERE m.day=? AND (s.ended_at IS NULL OR s.ended_at>=?)
                         AND NOT EXISTS (
                             SELECT 1 FROM bookings b WHERE b.code=m.code AND b.state='sent'
@@ -4741,6 +4767,10 @@ class Ledger:
                         UNION ALL
                         SELECT p.code,p.starts,p.ends FROM availability_blocks p JOIN roster r USING (code)
                         WHERE p.ends>r.first AND p.starts<r.closing+?
+                        UNION ALL
+                        SELECT v.code,v.starts,v.starts+v.minutes*60 FROM ovn_reference_slots v
+                        JOIN ovn_reference_groups USING(chat) JOIN roster r ON r.code=v.code
+                        WHERE ? AND v.starts+v.minutes*60>r.first AND v.starts<r.closing+?
                     )
                     SELECT NULL AS code, NULL AS flags, NULL AS first, NULL AS closing, NULL AS ended_at,
                            NULL AS starts, NULL AS ends
@@ -4751,9 +4781,9 @@ class Ledger:
                     FROM roster r LEFT JOIN busy b ON b.code=r.code
                     WHERE r.eligible=1 AND r.first<r.closing
                     ORDER BY code, starts""",
-                (first, _timestamp(hotel_close), day.isoformat(), first + duration,
+                (shift, shift, first, shift, _timestamp(hotel_close), day.isoformat(), day.isoformat(), roster_day.isoformat(), first + duration,
                  _timestamp(hotel_close-timedelta(days=1)), _timestamp(hotel_close), first,
-                 duration, duration, day.isoformat()),
+                 duration, duration, int(references), duration, roster_day.isoformat()),
             ).fetchall()
         if rows and rows[0]["code"] is None:
             return None
@@ -5431,17 +5461,48 @@ _OVN_QUESTION = re.compile(
     r"(?:\s*(?:ada(?:\s+(?:sis|bro))?|available|吗|嗎|吗姐|了没|了沒))?\s*[?？]?", _FLAGS)
 
 
+_ROSTER_PLAN = re.compile(
+    rf"(?P<code>\d{{3}}|MM)\s+(?:[A-Za-z. -]+?\s+)?(?P<day>{_OVN_DATE})\s+"
+    r"(?P<status>out|work|return|退名单|回归)\s*[.!。]?", _FLAGS)
+_ROSTER_PLAN_FIRST = re.compile(
+    rf"(?P<day>{_OVN_DATE})\s+(?P<code>\d{{3}}|MM)\s+(?P<status>out|work|return|退名单|回归)", _FLAGS)
+
+
+def _dated_roster_events(text, posted):
+    events = []
+    for line in text.splitlines():
+        line = re.sub(r"\bcheck in\s+\d{1,2}/\d{1,2},\s*", "", line.strip(), flags=_FLAGS)
+        row = _ROSTER_PLAN.fullmatch(line) or _ROSTER_PLAN_FIRST.fullmatch(line)
+        if row:
+            try:
+                day = _reference_day(row["day"], duty_day(posted))
+            except (ValueError, OverflowError):
+                continue
+            status = "out" if row["status"].lower() in {"out", "退名单"} else "work"
+            events.append((row["code"].upper(), day, status))
+    return events
+
+
+def _reference_day(value, posted_day):
+    if len(value.split("/")) == 3 and len(value.split("/")[-1]) == 2:
+        value = value[:-2] + "20" + value[-2:]
+    day = _ovn_query_day(value, posted_day)
+    if len(value.split("/")) == 2 and (day-posted_day).days > 330:
+        day = day.replace(year=day.year-1)
+    return day
+
+
 def _dated_reference_rows(text, posted):
     # Only date-specific declarations from the owner's selected prebooking group.
     if (not text or re.search(r"[?？]|有没有|有沒有|待确认|待確認|取消|\b(?:ada|can|available|ask|wait|pending|cancel\w*|cc)\b", text, _FLAGS)):
         return []
-    stamp = re.search(rf"(?<![\d/])({_OVN_DATE})(?![\d/])", text, _FLAGS)
+    if not re.search(r"\d/\d", text) and re.search(r"\b(?:tmr|tomorrow)\b", text, _FLAGS):
+        text = re.sub(r"\b(?:tmr|tomorrow)\b", (duty_day(posted)+timedelta(days=1)).strftime("%d/%m/%Y"), text, flags=_FLAGS)
+    stamp = re.search(r"(?<![\d/])(\d{1,2}/\d{1,2}(?:/(?:\d{4}|\d{2}))?)(?![\d/])", text, _FLAGS)
     if not stamp:
         return []
     try:
-        day = _ovn_query_day(stamp[1], duty_day(posted))
-        if len(stamp[1].split("/")) == 2 and (day - duty_day(posted)).days > 330:
-            day = day.replace(year=day.year-1)
+        day = _reference_day(stamp[1], duty_day(posted))
     except (ValueError, OverflowError):
         return []
     weekday = re.match(r"\s*\(([a-z]+)\)", text[stamp.end():], _FLAGS)
@@ -5450,14 +5511,15 @@ def _dated_reference_rows(text, posted):
     # Codes occupy the leading booking field or start an individual package line.
     body = (text[:stamp.start()] + " " + text[stamp.end():]).strip()
     body = re.sub(r"^\([a-z]+\)\s*", "", body, flags=_FLAGS)
+    body = re.sub(r"^(?:明天|明日|tmr|tomorrow)\s*", "", body, flags=_FLAGS)
     heading = re.match(r"(?:book\s+)?((?:\d{3}|MM)(?:[ +,&]+(?:\d{3}|MM))*)(?=\s|$)", body, _FLAGS)
     codes = re.findall(r"\d{3}|MM", heading[1], _FLAGS) if heading else []
     codes.extend(re.findall(r"^\s*(\d{3}|MM)\s+(?=(?:6|8|10|12)\s*(?:h|小))", body, _FLAGS | re.M))
-    term = re.search(r"(?<!\d)(6|8|10|12)\s*(?:hours?|hrs?|h|小时|小時)(?![A-Za-z])", body, _FLAGS)
+    term = re.search(r"(?<!\d)(6|8|10|12|24)\s*(?:hours?|hrs?|h|jam|小时|小時)(?![A-Za-z])", body, _FLAGS)
     if not codes or not (term or re.search(r"\b(?:ovn|overnight)\b|过夜|過夜", body, _FLAGS)):
         return []
     clocks = list(re.finditer(rf"(?<![0-9]){_COMPACT_TIME}(?![A-Za-z0-9])", body, _FLAGS))
-    if len(clocks) > 1:
+    if len({m["clock"].lower() for m in clocks}) > 1:
         return []
     starts = None
     if clocks:
@@ -5468,6 +5530,9 @@ def _dated_reference_rows(text, posted):
         if start.hour < 3:
             start += timedelta(days=1)
         starts = _timestamp(start)
+    if (clocks and term and not re.search(r"\b(?:ovn|overnight)\b|过夜|過夜", body, _FLAGS)
+            and not _crosses_duty_close(start, int(term[1])) and int(term[1]) < 8):
+        return []
     return [(code.upper(), day, starts, int(term[1])*60 if term else None) for code in set(codes)]
 
 
@@ -5487,6 +5552,7 @@ HELP = (
     "发 /times 9.30pm 查本营业日指定时间起一小时的空档，查两小时可发 /times 9.30pm 2h。\n"
     "发 /list 222 查看编号 222 本营业日的空档和预约时间。\n"
     "发「251 4/1 ovn ada sis?」或 /ovn 251 4/1 查指定营业日的过夜预约和空档。日期为日/月。\n"
+    "发 /Ovndates 4/1 查询该晚可接 OVN 的编号、预订及退名单冲突。\n"
     "发 /ovn 查上午 11 点至凌晨 3 点前可以开单、连续有空 8 小时的当班编号。\n"
     "授权账号也可以私聊发 /now 查当前空档，发 /ovn 查过夜空档，发 /ovnbook 查看本营业日已订过夜单，点「复制表格」复制。\n"
     "在工作编号群直接回复原预约「取消」或「cc」，即可释放该编号的时段。\n"
@@ -5786,10 +5852,12 @@ class BookingBot:
         if command in {"/start", "/id"} and private:
             self.reply(message, f"你的 Telegram 用户 ID 是 {sender}。" + ("\n" + HELP if owner else ""))
             return
-        if command in {"/now", "/ovn", "/times", "/list"}:
+        if command in {"/now", "/ovn", "/ovndates", "/times", "/list"}:
             if self.owner and (group(message) or can_view_overnight_orders(message, self.owner, self.report_user_id)):
                 if command == "/now":
                     self.show_now(message, " ".join(args))
+                elif command == "/ovndates":
+                    self.show_overnight_dates(message, args)
                 elif command == "/list":
                     self.show_worker_schedule(message, args)
                 elif command == "/times":
@@ -6134,6 +6202,62 @@ class BookingBot:
                 log.warning("过夜订单表发送未确认。")
                 return
 
+    def show_overnight_dates(self, message, args):
+        now = self.now().astimezone(MYT)
+        today = duty_day(now)
+        try:
+            if len(args) != 1 or not re.fullmatch(_OVN_DATE, args[0]):
+                raise ValueError
+            day = _reference_day(args[0], today)
+            if not 2 <= day.year <= 9998:
+                raise ValueError
+        except (ValueError, OverflowError):
+            self.reply(message, "请发 /Ovndates 4/1（日/月），也可以写完整年份。")
+            return
+        probe = now if day == today else datetime.combine(day, time(11), MYT)
+        with self.db.read_snapshot():
+            base = self.db._db.execute("SELECT max(day) FROM duty_days WHERE day<=?", (day.isoformat(),)).fetchone()[0]
+            basis = date.fromisoformat(base) if base else None
+            if basis != day and day < today:
+                basis = None
+            rows = self.db.overnight_starts(probe, roster_day=basis, references=True) if basis else None
+            planned = self.db.overnight_roster_status(day)
+            tomorrow = self.db.overnight_roster_status(day+timedelta(days=1))
+            booked = {r[0] for r in self.db._db.execute("""SELECT DISTINCT code FROM ovn_reference_slots
+                JOIN ovn_reference_groups USING(chat) WHERE day=?""", (day.isoformat(),))}
+            begin = datetime.combine(day, time(3), MYT)
+            booked.update(r[0] for r in self.db._db.execute(f"""SELECT DISTINCT b.code FROM bookings b
+                WHERE b.state IN {OCCUPIED} AND {IS_OVERNIGHT_BOOKING} AND b.starts>=? AND b.starts<?""",
+                (_timestamp(begin), _timestamp(begin+timedelta(days=1)))))
+            roster = set(self.db.read_duty(day) or [])
+            recent_work = set()
+            if basis and basis != day:
+                recent_work = {row[0] for row in self.db._db.execute("""SELECT DISTINCT e.code
+                    FROM ovn_roster_events e JOIN ovn_reference_groups USING(chat)
+                    WHERE e.day>? AND e.day<=? AND e.status='work'""", (basis.isoformat(), day.isoformat()))
+                    if planned.get(row[0]) == "work"} - set(self.db.read_duty(basis) or []) - booked
+            mirror = set(self.db.mirror_waiting_codes(now)) if day == today else set()
+            out = {c for c, v in planned.items() if v == "out"}
+            next_out = {c for c,v in tomorrow.items() if v == "out"} - out
+            candidates = [c for c,_,_ in rows or [] if c not in booked|out|mirror]
+            ready = [c for c in candidates if c not in next_out]
+            conflicts = booked & out
+            if basis == day:
+                conflicts |= booked - roster
+            waiting = booked & next_out | set(candidates) & next_out
+        lines = [f"{day:%d/%m/%Y} · OVN"]
+        if basis and basis != day:
+            lines.append(f"当天 Working List 未出，按 {basis:%d/%m} 名单及预订群变动预估。")
+        if rows is None:
+            lines.append("OVN 名单资料待确认。")
+        else:
+            lines.append(("预计可接" if basis != day else "可接") + "：" + (" / ".join(ready) or "暂无"))
+        for label, codes in (("已报 Work，OVN 资格待确认", recent_work), ("已有过夜记录", booked), ("跨到 OUT 当天，待确认", waiting),
+                             ("预约与排班冲突，待处理", conflicts), ("已 OUT", out)):
+            if codes:
+                lines.append(label + "：" + " / ".join(sorted(codes)))
+        self.reply(message, "\n".join(lines))
+
     def show_dated_overnight(self, message, inquiry):
         now = self.now().astimezone(MYT)
         today = duty_day(now)
@@ -6153,6 +6277,8 @@ class BookingBot:
         with self.db.read_snapshot():
             slots = self.db.overnight_slots_for_code(code, day)
             references = self.db.overnight_reference_slots(code, day)
+            out = self.db.overnight_roster_status(day).get(code) == "out"
+            next_out = not out and self.db.overnight_roster_status(day+timedelta(days=1)).get(code) == "out"
             if slots or references:
                 lines = []
                 for starts, ends, state in slots:
@@ -6177,7 +6303,7 @@ class BookingBot:
                     lines.append("预订群有 OVN 记录 · " + " · ".join(details))
             else:
                 lines = ["暂无已登记的过夜单。"]
-                if day >= today:
+                if day >= today and not (out or next_out):
                     roster = self.db.read_duty(day)
                     if roster is None:
                         lines.append("当天 Working List 尚未录入，能否接 OVN 待确认。")
@@ -6197,6 +6323,10 @@ class BookingBot:
                                 clock = datetime.fromtimestamp(earliest,MYT)
                                 begin = ("次日 " if clock.date() > day else "") + _slot_time(clock, day)
                                 lines.append(f"按当前排班可接 8 小时 OVN，最早 {begin} 开始。")
+            if out:
+                lines.append("已 OUT；预约与排班冲突，待处理。" if slots or references else "已 OUT。")
+            elif next_out:
+                lines.append("跨到 OUT 当天，待确认。")
         self.reply(message, "\n".join([heading,*lines]))
 
     def show_overnight(self, message):
@@ -7497,7 +7627,7 @@ def install(bot, owner_id=None):
                 return can_view_overnight_orders(data, owner, report_user_id) and _direct_worker_author(data)
             if cmd == "/ovnbook":
                 return can_view_overnight_orders(data, owner, report_user_id)
-            if cmd in {"/now", "/ovn", "/times", "/list"}:
+            if cmd in {"/now", "/ovn", "/ovndates", "/times", "/list"}:
                 return is_group or can_view_overnight_orders(data, owner, report_user_id)
             if cmd == "/agenda":
                 return source or (private and is_owner)
@@ -7607,7 +7737,7 @@ def install(bot, owner_id=None):
                         db.release_no_shows(datetime.fromtimestamp(data["date"], MYT))
                     read_cmd = (data.get("text") or "").lower().split("@", 1)[0].split()
                     query_clock = None
-                    if read_cmd and read_cmd[0] in ("/now", "/ovn", "/times", "/ovnbook", "/list", "/review", "/cctest"):
+                    if read_cmd and read_cmd[0] in ("/now", "/ovn", "/ovndates", "/times", "/ovnbook", "/list", "/review", "/cctest"):
                         posted = datetime.fromtimestamp(data["date"], MYT)
                         query_clock = lambda when=posted: when
                     handler = BookingBot(db, prepared, owner, username, clock=query_clock, report_user_id=report_user_id)
