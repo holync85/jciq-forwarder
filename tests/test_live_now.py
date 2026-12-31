@@ -75,7 +75,7 @@ class LiveNowTest(unittest.TestCase):
         self.post('275', 20, '1/250', at(13, 4, 37), sender=fixture.WORKER)
         self.assertTrue(self.db.availability_changed.is_set())
         changed = self.edits(at(13, 4, 40))
-        self.assertEqual([mid for mid, _ in changed], [102, 103])
+        self.assertCountEqual([mid for mid, _ in changed], [102, 103, 104])
         for _, text in changed:
             self.assertIn('275👉2:04pm', text)
             self.assertNotIn('核对', text)
@@ -84,10 +84,45 @@ class LiveNowTest(unittest.TestCase):
         reopened = booking.Ledger(os.environ['BOOKING_DB'])
         self.addCleanup(reopened.close)
         self.boards = booking._LiveAvailabilityBoards(reopened, self.bot.tg, 81, 'testbot')
-        for _, text in self.edits(at(13, 20, 45)):
-            self.assertIn('/275/', text)
-        self.assertEqual(self.wire.call_count, 2)
+        actual = dict(self.edits(at(13, 20, 45)))
+        for mid in (102, 103):
+            self.assertIn('/275/', actual[mid])
+        self.assertIn('Times 1pm', actual[104])
+        self.assertNotIn('275👉2:04pm', actual[104])
+        self.assertEqual(self.wire.call_count, 3)
         self.assertFalse(self.db.open_order_reviews(fixture.fixture.DAY))
+
+    def test_latest_times_and_list_keep_parameters_through_restart(self):
+        booking.datetime.now.return_value = at(13)
+        self.query('/times 6pm', 1, 101)
+        self.query('/times 8.45 pm 2h', 2, 102)
+        self.query('/list 263', 3, 103)
+        self.query('/list 275', 4, 104)
+        self.query('/list UNKNOWN', 5, 105)
+        self.query('/times 4am', 6, 106)
+        self.post('275', 20, '275 9.30pm 250', at(14))
+        reopened = booking.Ledger(os.environ['BOOKING_DB'])
+        self.addCleanup(reopened.close)
+        self.boards = booking._LiveAvailabilityBoards(reopened, self.bot.tg, 81, 'testbot')
+        changed = dict(self.edits(at(14)))
+        self.assertEqual(set(changed), {102, 104})
+        self.assertIn('Times 8.45pm · 2h', changed[102])
+        self.assertIn('275👉', changed[102])
+        self.assertIn('275', changed[104].splitlines()[0])
+        self.assertIn('9.30pm-10.30pm  booking', changed[104])
+        self.assertEqual(self.edits(at(14)), [])
+        order, = self.db.upcoming('275', at(14))
+        self.db.cancel(order.id)
+        changed = dict(self.edits(at(14)))
+        self.assertIn('/275/', changed[102])
+        self.assertNotIn('booking', changed[104])
+
+    def test_after_midnight_times_preserves_default_vs_explicit_duration(self):
+        self.query('/times 2.45am', 1, 101)
+        self.query('/times 2.45am 1h', 2, 102, topic=4)
+        rows = self.db._db.execute("SELECT duration FROM live_availability WHERE kind='times' ORDER BY topic")
+        self.assertEqual([row[0] for row in rows], ['02:45', '02:45 60min'])
+        self.assertEqual(self.edits(at(25)), [])
 
     def test_checkout_respects_next_booking_and_each_query_duration(self):
         self.query('/now', 10, 101)

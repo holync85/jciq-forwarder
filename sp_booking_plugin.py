@@ -5497,6 +5497,12 @@ class BookingBot:
             self.reply(message, "请输入工作编号，例如 /list 222。")
             return
         code = args[0].upper()
+        if self.db.get_route(code) is None:
+            self.reply(message, f"未找到工作编号 {code}。")
+            return
+        self.show_board(message, "list", code)
+
+    def render_worker_schedule(self, message, code):
         posted = datetime.fromtimestamp(message["date"], MYT) if "date" in message else self.now()
         now = posted.astimezone(MYT).replace(second=0, microsecond=0)
         cutoff = _timestamp(now)
@@ -5572,7 +5578,7 @@ class BookingBot:
             for page in self.board_pages(message, kind, duration, minutes):
                 self.reply(message, _stamp_board(page,self.now()))
 
-    def board_pages(self, message, kind, duration, minutes):
+    def board_pages(self, message, kind, duration, minutes=None):
         if kind == "ovnbook":
             if not can_view_overnight_orders(message, self.owner, self.report_user_id):
                 return []
@@ -5583,8 +5589,12 @@ class BookingBot:
                               report_user_id=self.report_user_id)
         if kind == "ovn":
             renderer.render_overnight(message)
+        elif kind == "list":
+            renderer.render_worker_schedule(message, duration)
+        elif kind == "times":
+            renderer.render_times(message, duration)
         else:
-            renderer.render_now(message, duration, minutes)
+            renderer.render_now(message, duration, minutes if minutes is not None else query_minutes(duration))
         return [text for _, text, _ in output.replies]
 
     def render_now(self, message, duration, minutes):
@@ -5613,8 +5623,18 @@ class BookingBot:
         if 3 <= start.hour < 11:
             self.reply(message, "可查询的开始时间是上午 11:00 至凌晨 03:00 前。")
             return
+        query = start.strftime("%H:%M")
+        if duration:
+            query += f" {minutes}min"
+        self.show_board(message, "times", query)
+
+    def render_times(self, message, query):
+        clock, _, duration = query.partition(" ")
+        queried = self.now().astimezone(MYT)
+        start = _hotel_clock(clock, duty_day(queried))
         if start.hour < 3:
             start += timedelta(days=1)
+        minutes = query_minutes(duration)
         minute = f".{start.minute:02d}" if start.minute else ""
         heading = f"Times {start.hour % 12 or 12}{minute}{'am' if start.hour < 12 else 'pm'}"
         if minutes != 60:
@@ -6684,8 +6704,8 @@ class _LiveAvailabilityBoards:
             after[index] = delivered
         else:
             after.append(delivered)
-        old_states = {} if key[2] == "ovnbook" else _board_states(pages)
-        new_states = {} if key[2] == "ovnbook" else _board_states(after)
+        old_states = _board_states(pages) if key[2] in ("now", "ovn") else {}
+        new_states = _board_states(after) if key[2] in ("now", "ovn") else {}
         with self.db._write() as db:
             db.execute("""UPDATE availability_board_history SET status='confirmed',mid=?,confirmed_at=?,after_pages=?
                           WHERE id=?""",(mid,_timestamp(datetime.now(MYT)),json.dumps(after,ensure_ascii=False),event))
@@ -6814,7 +6834,7 @@ class _LiveAvailabilityBoards:
                             continue
                     bot = BookingBot(self.db, self.client, self.owner, self.username, clock=lambda: now,
                                      report_user_id=self.report_user_id)
-                    rendered[cache_key] = bot.board_pages(message, kind, duration, query_minutes(duration))
+                    rendered[cache_key] = bot.board_pages(message, kind, duration)
                 try:
                     self._sync(key, board["command_mid"], duration, json.loads(board["pages"]),
                                rendered[cache_key], private)
