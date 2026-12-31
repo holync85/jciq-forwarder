@@ -18,6 +18,36 @@ class JointOutcallTest(unittest.TestCase):
         self.bot.observe_work_order(message)
         return message
 
+    def test_immediate_dispatch_blocks_before_checkin_and_keeps_actual_start(self):
+        room = mirror.ROOMS['283']
+        text = '283 now send rnf 12hour4s\n\n840+80=920'
+        order = self.message(room, 30, text, at(24, 12))
+        self.message(room, 31, '283\n12.35am\n3636 honda City grey', at(24, 30), reply=order)
+        self.message(room, 32, 'in bro?', at(24, 58))
+        self.message(room, 33, '没人来', at(24, 59))
+        self.bot.observe_work_order(order)
+        self.assertFalse(self.db.upcoming('283', at(24)))
+        pending, = self.db.overnight_orders(mirror.fixture.DAY)
+        self.assertEqual((pending.status, pending.base, pending.supplement), ('外出待签到', 840, 80))
+        self.assertNotIn('283', [row[0] for row in self.db.overnight_codes(at(25, 2))])
+        self.assertIn('待 In 确认开始时间', next(booking.overnight_report_pages(mirror.fixture.DAY, [pending])))
+        self.message(room, 34, 'In3/840', at(25, 9))
+        actual, = self.db.overnight_orders(mirror.fixture.DAY)
+        self.assertEqual((actual.start, actual.end, actual.total, actual.status),
+                         (int(at(25, 9).timestamp()), int(at(37, 9).timestamp()), 920, ''))
+
+    def test_only_matching_room_and_valid_dispatch_can_block(self):
+        room = mirror.ROOMS['283']
+        for mid, text in enumerate(('283 now send rnf 12hour4s 840+80=900',
+                                    '283 now send rnf 12hour4s 840+80=920?',
+                                    '263 now send rnf 12hour4s 840+80=920'), 20):
+            self.message(room, mid, text, at(24, 12))
+        self.assertEqual(self.db.overnight_orders(mirror.fixture.DAY), [])
+        order = self.message(room, 30, '283 now send rnf 12hour4s 840+80=920', at(24, 12))
+        self.message(room, 31, 'CC', at(24, 18), reply=order)
+        self.bot.observe_work_order(order)
+        self.assertEqual(self.db.overnight_orders(mirror.fixture.DAY), [])
+
     def test_source_after_work_and_duration_as_a_reply(self):
         self.db.add_source(self.sp)
         work = self.message(mirror.ROOMS['299'],7,self.text+'\nRnF A5-2',at(14))
@@ -172,3 +202,4 @@ class JointOutcallTest(unittest.TestCase):
         for body in ('RM250 7pm 283', '263 yesterday 7pm RM250','263 RM250 7pm or 8pm',
                      '263 RM250 7pm 8h','263 7pm RM250 CC','263 7pm RM250?'):
             self.assertIsNone(booking._room_booking_fields(body,'263'))
+
