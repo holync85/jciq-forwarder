@@ -599,6 +599,26 @@ _LONG_DISPATCH = re.compile(
     rf"[ ]*=[ ]*(?:blc|balance)[ ]*{_DISPATCH_AMOUNT})?", _FLAGS)
 
 
+_NOW_SEND_PACKAGE = re.compile(
+    r"(?P<code>[0-9]{2,4}|MM)\s+(?:now send|send now)\s+"
+    r"(?P<venue>[^\n?？=@+]{1,90}?)\s+(?P<hours>6|8|12)\s*(?:hours?|hrs?|h)\s*"
+    r"(?P<sessions>[1-9]\d?)\s*s\s+(?:rm\s*)?(?P<base>[1-9]\d{0,6})\s*\+\s*"
+    r"(?:rm\s*)?(?P<fee>\d{1,7})\s*=\s*(?:rm\s*)?(?P<total>\d{1,7})", _FLAGS)
+
+
+def _immediate_package(text):
+    if len(text) > 300 or _NONBOOKING.search(text):
+        return None
+    match = _NOW_SEND_PACKAGE.fullmatch(text.strip())
+    if not match or not any(c.isalpha() for c in match["venue"]):
+        return None
+    if re.search(r"\b(?:cc|hold|tomorrow|tbc|test)\b|明天|取消|待定", match["venue"], _FLAGS):
+        return None
+    if int(match["base"]) + int(match["fee"]) != int(match["total"]):
+        return None
+    return match
+
+
 def _long_dispatch(text):
     """An immediate departure with a destination, worker code, and verifiable whole-ringgit prices."""
     if len(text) > 600 or _NONBOOKING.search(text):
@@ -2376,6 +2396,8 @@ class Ledger:
                 db.execute("ALTER TABLE room_requests ADD COLUMN minutes INTEGER")
             if "worker_user" not in columns:
                 db.execute("ALTER TABLE room_requests ADD COLUMN worker_user INTEGER")
+            if "service" not in {row["name"] for row in db.execute("PRAGMA table_info(work_outcalls)")}:
+                db.execute("ALTER TABLE work_outcalls ADD COLUMN service TEXT")
             columns = {row["name"] for row in db.execute("PRAGMA table_info(work_order_reviews)")}
             if "reason" not in columns:
                 db.execute("ALTER TABLE work_order_reviews ADD COLUMN reason TEXT NOT NULL DEFAULT 'wrong_room'")
@@ -3448,7 +3470,7 @@ class Ledger:
                            (inserted.lastrowid, duty_day(start).isoformat(), origin))
             return Result("new", self.get(inserted.lastrowid))
 
-    def queue_outcall(self, chat, mid, topic, posted, code, minutes, base, fee, *, send_now=False):
+    def queue_outcall(self, chat, mid, topic, posted, code, minutes, base, fee, *, send_now=False, service=None):
         day = duty_day(datetime.fromtimestamp(posted, MYT))
         close = _timestamp(datetime.combine(day + timedelta(days=1), time(3), MYT))
         departed = posted // 60 * 60 if send_now else None
@@ -3463,9 +3485,9 @@ class Ledger:
                 return False
             inserted = db.execute(
                 """INSERT OR IGNORE INTO work_outcalls
-                   (chat,original,topic,posted,closing,code,minutes,base,fee,departed,departure_mid)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
-                (chat,mid,topic,posted,close,_code(code),minutes,base,fee,departed,mid if send_now else None))
+                   (chat,original,topic,posted,closing,code,minutes,base,fee,departed,departure_mid,service)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (chat,mid,topic,posted,close,_code(code),minutes,base,fee,departed,mid if send_now else None,service))
             if inserted.rowcount:
                 db.execute("INSERT INTO work_outcall_events VALUES(?,?,?)", (chat,mid,mid))
             elif send_now:
@@ -3562,6 +3584,15 @@ class Ledger:
                 (chat,original,code,start,end,str(total),chat,mid))
             bid = inserted.lastrowid
         db.execute("UPDATE work_outcalls SET booking_id=? WHERE chat=? AND original=?", (bid,chat,original))
+        if order["service"] and _crosses_duty_close(datetime.fromtimestamp(order["posted"], MYT), order["minutes"] // 60):
+            key = f"work:{chat}:{original}"
+            work = WorkOvernight(code, "未注明", datetime.fromtimestamp(start, MYT), order["minutes"],
+                                 order["service"], order["base"], order["fee"])
+            day = duty_day(datetime.fromtimestamp(order["posted"], MYT)).isoformat()
+            db.execute("INSERT INTO ovn_orders VALUES(?,?,?,?,?,?,?,?)",
+                       (key, day, work.agent, "worker group", work.service, work.base, work.supplement, total))
+            db.execute("INSERT INTO ovn_order_members VALUES(?,?)", (bid, key))
+            self._remember_work_original(db, key, work)
         db.execute("""INSERT INTO work_ovn_receipts(chat,message_id,booking_id)
                       SELECT chat,mid,? FROM work_outcall_events WHERE chat=? AND original=?
                       ON CONFLICT(chat,message_id) DO NOTHING""",
@@ -4683,6 +4714,13 @@ class Ledger:
                           b.id, b.code, b.starts, b.ends, b.state
                    FROM pending_ovn_pair_members p JOIN bookings b ON b.id=p.booking_id
                    WHERE p.duty_day=:day
+                   UNION ALL
+                   SELECT 3, printf('dispatch:%d:%d',o.chat,o.original), '未注明', '', o.service,
+                          o.base,o.fee,o.base+o.fee,o.original,o.code,o.departed,o.closing,'sent'
+                   FROM work_outcalls o
+                   WHERE o.service IS NOT NULL AND o.booking_id IS NULL AND o.cancelled=0
+                     AND date(o.posted,'unixepoch','+5 hours')=:day
+                     AND o.departed+o.minutes*60>CAST(strftime('%s',:day||'T03:00:00+08:00','+1 day') AS INTEGER)
                    )
                    SELECT m.*, r.flags, s.title AS matched_title FROM members m
                    LEFT JOIN matched s ON s.order_key=m.key
@@ -4697,6 +4735,8 @@ class Ledger:
                 continue
             first = active[0]
             notes = []
+            if first["kind"] == 3:
+                notes.append("外出待签到")
             if len(active) != len(group_rows):
                 notes.append("部分取消")
             if any(r["state"] != "sent" for r in active):
@@ -5701,7 +5741,7 @@ def _report_rows(day, orders):
         service = order.service + (f"（{order.status}）" if order.status else "")
         source = " ".join((order.agent or order.origin or "未注明").split())
         service = " ".join(service.split())
-        slot = _slot_range(start, end, day)
+        slot = "待 In 确认开始时间" if order.status == "外出待签到" else _slot_range(start, end, day)
         if order.total is None:
             price = amount = "金额待补"
         else:
@@ -6577,6 +6617,15 @@ class BookingBot:
             self.reply(message, f"已取消 {booking.code} 的预约 #{booking.id}，已释放 {interval(booking)}。{note}")
 
     def observe_outcall(self, message, text, *, edited=False):
+        dispatch_text = text or (message.get("caption") or "").strip()
+        package = _immediate_package(dispatch_text)
+        if package and not edited and not message.get("edit_date") and _direct_worker_author(message):
+            hours = int(package["hours"])
+            service = f"Outcall {hours}H{package['sessions']}S；{package['venue'].strip()}"
+            return self.db.queue_outcall(message["chat"]["id"], message["message_id"],
+                                         source_topic(message) or 0, message["date"], package["code"],
+                                         hours * 60, int(package["base"]), int(package["fee"]),
+                                         send_now=True, service=service)
         if text.lower().startswith("send now") and _direct_worker_author(message):
             dispatch = _long_dispatch(text)
             if dispatch:
@@ -7854,3 +7903,4 @@ def install(bot, owner_id=None):
         print(f"纯数字签到：已匹配 {bound}/{len(db.numeric_checkin_scopes)} 条私有绑定", flush=True)
     print("预约模块已启用 /now", flush=True)
     return db
+
