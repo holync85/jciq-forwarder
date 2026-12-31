@@ -157,7 +157,8 @@ _SHIFT_CLOCK = rf"(?P<clock>{_AM_PM_CLOCK}|\d{{1,2}}[.:]\d{{2}}|{_ZH_CLOCK})"
 _SHIFT_EN_END = r"(?: today)?(?: mai ka[?？]?| (?:na )?kh?a)?"
 _RESUME_EN = re.compile(
     rf"(?:today[, ]+)?(?:(?:i (?:can |will )?|can )?(?:start work(?:ing)?|resume work)(?: again)?|"
-    rf"(?:i(?:['’]m| am) )?(?:available|ready|back)|(?:my )?(?:work )?start time (?:is|changed to))"
+    rf"(?:i(?:['’]m| am) )?(?:available|ready|back)|(?:my )?(?:work )?start time (?:is|changed to)|"
+    rf"i(?: will|['’]ll)? (?:come in to work|start my shift|arrive at work))"
     rf" (?:at |from )?{_SHIFT_CLOCK}{_SHIFT_EN_END}", _FLAGS)
 _RESUME_EN_AFTER = re.compile(
     rf"(?:today[, ]+)?{_SHIFT_CLOCK} (?:start work(?:ing)?|resume work){_SHIFT_EN_END}", _FLAGS)
@@ -191,6 +192,88 @@ def _answers_shift_question(message, original, text):
             and duty_day(datetime.fromtimestamp(posted, MYT)) == duty_day(datetime.fromtimestamp(message["date"], MYT))
             and _direct_worker_author(original)
             and bool(_SHIFT_QUESTION.fullmatch((original.get("text") or "").strip())))
+
+
+# A clock in a room is only an answer when the conversation establishes its purpose.
+_CONTEXT_TIME = re.compile(r"(?<![0-9])(?P<h>2[0-3]|1[0-9]|0?[0-9])(?:[.:](?P<m>[0-5][0-9]))?\s*(?P<p>am|pm)?(?![0-9])", re.I)
+_CONTEXT_QUESTION = re.compile(r"(?:start work time|work start time|what time (?:start work|you start)|"
+    r"几点上班|幾點上班|几点开工|幾點開工|pukul berapa (?:mula|masuk) kerja|"
+    r"(?:mula|masuk) kerja pukul berapa|mấy giờ (?:đi|bắt đầu) làm)\s*[?？]?", re.I)
+_CONTEXT_YES = re.compile(r"(?:yes|yeah|correct|ok(?:ay)?(?: ka)?|是的?|对的?|對|没错|是|ya|betul|ใช่(?:ค่ะ|คะ)?|ค่ะ|đúng(?: rồi)?)\s*[.!。！]?", re.I)
+_CONTEXT_NO = re.compile(r"(?:no(?: ka)?|不是|不对|不對|ไม่ใช่(?:ค่ะ)?|bukan|tidak|không)\s*[.!。！]?", re.I)
+_SHIFT_TRANSLATION_HINT = re.compile(r"trễ|bận|đến muộn|quay lại|retard|reviens|empiezo|vuelvo|sampai|balik|"
+                                    r"มาช้า|มาสาย|กลับมา|赶不及|趕不及|晚点到|晚點到|晚一点到|晚一點到", re.I)
+_SHIFT_INTENT = re.compile(r"开工|開工|上班|才[来來到]|เริ่มงาน|เข้างาน|มาทำงาน|mula kerja|masuk kerja|"
+                           r"bắt đầu làm|đi làm|\b(?:my shift|start work|come in|clock in)\b", re.I)
+_NON_SHIFT_TIME = re.compile(r"[?？/@=#\n]|\b(?:customer|booking|cash|rm|shot|mirror|cancel|if|maybe|not|tomorrow)\b|"
+                             r"客[人户戶]|预[约訂]|預約|如果|可能|不是|明天|她|他|你|ลูกค้า|พรุ่งนี้|pelanggan|esok", re.I)
+
+
+def _shift_question(message):
+    text = (message.get("text") or "").strip()
+    targets = []
+    # Telegram offsets are UTF-16. Remove only actual leading addressees.
+    for entity in message.get("entities") or ():
+        if entity.get("type") not in ("mention","text_mention") or entity.get("offset") != 0:
+            continue
+        targets.append((entity.get("user") or {}).get("id") or 0)
+        text = text.encode("utf-16-le")[2*entity["length"]:].decode("utf-16-le").lstrip(" ,，:：")
+        break
+    return bool(_SHIFT_QUESTION.fullmatch(text) or _CONTEXT_QUESTION.fullmatch(text)), next(iter(targets),0)
+
+
+def _answer_clock(text, day):
+    value = unicodedata.normalize("NFKC",text).strip().casefold()
+    value = "".join(str(unicodedata.decimal(ch)) if ch.isdecimal() else ch for ch in value)
+    if len(value)>80 or _NON_SHIFT_TIME.search(value):
+        return None
+    # Keep meridiem ambiguous until the worker confirms it or has confirmed this convention.
+    value = re.sub(r"([一二两兩三四五六七八九十]{1,3})(?=[点點])",
+                   lambda m: str(int(_meal_number(m[1]))) if _meal_number(m[1]) else m[1], value)
+    matches = list(_CONTEXT_TIME.finditer(value))
+    if len(matches)!=1:
+        return None
+    found, = matches
+    h, minute, period = int(found["h"]), int(found["m"] or 0), found["p"]
+    if period and not 1 <= h <= 12:
+        return None
+    template = " ".join((value[:found.start()]+"{clock}"+value[found.end():]).split())
+    bare = re.fullmatch(r"(?:at |pukul |jam |ตอน|เวลา)?\{clock\}(?:\s*(?:点|點|โมง|ค่ะ|คะ|นะคะ|นะ|ka|na|lah|ya))?[.!。！]?",template)
+    choices = [h%12+12*(period=="pm")] if period else ([h%12,h%12+12] if 1<=h<=12 else [h])
+    options = [datetime.combine(day+timedelta(days=v<=3),time(v,minute),MYT) for v in choices
+               if v>=11 or v<3 or (v==3 and not minute)]
+    if not options:
+        return None
+    native_period = re.search(_ZH_CLOCK, value)
+    if native_period:
+        resolved = _resume_clock(native_period[0], day)
+        if resolved not in options:
+            return None
+        return template, bool(bare), h, [resolved], False
+    options.sort(key=lambda t:t.timestamp())
+    # Unqualified clock answers are never assigned a different meridiem silently.
+    ambiguous = len(options)>1 or (not period and found["m"] is None and 1<=h<=12)
+    return template, bool(bare), h, options, ambiguous
+
+
+def _confirm_shift_text(message, proposed):
+    text = message.get("text","")
+    lang = (message.get("from",{}).get("language_code") or "").lower().split("-")[0]
+    if re.search(r"[\u0e00-\u0e7f]",text): lang="th"
+    elif re.search(r"[\u3400-\u9fff]",text): lang="zh"
+    elif re.search(r"\b(?:saya|masuk|pukul|kerja)\b",text,re.I): lang="ms"
+    elif lang not in ("th","zh","vi","ms","id","en") and "🇹🇭" in message.get("chat",{}).get("title",""): lang="th"
+    prompts = {"th":"หมายถึงเริ่มงาน {t} ใช่ไหมคะ? ถ้าไม่ใช่ บอกเวลาเริ่มงานพร้อม AM/PM ได้เลย",
+               "zh":"你是说 {t} 开工吗？如果时间不同，请回复开工时间并注明 AM/PM。",
+               "ms":"Maksud awak mula kerja {t}? Jika lain, balas waktu mula dengan AM/PM.",
+               "id":"Maksudnya mulai kerja {t}? Jika berbeda, balas jam mulai dengan AM/PM.",
+               "vi":"Bạn bắt đầu làm lúc {t} đúng không? Nếu khác, hãy trả lời giờ bắt đầu kèm AM/PM."}
+    if proposed is None:
+        followup = {"th":"เริ่มงานกี่โมงคะ? กรุณาระบุ AM/PM", "zh":"你几点开工？请注明 AM/PM。",
+                    "ms":"Pukul berapa mula kerja? Sila nyatakan AM/PM.", "id":"Jam berapa mulai kerja? Sertakan AM/PM.",
+                    "vi":"Bạn bắt đầu làm lúc mấy giờ? Vui lòng ghi AM/PM."}
+        return followup.get(lang,"What time do you start work? Please include AM/PM.")
+    return prompts.get(lang,"Do you mean you start work at {t}? If different, reply with your start time and AM/PM.").format(t=proposed)
 
 
 def _resume_clock(text, day):
@@ -313,12 +396,12 @@ def parse_work_resume(text, posted):
 # Only direct status statements can start a pause. A reason from a customer,
 # a conditional, or a question is not evidence that the worker is unavailable.
 _DELAY_REASON = re.compile(
-    r"(?:(?:我)?(?:今天|现在|現在)?(?:突然)?(?:生病了?|病了|身体不舒服|身體不舒服|不舒服|肚子痛|发烧了?|發燒了?|要去看医生|要去看醫生|有事(?:情)?|有急事|"
+    r"(?:(?:我)?(?:今天|现在|現在)?(?:突然)?(?:晚(?:一[点點]|[点點])到|生病了?|病了|身体不舒服|身體不舒服|不舒服|肚子痛|发烧了?|發燒了?|要去看医生|要去看醫生|有事(?:情)?|有急事|"
     r"堵车了?|堵車了?|塞车了?|塞車了?|车坏了|車壞了|要迟到|會遲到|会迟到|迟点开工|遲點開工|要晚点开工|要晚點開工|晚点上班|晚點上班|要迟点开工|要遲點開工)"
     r"(?:了)?(?:[，, ]*(?:需要|想|要|得|先)?(?:休息(?:一下)?|晚[点點]开工|晚[点點]開工|推迟开工|推遲開工|迟点上班|遲點上班|晚点上班|晚點上班))?|"
     r"(?:i(?:'m| am| feel) (?:sick|ill|unwell|not feeling well|running late|going to be late|stuck in traffic)|"
     r"i (?:have something to do|have an emergency|have a fever|have a headache|need to rest|will (?:be late|start late))|"
-    r"something (?:has )?come up|something came up|stuck in traffic|running late)"
+    r"something (?:has )?come up|something came up|stuck in traffic|running late|i(?: will|\x27ll) (?:arrive|come in) (?:a (?:little|bit) )?late)"
     r"(?:[, ]+(?:i )?(?:need to |have to |will )?rest)?|"
     r"(?:(?:saya|aku|sy) )?(?:sakit|kurang sihat|ada (?:hal|urusan|kecemasan)|lambat masuk kerja|tersangkut dalam kesesakan)"
     r"(?:[, ]+(?:nak |perlu )?rehat)?|(?:หนู|ฉัน)?(?:ไม่สบาย|ป่วย|ติดธุระ|รถติด|มาทำงานสาย)(?:ค่ะ|คะ)?"
@@ -1718,6 +1801,7 @@ def _load_numeric_checkin_scopes(path):
 class Ledger:
     def __init__(self, path):
         self._lock = threading.RLock()
+        self.shift_translator = None
         self.numeric_checkin_scopes = _load_numeric_checkin_scopes(_CHECKIN_SCOPE_FILE)
         self.availability_changed = threading.Event()
         self._closing = False
@@ -1803,6 +1887,20 @@ class Ledger:
                 sender INTEGER NOT NULL, posted INTEGER NOT NULL, until INTEGER NOT NULL,
                 PRIMARY KEY(chat,topic)
             );
+            CREATE TABLE IF NOT EXISTS shift_translation_jobs (
+                chat INTEGER,mid INTEGER,code TEXT,version INTEGER,payload TEXT,expires INTEGER,
+                retry_at INTEGER DEFAULT 0, PRIMARY KEY(chat,mid));
+            CREATE TABLE IF NOT EXISTS shift_questions (
+                chat INTEGER, topic INTEGER, code TEXT, mid INTEGER, posted INTEGER, asker INTEGER, target INTEGER,
+                mixed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(chat,topic,code));
+            CREATE TABLE IF NOT EXISTS shift_clarifications (
+                chat INTEGER, mid INTEGER, topic INTEGER, code TEXT, sender INTEGER, day TEXT, posted INTEGER,
+                until INTEGER, style TEXT, hour INTEGER, question TEXT, expires INTEGER,
+                prompt INTEGER, retry_at INTEGER DEFAULT 0, done INTEGER DEFAULT 0, PRIMARY KEY(chat,mid));
+            CREATE INDEX IF NOT EXISTS shift_clarification_due ON shift_clarifications(done,prompt,retry_at);
+            CREATE TABLE IF NOT EXISTS shift_clock_habits (
+                chat INTEGER,code TEXT,sender INTEGER,style TEXT,hour INTEGER,period INTEGER,learned INTEGER,
+                PRIMARY KEY(chat,code,sender,style,hour));
             CREATE TABLE IF NOT EXISTS room_delays (
                 chat INTEGER NOT NULL, mid INTEGER NOT NULL, topic INTEGER NOT NULL, sender INTEGER NOT NULL,
                 code TEXT NOT NULL, day TEXT NOT NULL, posted INTEGER NOT NULL, starts INTEGER NOT NULL,
@@ -2631,6 +2729,215 @@ class Ledger:
                                 WHERE a.case_id=work_order_reviews.id AND a.topic IS ?)""",
                        (chat, mid, posted, code, day, topic))
 
+    def shift_dialogue(self, message):
+        """Tie short answers to a room question. Clarifications never occupy a time slot."""
+        text = (message.get("text") or "").strip()
+        if (not text or not message.get("date") or message.get("edit_date")
+                or not group(message) or not _direct_worker_author(message)):
+            return False
+        chat, mid, posted = message["chat"]["id"], message["message_id"], message["date"]
+        topic, sender = source_topic(message) or 0, message["from"]["id"]
+        codes = self.work_codes(chat)
+        if len(codes)!=1 or self.is_roster_feed(chat) or self.is_ovn_source(chat,topic or None):
+            return False
+        code = codes[0]
+        day = duty_day(datetime.fromtimestamp(posted,MYT))
+        key = (chat,topic,code)
+        reply = message.get("reply_to_message") or {}
+        if reply and (reply.get("chat",{}).get("id")!=chat or (source_topic(reply) or 1)!=(topic or 1)):
+            return False
+        ref = reply.get("message_id")
+        is_question,target = _shift_question(message)
+        clock = _answer_clock(text,day)
+        parsed = parse_work_resume(text,posted)
+        with self._write() as db:
+            if is_question:
+                db.execute("""INSERT INTO shift_questions VALUES(?,?,?,?,?,?,?,0)
+                    ON CONFLICT(chat,topic,code) DO UPDATE SET mid=excluded.mid,posted=excluded.posted,
+                    asker=excluded.asker,target=excluded.target,mixed=0 WHERE excluded.mid>shift_questions.mid""",
+                           (*key,mid,posted,sender,target))
+                return False
+
+            pending = db.execute("""SELECT * FROM shift_clarifications WHERE chat=? AND topic=? AND code=?
+                AND sender=? AND done=0 AND day=? AND expires>? AND mid<? ORDER BY mid DESC LIMIT 1""",
+                (*key,sender,day.isoformat(),posted,mid)).fetchone()
+            if pending and pending["prompt"] and (ref==pending["prompt"] or
+                    (not reply and mid==pending["prompt"]+1)):
+                until = pending["until"] if _CONTEXT_YES.fullmatch(text) else None
+                if clock and clock[1] and not clock[4]:
+                    until = int(clock[3][0].timestamp())
+                if until is not None:
+                    # Confirmation is a new report; business time is the explicitly agreed clock.
+                    recorded = self._record_work_resume(db,chat,mid,posted,posted,until)
+                    if recorded and datetime.fromtimestamp(until,MYT).hour%12==pending["hour"]%12:
+                        db.execute("""INSERT INTO shift_clock_habits VALUES(?,?,?,?,?,?,?)
+                            ON CONFLICT(chat,code,sender,style,hour) DO UPDATE SET period=excluded.period,
+                            learned=excluded.learned WHERE excluded.learned>shift_clock_habits.learned""",
+                            (chat,code,sender,pending["style"],pending["hour"],
+                             int(datetime.fromtimestamp(until,MYT).hour>=12),mid))
+                    db.execute("UPDATE shift_clarifications SET done=1 WHERE chat=? AND mid=?", (chat,pending["mid"]))
+                    db.execute("DELETE FROM shift_questions WHERE chat=? AND topic=? AND code=? AND mid<?", (*key,mid))
+                    return True
+                if _CONTEXT_NO.fullmatch(text) and pending["until"] is not None:
+                    db.execute("""UPDATE shift_clarifications SET until=NULL,question=?,prompt=NULL,retry_at=0
+                                  WHERE chat=? AND mid=?""", (_confirm_shift_text(message,None),chat,pending["mid"]))
+                    return True
+
+            question = db.execute("""SELECT * FROM shift_questions WHERE chat=? AND topic=? AND code=?
+                AND mid<? AND posted BETWEEN ? AND ?""", (*key,mid,max(posted-1800,int(datetime.combine(day,time(3),MYT).timestamp())),posted)).fetchone()
+            anchored, addressed = _shift_question(reply) if reply and _direct_worker_author(reply) else (False,0)
+            anchored = (anchored and reply.get("from",{}).get("id")!=sender and addressed in (0,sender)
+                        and 0 < (ref or 0) < mid and 0 <= posted-reply.get("date",0)<=1800
+                        and duty_day(datetime.fromtimestamp(reply["date"],MYT))==day)
+            contextual = bool(anchored or (not reply and question and question["asker"]!=sender
+                                           and question["target"] in (0,sender)))
+            if parsed and not parsed[1]:
+                db.execute("UPDATE shift_clarifications SET done=1 WHERE chat=? AND topic=? AND code=? AND sender=? AND mid<? AND done=0", (*key,sender,mid))
+                if contextual:
+                    db.execute("DELETE FROM shift_questions WHERE chat=? AND topic=? AND code=? AND mid<?", (*key,mid))
+                return False  # Normal report handler owns its original timestamp and edits.
+            # An explicit original question addressed to another person cannot authorize a short reply.
+            if reply and _shift_question(reply)[0] and not anchored and clock and clock[1]:
+                return True
+            if not clock or reply and not anchored:
+                if question and not reply and not question["mixed"]:
+                    db.execute("UPDATE shift_questions SET mixed=1 WHERE chat=? AND topic=? AND code=?",key)
+                return False
+            style,bare,h,options,ambiguous = clock
+            habit = db.execute("""SELECT hour,period FROM shift_clock_habits WHERE chat=? AND code=? AND sender=?
+                    AND style=? AND learned<? ORDER BY (hour=?) DESC,learned DESC LIMIT 1""",
+                    (chat,code,sender,style,mid,h)).fetchone()
+            convention = habit and habit["hour"]==h
+            learned_phrase = bool(habit and not bare)
+            if not contextual and not learned_phrase and not (_SHIFT_INTENT.search(text) and ambiguous):
+                return False
+            # A question addressed to this user or a previously identified room worker
+            # can establish identity; an unaddressed group answer needs confirmation.
+            known = (code,chat,sender) in self.numeric_checkin_scopes or bool(habit) or db.execute(
+                "SELECT 1 FROM ordinary_visits WHERE chat=? AND code=? AND sender=? AND mid<? LIMIT 1",
+                (chat,code,sender,mid)).fetchone()
+            semantically_clear = bare or bool(habit)
+            chosen = next((v for v in options if convention and int(v.hour>=12)==habit["period"]),options[0])
+            clear_context = anchored or (contextual and not question["mixed"] and (known or question["target"]==sender))
+            if (clear_context or (learned_phrase and not question)) and semantically_clear and (not ambiguous or convention):
+                self._record_work_resume(db,chat,mid,posted,posted,int(chosen.timestamp()))
+                db.execute("DELETE FROM shift_questions WHERE chat=? AND topic=? AND code=? AND mid<?", (*key,mid))
+                return True
+            self._queue_shift_confirmation(db,message,code,clock,chosen)
+            return True
+
+    @staticmethod
+    def _queue_shift_confirmation(db,message,code,clock,chosen):
+        chat,mid,posted = message["chat"]["id"],message["message_id"],message["date"]
+        sender,topic = message["from"]["id"],source_topic(message) or 0
+        key = chat,topic,code
+        day = duty_day(datetime.fromtimestamp(posted,MYT))
+        style,_,h,_,_ = clock
+        if db.execute("""SELECT 1 FROM work_resume_updates WHERE chat=? AND code=? AND day=?
+                      AND (message_id>? OR revision>?) LIMIT 1""", (chat,code,day.isoformat(),mid,message.get("edit_date") or posted)).fetchone():
+            return
+        db.execute("UPDATE shift_clarifications SET done=1 WHERE chat=? AND topic=? AND code=? AND sender=? AND mid<? AND done=0", (*key,sender,mid))
+        db.execute("""INSERT OR IGNORE INTO shift_clarifications
+            (chat,mid,topic,code,sender,day,posted,until,style,hour,question,expires)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (chat,mid,topic,code,sender,day.isoformat(),posted,int(chosen.timestamp()),style,h,
+             _confirm_shift_text(message,_slot_time(chosen,day)),
+             min(posted+1800,int(datetime.combine(day+timedelta(days=1),time(3),MYT).timestamp()))))
+
+
+    def enqueue_shift_translation(self,message):
+        """Retain a candidate until its translation and resulting shift decision have been handled."""
+        raw = (message.get("text") or "").strip()
+        if (not group(message) or not message.get("date") or not _direct_worker_author(message)
+                or not raw or len(raw)>120 or _NON_SHIFT_TIME.search(raw) or message.get("reply_to_message")):
+            return
+        native = parse_work_resume(raw,message["date"])
+        if native or _canonical_work_checkin(raw) or _delay_notice(raw)[0]:
+            return
+        clock = _answer_clock(raw,duty_day(datetime.fromtimestamp(message["date"],MYT)))
+        clues = _SHIFT_INTENT.search(raw) or _DELAY_HINT.search(raw) or _SHIFT_TRANSLATION_HINT.search(raw)
+        if not clues and not (clock and not clock[1] and sum(c.isalpha() for c in raw)>=3):
+            return
+        chat = message["chat"]["id"]
+        codes = self.work_codes(chat)
+        topic = source_topic(message) or 0
+        if len(codes)!=1 or self.is_roster_feed(chat) or self.is_ovn_source(chat,topic or None):
+            return
+        mid,posted = message["message_id"],message["date"]
+        version = message.get("edit_date") or posted
+        data = {k:message[k] for k in ("text","message_id","date","edit_date","is_topic_message","message_thread_id") if k in message}
+        data["from"] = {k:message["from"][k] for k in ("id","language_code") if k in message["from"]}
+        data["chat"] = {k:message["chat"][k] for k in ("id","type","title","is_forum") if k in message["chat"]}
+        with self._write() as db:
+            db.execute("""INSERT INTO shift_translation_jobs(chat,mid,code,version,payload,expires)
+                VALUES(?,?,?,?,?,?) ON CONFLICT(chat,mid) DO UPDATE SET version=excluded.version,
+                payload=excluded.payload,retry_at=0,expires=excluded.expires WHERE excluded.version>shift_translation_jobs.version""",
+                (chat,mid,codes[0],version,json.dumps(data,ensure_ascii=False),
+                 int(datetime.combine(duty_day(datetime.fromtimestamp(posted,MYT))+timedelta(days=1),time(3),MYT).timestamp())))
+
+    def process_shift_translations(self, now, translate):
+        stamp = int(now.timestamp())
+        with self._write() as db:
+            db.execute("DELETE FROM shift_translation_jobs WHERE expires<=?",(stamp,))
+            jobs = db.execute("""SELECT * FROM shift_translation_jobs WHERE retry_at<=?
+                                 ORDER BY version,mid LIMIT 8""",(stamp,)).fetchall()
+        for job in jobs:
+            key = job["chat"],job["mid"],job["version"]
+            with self._write() as db:
+                if not db.execute("""UPDATE shift_translation_jobs SET retry_at=? WHERE chat=? AND mid=?
+                            AND version=? AND retry_at<=?""",(stamp+60,*key,stamp)).rowcount:
+                    continue
+            message = json.loads(job["payload"])
+            raw = message["text"]
+            english = translate(raw)
+            if not english:
+                continue
+            original = message["date"]
+            day = duty_day(datetime.fromtimestamp(original,MYT))
+            interpreted = parse_work_resume(english,original)
+            clock = _answer_clock(raw,day)
+            with self._write() as db:
+                if not db.execute("SELECT 1 FROM shift_translation_jobs WHERE chat=? AND mid=? AND version=?",key).fetchone():
+                    continue
+                if self.work_codes(job["chat"])!=[job["code"]]:
+                    db.execute("DELETE FROM shift_translation_jobs WHERE chat=? AND mid=? AND version=?",key)
+                    continue
+                if interpreted and not interpreted[1] and _meal_end(english,original) is None:
+                    if clock is None:
+                        chosen = datetime.fromtimestamp(interpreted[0],MYT)
+                        style = ("spoken:"+raw.casefold(),False,chosen.hour,[chosen],True)
+                        self._queue_shift_confirmation(db,message,job["code"],style,chosen)
+                        db.execute("DELETE FROM shift_translation_jobs WHERE chat=? AND mid=? AND version=?",key)
+                        continue
+                    candidate = next((v for v in clock[3] if int(v.timestamp())==interpreted[0]), None)
+                    if candidate and not clock[4]:
+                        self._record_work_resume(db,job["chat"],job["mid"],original,job["version"],interpreted[0])
+                    else:
+                        chosen = candidate or clock[3][0]
+                        self._queue_shift_confirmation(db,message,job["code"],clock,chosen)
+                    db.execute("DELETE FROM shift_translation_jobs WHERE chat=? AND mid=? AND version=?",key)
+                    continue
+                if (clock and _SHIFT_INTENT.search(raw) and _SHIFT_INTENT.search(english)
+                        and not _NON_SHIFT_TIME.search(english)):
+                    self._queue_shift_confirmation(db,message,job["code"],clock,clock[3][0])
+                    db.execute("DELETE FROM shift_translation_jobs WHERE chat=? AND mid=? AND version=?",key)
+                    continue
+            # Use the established pause/return handlers with the original author and timestamp.
+            self.translated_meal_break(message,lambda _:english)
+            if _delay_notice(english)[0] or _BACK_NOW.fullmatch(_meal_text(english)):
+                self.room_delay(message,english)
+            with self._write() as db:
+                db.execute("DELETE FROM shift_translation_jobs WHERE chat=? AND mid=? AND version=?",key)
+
+    def run_shift_translations(self, stopped):
+        while not stopped.is_set():
+            try:
+                if self.shift_translator:
+                    self.process_shift_translations(datetime.now(MYT),self.shift_translator)
+            except Exception:
+                log.exception("报班语言识别失败，将重试。")
+            stopped.wait(2)
+
     def return_confirmation(self, message, text):
         chat, topic = message["chat"]["id"], source_topic(message) or 0
         mid, posted, sender = message["message_id"], message["date"], message["from"]["id"]
@@ -2747,6 +3054,12 @@ class Ledger:
     def record_work_resume(self, chat, mid, posted, revision, until, *, reply_mid=None,
                            short=False, adopt_manual=False, review_reference=None):
         """Apply a worker's latest report. Revisions preserve time preceding their arrival."""
+        with self._write() as db:
+            return self._record_work_resume(db, chat, mid, posted, revision, until, reply_mid=reply_mid,
+                                            short=short, adopt_manual=adopt_manual, review_reference=review_reference)
+
+    def _record_work_resume(self, db, chat, mid, posted, revision, until, *, reply_mid=None,
+                            short=False, adopt_manual=False, review_reference=None):
         day = duty_day(datetime.fromtimestamp(posted, MYT))
         if revision < posted or duty_day(datetime.fromtimestamp(revision, MYT)) != day:
             return None
@@ -2755,43 +3068,44 @@ class Ledger:
         begin = revision // 60 * 60
         if not opening <= until <= closing:
             return None
-        with self._write() as db:
-            routes = db.execute("SELECT code FROM routes WHERE target=? LIMIT 2", (chat,)).fetchall()
-            if len(routes) != 1:
-                return None
-            code = routes[0]["code"]
-            key = (code, day.isoformat())
-            last = db.execute(
-                "SELECT * FROM work_resume_updates WHERE code=? AND day=? ORDER BY starts DESC LIMIT 1", key
-            ).fetchone()
-            if short and not db.execute(
-                    "SELECT 1 FROM work_resume_updates WHERE code=? AND day=? AND chat=? AND message_id=?",
-                    (*key, chat, reply_mid)).fetchone():
-                return None
-            duplicate = db.execute(
-                "SELECT 1 FROM work_resume_updates WHERE code=? AND day=? AND chat=? AND message_id=? AND posted=?",
-                (*key, chat, mid, posted)).fetchone() if adopt_manual else None
-            if adopt_manual and duplicate:
-                # The worker may already have processed this source, then its correction.
-                db.execute("DELETE FROM staff_pauses WHERE code=? AND starts=? AND ends=?", (code, begin, until))
-            if last:
-                previous = (last["posted"], last["message_id"], last["revision"])
-                if (posted, mid, revision) <= previous or revision < last["revision"]:
-                    return code if duplicate else None
-                # Clip only the previous automatic pause. Independent manual pauses remain.
-                cut = max(last["starts"], min(begin, until))
-                db.execute("UPDATE work_resume_updates SET ends=MIN(ends,?) "
-                           "WHERE code=? AND day=? AND starts=?", (cut, *key, last["starts"]))
-            if adopt_manual:
-                db.execute("DELETE FROM staff_pauses WHERE code=? AND starts=? AND ends=?", (code, begin, until))
-            db.execute(
-                """INSERT INTO work_resume_updates(code,day,chat,message_id,posted,revision,starts,ends,retrospective_start)
-                   VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(code,day,starts) DO UPDATE SET chat=excluded.chat,
-                   message_id=excluded.message_id,posted=excluded.posted,revision=excluded.revision,
-                   ends=excluded.ends,retrospective_start=excluded.retrospective_start""",
-                (*key, chat, mid, posted, revision, begin, max(begin, until), until if until < begin else None))
-            self._resolve_shift_review(db, review_reference, chat, code, day.isoformat())
-            return code
+        routes = db.execute("SELECT code FROM routes WHERE target=? LIMIT 2", (chat,)).fetchall()
+        if len(routes) != 1:
+            return None
+        code = routes[0]["code"]
+        key = (code, day.isoformat())
+        last = db.execute(
+            "SELECT * FROM work_resume_updates WHERE code=? AND day=? ORDER BY starts DESC LIMIT 1", key
+        ).fetchone()
+        if short and not db.execute(
+                "SELECT 1 FROM work_resume_updates WHERE code=? AND day=? AND chat=? AND message_id=?",
+                (*key, chat, reply_mid)).fetchone():
+            return None
+        duplicate = db.execute(
+            "SELECT 1 FROM work_resume_updates WHERE code=? AND day=? AND chat=? AND message_id=? AND posted=?",
+            (*key, chat, mid, posted)).fetchone() if adopt_manual else None
+        if adopt_manual and duplicate:
+            # The worker may already have processed this source, then its correction.
+            db.execute("DELETE FROM staff_pauses WHERE code=? AND starts=? AND ends=?", (code, begin, until))
+        if last:
+            previous = (last["posted"], last["message_id"], last["revision"])
+            if (posted, mid, revision) <= previous or revision < last["revision"]:
+                return code if duplicate else None
+            # Clip only the previous automatic pause. Independent manual pauses remain.
+            cut = max(last["starts"], min(begin, until))
+            db.execute("UPDATE work_resume_updates SET ends=MIN(ends,?) "
+                       "WHERE code=? AND day=? AND starts=?", (cut, *key, last["starts"]))
+        if adopt_manual:
+            db.execute("DELETE FROM staff_pauses WHERE code=? AND starts=? AND ends=?", (code, begin, until))
+        db.execute(
+            """INSERT INTO work_resume_updates(code,day,chat,message_id,posted,revision,starts,ends,retrospective_start)
+               VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(code,day,starts) DO UPDATE SET chat=excluded.chat,
+               message_id=excluded.message_id,posted=excluded.posted,revision=excluded.revision,
+               ends=excluded.ends,retrospective_start=excluded.retrospective_start""",
+            (*key, chat, mid, posted, revision, begin, max(begin, until), until if until < begin else None))
+        db.execute("""UPDATE shift_clarifications SET done=1 WHERE chat=? AND code=? AND day=?
+                      AND mid<=? AND done=0""", (chat,code,day.isoformat(),mid))
+        self._resolve_shift_review(db, review_reference, chat, code, day.isoformat())
+        return code
 
     def record_overnight_only(self, chat, mid, posted):
         day = duty_day(datetime.fromtimestamp(posted, MYT)).isoformat()
@@ -5874,6 +6188,11 @@ class BookingBot:
     def observe_work_order(self, message, *, edited=False):
         if not self.owner or not group(message):
             return False
+        if edited and message.get("edit_date"):
+            with self.db._write() as db:
+                identity = message["chat"]["id"],message["message_id"],message["edit_date"]
+                db.execute("DELETE FROM shift_translation_jobs WHERE chat=? AND mid=? AND version<?",identity)
+                db.execute("UPDATE shift_clarifications SET done=1 WHERE chat=? AND mid=? AND posted<? AND done=0",identity)
         body = (message.get("text") or (message.get("caption") if message.get("photo") else "") or "").strip()
         signal = _canonical_work_checkin(body)
         report = _historical_work_signal(body)
@@ -5908,6 +6227,8 @@ class BookingBot:
             self.review_unhandled_work_signal(message)
             if code and personal and signal is None:
                 self.db.note_possible_checkin(message, code, *personal)
+        if not observed:
+            self.db.enqueue_shift_translation(message)
         return observed
 
     @staticmethod
@@ -5923,6 +6244,8 @@ class BookingBot:
         chat, mid = message["chat"]["id"], message["message_id"]
         text = (message.get("text") or "").strip()
         if not edited and not message.get("edit_date") and self.db.room_delay(message, text):
+            return True
+        if not edited and self.db.shift_dialogue(message):
             return True
         if (not edited and not message.get("edit_date") and message.get("date")
                 and _direct_worker_author(message, allow_quote=True)):
@@ -6289,7 +6612,10 @@ class _LiveAvailabilityBoards:
 
         try:
             if mode=="edit":
-                self.client._call("editMessageText", {"chat_id":chat,"message_id":mid,"text":text})
+                acknowledgement = self.client._call("editMessageText", {"chat_id":chat,"message_id":mid,"text":text})
+                if isinstance(acknowledgement,dict) and "text" in acknowledgement and (
+                        acknowledgement.get("message_id")!=mid or acknowledgement["text"]!=text):
+                    raise SendUncertain("Telegram 返回的名单与本次更新不一致")
             else:
                 options = {"message_thread_id":topic} if topic>1 else {}
                 mid = self.client.send(chat,text,reply_to=command,**options)
@@ -6365,28 +6691,33 @@ class _LiveAvailabilityBoards:
             self._deliver(key,command,duration,pages,private,index,body)
 
     def ask_pending_delays(self, now):
+        for table,condition,expiry in (("room_delays","pending=1","ends"),
+                                       ("shift_clarifications","done=0","expires")):
+            self._send_due_questions(now, table, condition, expiry)
+
+    def _send_due_questions(self, now, table, condition, expiry):
         stamp = int(now.timestamp())
         with self.db._lock:
-            rows = self.db._db.execute("""SELECT * FROM room_delays WHERE pending=1 AND ends>?
+            rows = self.db._db.execute(f"""SELECT * FROM {table} WHERE {condition} AND {expiry}>?
                 AND prompt IS NULL AND retry_at<=? ORDER BY posted LIMIT 10""", (stamp,stamp)).fetchall()
         for row in rows:
             key = row["chat"], row["mid"]
             with self.db._write() as db:
-                if not db.execute("""UPDATE room_delays SET retry_at=? WHERE chat=? AND mid=?
-                        AND pending=1 AND prompt IS NULL AND retry_at<=?""", (stamp+120,*key,stamp)).rowcount:
+                if not db.execute(f"""UPDATE {table} SET retry_at=? WHERE chat=? AND mid=?
+                        AND {condition} AND prompt IS NULL AND retry_at<=?""", (stamp+120,*key,stamp)).rowcount:
                     continue
             try:
                 mid = self.client.send(row["chat"], row["question"], reply_to=row["mid"],
                                        message_thread_id=row["topic"] or None, require_reply=True)
             except SendRejected as error:
-                retry = stamp + max(60,error.retry_after or 0) if error.code == 429 else row["ends"]
+                retry = stamp + max(60,error.retry_after or 0) if error.code == 429 else row[expiry]
                 with self.db._write() as db:
-                    db.execute("UPDATE room_delays SET retry_at=? WHERE chat=? AND mid=?", (retry,*key))
+                    db.execute(f"UPDATE {table} SET retry_at=? WHERE chat=? AND mid=?", (retry,*key))
                 continue
             except SendUncertain:
                 continue
             with self.db._write() as db:
-                db.execute("UPDATE room_delays SET prompt=? WHERE chat=? AND mid=?", (mid,*key))
+                db.execute(f"UPDATE {table} SET prompt=? WHERE chat=? AND mid=?", (mid,*key))
 
     def refresh(self, now, stopped=None):
         self.db.release_no_shows(now)
@@ -6636,11 +6967,15 @@ def install(bot, owner_id=None):
                 stopped.set()
                 db.availability_changed.set()
                 live_thread.join()
+                translations.join(timeout=5)
 
             with db._lock:
                 if db._closing:
                     raise RuntimeError("预约数据库已关闭。")
                 live_thread.start()
+                translations = threading.Thread(target=db.run_shift_translations,args=(stopped,),daemon=True,
+                                                name="booking-shift-translations")
+                translations.start()
                 db._stop_board_worker = stop_worker
             try:
                 return polling(*args, **kwargs)
