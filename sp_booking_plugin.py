@@ -652,7 +652,8 @@ _COMPACT_BASE = r"(?:rm\s*)?(?P<price>\d{1,9}|\d{1,3}(?:,\d{3}){1,2})"
 _COMPACT_PACKAGE = rf"{_COMPACT_OVN}\s+(?:{_COMPACT_MODE}\s+)?{_COMPACT_HOURS}"
 _COMPACT_SINGLE = [
     re.compile(rf"(?P<code>{_CODE})\s+{body}", _FLAGS)
-    for body in (rf"{_COMPACT_PACKAGE}\s+{_COMPACT_TIME}\s+{_COMPACT_BASE}",
+    for body in (rf"{_COMPACT_MODE}\s+{_COMPACT_OVN}\s+{_COMPACT_HOURS}\s+{_COMPACT_BASE}\s+{_COMPACT_TIME}",
+                 rf"{_COMPACT_PACKAGE}\s+{_COMPACT_TIME}\s+{_COMPACT_BASE}",
                  rf"{_COMPACT_PACKAGE}\s+{_COMPACT_BASE}\s+{_COMPACT_TIME}",
                  rf"{_COMPACT_TIME}\s+{_COMPACT_HOURS}\s+(?:{_COMPACT_MODE}\s+)?{_COMPACT_OVN}\s+{_COMPACT_BASE}")
 ]
@@ -784,10 +785,10 @@ def parse_compact_overnight(text, posted):
             lines = [f"{dated[1]} {dated[3]}"]
     supplement = 0
     mode = venue = ""
-    if len(lines) == 1:
-        match = next((m for pattern in _COMPACT_SINGLE if (m := pattern.fullmatch(lines[0]))), None)
-        if not match:
-            return None
+    compact_text = " ".join(lines)
+    match = next((m for pattern in _COMPACT_SINGLE if (m := pattern.fullmatch(compact_text))), None)
+    compact_package = match is not None
+    if compact_package:
         base = int(match["price"].replace(",", ""))
         kind = (match.groupdict().get("mode") or "").lower()
         mode = {"ic": "Incall", "incall": "Incall", "oc": "Outcall", "outcall": "Outcall"}.get(kind, "")
@@ -826,7 +827,7 @@ def parse_compact_overnight(text, posted):
     if start.hour < 3:
         start += timedelta(days=1)
     end = start + timedelta(hours=hours)
-    if len(lines) == 3 and start.date() == end.date() and start.hour >= 3:
+    if not compact_package and start.date() == end.date() and start.hour >= 3:
         return None  # An unlabelled daytime outcall is not an overnight.
     if end <= posted:
         raise OrderError("这个过夜时段已结束。请核对营业日与时间。")
@@ -7553,7 +7554,9 @@ class _LiveAvailabilityBoards:
                 except SendUncertain:
                     self.retry_at[key] = timestamp + 10
 
-    def run(self, stopped):
+    def run(self, stopped, initial_sync=None):
+        if initial_sync is not None:
+            initial_sync.wait()
         wake = self.db.availability_changed
         print("Now / Ovn 名单自动更新已启动", flush=True)
         archived_day = None
@@ -7741,15 +7744,22 @@ def install(bot, owner_id=None):
 
     roster_content = ["text", "photo", "video", "animation", "document", "pinned_message"]
 
+    initial_sync = threading.Event()
+    process_updates = getattr(bot, "process_new_updates", None)
     polling = getattr(bot, "infinity_polling", None)
     if callable(polling):
         def poll_with_live_boards(*args, **kwargs):
             stopped = threading.Event()
 
-            live_thread = threading.Thread(target=boards.run, args=(stopped,), name="booking-now-boards", daemon=True)
+            initial_sync.clear()
+            if not callable(process_updates):
+                initial_sync.set()
+            live_thread = threading.Thread(target=boards.run, args=(stopped, initial_sync),
+                                           name="booking-now-boards", daemon=True)
 
             def stop_worker():
                 stopped.set()
+                initial_sync.set()
                 db.availability_changed.set()
                 live_thread.join()
                 translations.join(timeout=5)
@@ -7799,7 +7809,6 @@ def install(bot, owner_id=None):
 
     # TeleBot hands message handlers to its worker pool. Bookings and query snapshots
     # must observe Telegram's update order before translations or network sends begin.
-    process_updates = getattr(bot, "process_new_updates", None)
     if callable(process_updates):
         def ordered_updates(updates):
             for update in sorted(updates, key=lambda u: u.update_id):
@@ -7832,7 +7841,12 @@ def install(bot, owner_id=None):
                         prepared.send(data["chat"]["id"], "这条消息未能核实，请负责人检查预约记录。",
                                       reply_to=data["message_id"])
                 message._prepared_booking = prepared
-            return process_updates(updates)
+            result = process_updates(updates)
+            # TeleBot polls in batches of up to 100 and dispatches empty batches too.
+            # Apply queued check-ins before the board can expire bookings against wall time.
+            if len(updates) < 100:
+                initial_sync.set()
+            return result
         bot.process_new_updates = ordered_updates
 
     if db.numeric_checkin_scopes:
