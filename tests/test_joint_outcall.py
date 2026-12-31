@@ -48,6 +48,41 @@ class JointOutcallTest(unittest.TestCase):
         self.bot.observe_work_order(order)
         self.assertEqual(self.db.overnight_orders(mirror.fixture.DAY), [])
 
+    def test_missing_duration_is_held_and_answer_updates_one_dispatch(self):
+        room=mirror.ROOMS['283']
+        order=self.message(room,10,'283 now send rnf 840+80=920',at(24,12))
+        self.assertFalse(any(r[0]=='283' for r in self.db.overnight_codes(at(24,13))))
+        self.db.reconcile_intake(at(24,13))
+        self.assertEqual(self.db._db.execute("select status from booking_intake where mid=10").fetchone()[0],'waiting')
+        self.message(room,11,'12h',at(24,14),reply=order)
+        self.message(room,12,'12h',at(24,15),reply=order)
+        actual,=self.db.overnight_orders(mirror.fixture.DAY)
+        self.assertEqual((actual.total,actual.status),(920,'外出待签到'))
+
+    def test_chinese_dispatch_and_relative_arrival(self):
+        room=mirror.ROOMS['299']
+        self.message(room,10,'299\n包夜现在送8小时\nksl hot spring\n780+120',at(25,4))
+        order,=self.db.overnight_orders(mirror.fixture.DAY)
+        self.assertEqual((order.codes,order.total,order.status),(('299',),900,'外出待签到'))
+        self.message(mirror.ROOMS['283'],11,'283 15min 500 2hr2s\n华人生客',at(25,20))
+        booked=self.db.lookup(mirror.ROOMS['283'],11)
+        self.assertEqual((booked.start,booked.end),(at(25,35),at(27,35)))
+
+    def test_unparsed_candidate_survives_and_has_one_identity(self):
+        room=mirror.ROOMS['283']
+        message=self.message(room,20,'283 OVN 12hour pendingdetailsxyz 840',at(21))
+        self.bot.observe_work_order(message)
+        missing=self.db.reconcile_intake(at(21,1))
+        self.assertEqual([(r['chat'],r['mid']) for r in missing],[(room,20)])
+
+    def test_priced_overnight_can_check_in_half_an_hour_early(self):
+        room=mirror.ROOMS['283']
+        self.message(room,20,'283 ovn incall 8h 800 12am',at(15,23))
+        self.message(room,21,'In4,5,6 ovn800',at(23,33))
+        self.db.release_no_shows(at(25))
+        order,=self.db.overnight_orders(mirror.fixture.DAY)
+        self.assertEqual((order.start,order.end),(int(at(23,33).timestamp()),int(at(31,33).timestamp())))
+
     def test_source_after_work_and_duration_as_a_reply(self):
         self.db.add_source(self.sp)
         work = self.message(mirror.ROOMS['299'],7,self.text+'\nRnF A5-2',at(14))
