@@ -5553,7 +5553,7 @@ HELP = (
     "发 /times 9.30pm 查本营业日指定时间起一小时的空档，查两小时可发 /times 9.30pm 2h。\n"
     "发 /list 222 查看编号 222 本营业日的空档和预约时间。\n"
     "发「251 4/1 ovn ada sis?」或 /ovn 251 4/1 查指定营业日的过夜预约和空档。日期为日/月。\n"
-    "发 /Ovndates 4/1 查询该晚可接 OVN 的编号、预订及退名单冲突。\n"
+    "发 /Ovndates 4/1 查看该晚可接 OVN 的编号，按国旗分组。\n"
     "发 /ovn 查上午 11 点至凌晨 3 点前可以开单、连续有空 8 小时的当班编号。\n"
     "授权账号也可以私聊发 /now 查当前空档，发 /ovn 查过夜空档，发 /ovnbook 查看本营业日已订过夜单，点「复制表格」复制。\n"
     "在工作编号群直接回复原预约「取消」或「cc」，即可释放该编号的时段。\n"
@@ -6230,33 +6230,18 @@ class BookingBot:
             booked.update(r[0] for r in self.db._db.execute(f"""SELECT DISTINCT b.code FROM bookings b
                 WHERE b.state IN {OCCUPIED} AND {IS_OVERNIGHT_BOOKING} AND b.starts>=? AND b.starts<?""",
                 (_timestamp(begin), _timestamp(begin+timedelta(days=1)))))
-            roster = set(self.db.read_duty(day) or [])
-            recent_work = set()
-            if basis and basis != day:
-                recent_work = {row[0] for row in self.db._db.execute("""SELECT DISTINCT e.code
-                    FROM ovn_roster_events e JOIN ovn_reference_groups USING(chat)
-                    WHERE e.day>? AND e.day<=? AND e.status='work'""", (basis.isoformat(), day.isoformat()))
-                    if planned.get(row[0]) == "work"} - set(self.db.read_duty(basis) or []) - booked
-            mirror = set(self.db.mirror_waiting_codes(now)) if day == today else set()
-            out = {c for c, v in planned.items() if v == "out"}
-            next_out = {c for c,v in tomorrow.items() if v == "out"} - out
-            candidates = [c for c,_,_ in rows or [] if c not in booked|out|mirror]
-            ready = [c for c in candidates if c not in next_out]
-            booked -= out
-            conflicts = booked - roster if basis == day else set()
-            waiting = booked & next_out | set(candidates) & next_out
-        lines = [f"{day:%d/%m/%Y} · OVN"]
-        if basis and basis != day:
-            lines.append(f"当天 Working List 未出，按 {basis:%d/%m} 名单及预订群变动预估。")
+            unavailable = booked | {code for code, status in planned.items() if status == "out"}
+            unavailable.update(code for code, status in tomorrow.items() if status == "out")
+            if day == today:
+                unavailable.update(self.db.mirror_waiting_codes(now))
+            ready = [(code, flags) for code, flags, _ in rows or [] if code not in unavailable]
+        heading = f"{day:%d/%m/%Y} · OVN"
         if rows is None:
-            lines.append("OVN 名单资料待确认。")
-        else:
-            lines.append(("预计可接" if basis != day else "可接") + "：" + (" / ".join(ready) or "暂无"))
-        for label, codes in (("已报 Work，OVN 资格待确认", recent_work), ("已有过夜记录", booked), ("跨到 OUT 当天，待确认", waiting),
-                             ("预约与排班冲突，待处理", conflicts)):
-            if codes:
-                lines.append(label + "：" + " / ".join(sorted(codes)))
-        self.reply(message, "\n".join(lines))
+            self.reply(message, heading + "\n名单待确认")
+            return
+        if basis != day:
+            heading += "（预计）"
+        self.reply_grouped_codes(message, heading, ready)
 
     def show_dated_overnight(self, message, inquiry):
         now = self.now().astimezone(MYT)
