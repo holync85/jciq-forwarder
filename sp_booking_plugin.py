@@ -296,6 +296,8 @@ def parse_work_resume(text, posted):
     until = _meal_end(text, posted)
     if until is not None:
         return until, False
+    # Accept a label separator before the clock, preserving punctuation within the time.
+    text = re.sub(r"(?<=[^\d\s])\s*[.:,：，。．]\s*(?=\d)", " ", text)
     for pattern in (_RESUME_EN, _RESUME_EN_AFTER, _RESUME_TH, _RESUME_ZH_BEFORE, _RESUME_ZH_AFTER, _RESUME_SHORT):
         match = pattern.fullmatch(text)
         if match:
