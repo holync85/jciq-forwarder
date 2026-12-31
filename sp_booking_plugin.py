@@ -5292,6 +5292,20 @@ class Ledger:
             for row in rows:
                 orders.setdefault(row["order_key"], []).append(row)
             matches = [group for group in orders.values() if {r["code"]:r["amount"] for r in group}==wanted]
+            if len(members) == 1:
+                # Some single-worker orders store the full price on the member.
+                # The header already matched the receipt total and supplement.
+                matches = [group for group in orders.values()
+                           if len(group) == 1 and group[0]["code"] == members[0]
+                           and group[0]["amount"] in (str(parts[0]), str(sum(parts)))]
+                target = message.get("reply_to_message")
+                if target:
+                    ref = target.get("message_id", 0)
+                    if (target.get("chat", {}).get("id") != chat or source_topic(target) != source_topic(message)
+                            or not 0 < ref < message["message_id"]):
+                        return
+                    anchor = self._routed_work_reply(self._work_reply_candidates(db, chat, ref, include_retimes=True), chat)
+                    matches = [group for group in matches if anchor and group[0]["id"] == anchor["id"]]
             if len(matches)==1:
                 db.executemany("INSERT OR IGNORE INTO booking_attendance VALUES(?,?,?,?)",
                                [(r["id"],chat,message["message_id"],stamp) for r in matches[0] if r["state"]=="sent"])
