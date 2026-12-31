@@ -667,6 +667,34 @@ _ROOM_ADDRESS_NOTE = re.compile(r"(?:blk|block|room|房号|房號)\s*(?:顾客|�
 _ROOM_CONTACT_NOTE = re.compile(r"(?:cus(?:tomer)?\s*[:：]\s*[^@\n]{1,48}|[\w .-]{0,48}@[A-Za-z0-9_]{3,32})", re.I)
 
 
+_ARRIVAL_PACKAGE = re.compile(
+    rf"{_COMPACT_TIME}[ \t]+(?:reach|arrive)[ \t]+(?P<length>6|8|12)[ \t]*(?:hours?|hrs?|h)"
+    r"[ \t]+(?P<count>[1-9]\d?)[ \t]*(?:shots?|s)\b", _FLAGS)
+
+
+def _arrival_package_overnight(lines, posted):
+    if len(lines) != 5:
+        return None
+    header = _ARRIVAL_PACKAGE.fullmatch(lines[0])
+    member = re.fullmatch(r"(\d{2,4}|MM)\s*[-:]\s*(?:RM\s*)?([1-9]\d{0,6})", lines[1], _FLAGS)
+    driver = re.fullmatch(r"driver(?:\s+fee)?\s*[-:]\s*(?:RM\s*)?(\d{1,7})", lines[2], _FLAGS)
+    total = _FIELD_TOTAL.fullmatch(lines[3])
+    venue = lines[4]
+    if not (header and member and driver and total and len(venue) <= 160 and any(c.isalpha() for c in venue)):
+        return None
+    if re.search(r"[?？@]|\b(?:cancel|cc|hold|tomorrow|pending|tbc|tbd)\b|取消|明天|待定", venue, _FLAGS):
+        return None
+    base, fee = int(member[2]), int(driver[1])
+    if base + fee != int(total["rm"].replace(",", "")):
+        return None
+    start = _resume_clock(header["clock"], duty_day(posted))
+    hours = int(header["length"])
+    if not start or start < posted.replace(second=0, microsecond=0) or not _crosses_duty_close(start, hours):
+        return None
+    service = f"Outcall OVN {hours}H {header['count']}S；{venue}"
+    return WorkOvernight(member[1].upper(), "未注明", start, hours * 60, service, base, fee)
+
+
 def _room_package_overnight(lines, posted):
     if not 4 <= len(lines) <= 10:
         return None
@@ -733,6 +761,8 @@ def parse_compact_overnight(text, posted):
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if not lines or _NONBOOKING.search(text):
         return None
+    if _ARRIVAL_PACKAGE.match(lines[0]):
+        return _arrival_package_overnight(lines, posted)
     if _ROOM_PACKAGE.search(text):
         order = _room_package_overnight(lines, posted)
         if order:
@@ -1269,6 +1299,11 @@ def _booking_revision_fields(message, anchor, reply):
     if reply:
         prefix = _CHANGE_PREFIX.match(text)
         if not prefix:
+            detailed = _sp_overnight_order(message, text)
+            if (isinstance(detailed, WorkOvernight) and anchor["overnight"] and detailed.code == anchor["code"]
+                    and _timestamp(detailed.start) == anchor["starts"]
+                    and not message.get("quote") and _ARRIVAL_PACKAGE.match(text)):
+                return detailed
             return None
         text = text[prefix.end():]
     if _NONBOOKING.search(text):
@@ -5018,6 +5053,10 @@ class Ledger:
                     (key,day,agent,"worker group",updated.service,base,fee,base+fee))
                 db.executemany("INSERT OR IGNORE INTO ovn_order_members VALUES(?,?)",[(r["id"],key) for r in members])
                 db.execute("DELETE FROM pending_ovn_pair_members WHERE order_key=?", (key,))
+                if isinstance(updated, WorkOvernight) and _ARRIVAL_PACKAGE.match(message.get("text") or message.get("caption") or ""):
+                    db.execute("DELETE FROM work_ovn_originals WHERE order_key=?", (key,))
+                    self._remember_work_original(db, key, updated)
+                    db.execute("INSERT OR IGNORE INTO work_ovn_receipts VALUES(?,?,?)", (chat, mid, bid))
             elif header:
                 service = header["service"]
                 if seconds != anchor["ends"] - anchor["starts"]:
@@ -6929,7 +6968,8 @@ class BookingBot:
     def observe_booking_revision(self, message, edited):
         text = (message.get("text") or message.get("caption") or "").strip()
         target = message.get("reply_to_message") or {}
-        reply = bool(target and _CHANGE_PREFIX.match(text))
+        itemized_reply = bool(target and _ARRIVAL_PACKAGE.match(text) and self.db.is_destination(message["chat"]["id"]))
+        reply = bool(target and (_CHANGE_PREFIX.match(text) or itemized_reply))
         if not (edited or reply) or not message.get("date"):
             return False
         chat = message["chat"]["id"]
@@ -7053,7 +7093,8 @@ class BookingBot:
                     return True
         body = text or (message.get("caption") or "").strip()
         if (_direct_worker_author(message) and self.db.is_destination(chat)
-                and (_OVN_MARKER.search(body) or _LONG_TERM_LINE.search(body) or _ROOM_PACKAGE.search(body))):
+                and (_OVN_MARKER.search(body) or _LONG_TERM_LINE.search(body) or _ROOM_PACKAGE.search(body)
+                     or _ARRIVAL_PACKAGE.match(body))):
             try:
                 compact = parse_compact_overnight(body, datetime.fromtimestamp(message["date"], MYT))
             except OrderError as error:
