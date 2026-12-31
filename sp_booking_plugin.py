@@ -1239,7 +1239,8 @@ _RETIME_ARRIVAL = re.compile(rf"{_RETIME_DAY}{_RESUME_CLOCK}\s*{_RETIME_REACH}",
 
 _REVISION_PACKAGE = re.compile(
     rf"(?P<code>{_CODE})\s+{_DURATION}(?:\s*/?\s*(?P<sessions>[1-9]\d?)s)?\s+{_COMPACT_TIME}\s+{_WORK_PRICE_FIELD}", _FLAGS)
-_CHANGE_PREFIX = re.compile(rf"^(?:{_RETIME_ACTION})", _FLAGS)
+_CHANGE_PREFIX = re.compile(rf"^(?:{_RETIME_ACTION}|(?:换|換)(?:到|成)?\s*)", _FLAGS)
+_CHANGE_TIME_CODE_PRICE = re.compile(rf"{_COMPACT_TIME}\s+(?P<code>{_CODE})\s+{_WORK_PRICE_FIELD}", _FLAGS)
 
 
 def _booking_revision_fields(message, anchor, reply):
@@ -1270,6 +1271,20 @@ def _booking_revision_fields(message, anchor, reply):
         lines = lines[1:]
     body = " ".join(line.strip() for line in lines)
     if reply:
+        repeated = _CHANGE_TIME_CODE_PRICE.fullmatch(body)
+        if repeated:
+            if repeated["code"].upper() != anchor["code"]:
+                return None
+            day = duty_day(datetime.fromtimestamp(anchor["starts"], MYT))
+            start = _hotel_clock(repeated["clock"], day)
+            if 3 <= start.hour < 11:
+                return None
+            if start.hour < 3:
+                start += timedelta(days=1)
+            amount = re.sub(r"^rm\s*|,", "", repeated["price"], flags=_FLAGS)
+            if Decimal(amount) <= 0:
+                return None
+            return Order(anchor["code"], start, amount, None, bool(anchor["overnight"]))
         body = anchor["code"] + " " + body
     package = _REVISION_PACKAGE.fullmatch(body)
     when = datetime.fromtimestamp(message["date"], MYT)
@@ -2166,6 +2181,13 @@ class Ledger:
                 booking_id INTEGER NOT NULL UNIQUE REFERENCES bookings(id), checkout_mid INTEGER,
                 PRIMARY KEY(chat,mid), UNIQUE(chat,topic,code,day,sender,job), UNIQUE(chat,checkout_mid)
             );
+            CREATE TABLE IF NOT EXISTS arrival_prices (
+                chat INTEGER NOT NULL, mid INTEGER NOT NULL, topic INTEGER NOT NULL, desk INTEGER NOT NULL,
+                posted INTEGER NOT NULL, booking_id INTEGER NOT NULL REFERENCES bookings(id),
+                price_mid INTEGER, price_at INTEGER, amount TEXT,
+                PRIMARY KEY(chat,mid)
+            );
+            CREATE INDEX IF NOT EXISTS recent_arrival_prices ON arrival_prices(chat,topic,posted);
             CREATE TABLE IF NOT EXISTS ordinary_arrivals (
                 chat INTEGER NOT NULL, topic INTEGER NOT NULL, mid INTEGER NOT NULL, posted INTEGER NOT NULL,
                 worker INTEGER NOT NULL, booking_id INTEGER NOT NULL REFERENCES bookings(id),
@@ -3903,6 +3925,23 @@ class Ledger:
                     AND NOT EXISTS(SELECT 1 FROM work_outcalls o WHERE o.booking_id=b.id)
                     AND NOT EXISTS(SELECT 1 FROM work_extensions e WHERE e.chat=b.source_chat AND e.message_id=b.source_message)
                     LIMIT 2""", (code,chat,amount,amount is None,stamp if requests and not minutes else stamp+900,stamp)).fetchall()
+            confirmed_price = None
+            if arrived and amount and reference is None and not requests:
+                priced = db.execute(f"""SELECT DISTINCT b.* FROM arrival_prices a JOIN bookings b ON b.id=a.booking_id
+                    WHERE a.chat=? AND a.topic=? AND a.desk!=? AND a.price_mid<? AND a.amount=?
+                    AND a.price_at BETWEEN ? AND ? AND b.code=? AND b.target_chat=a.chat AND b.state='sent'
+                    AND b.starts<=? AND b.ends>? AND NOT {IS_OVERNIGHT_BOOKING}
+                    AND NOT EXISTS(SELECT 1 FROM ordinary_visits v WHERE v.booking_id=b.id)
+                    AND NOT EXISTS(SELECT 1 FROM ordinary_arrivals o WHERE o.chat=a.chat AND o.mid=a.mid AND o.worker!=?)
+                    AND NOT EXISTS(SELECT 1 FROM arrival_prices later WHERE later.chat=a.chat AND later.topic=a.topic
+                        AND later.booking_id=a.booking_id AND later.mid>a.mid AND later.mid<?) LIMIT 2""",
+                    (chat,topic,sender,mid,amount,posted-900,posted,code,stamp+900,stamp,sender,mid)).fetchall()
+                if priced:
+                    if len({r["id"] for r in [*matches,*priced]}) != 1:
+                        return False
+                    matches = priced
+                    confirmed_price = amount
+                    minutes = minutes or (priced[0]["ends"]-priced[0]["starts"])//60
             quoted_mid = None
             if not matches and not requests and (arrived or bare_in):
                 # A single-worker outcall may report the total collected,
@@ -3959,7 +3998,8 @@ class Ledger:
                 if db.execute("SELECT 1 FROM ordinary_visits WHERE booking_id=?", (bid,)).fetchone():
                     return False
                 seconds = minutes * 60 if minutes else row["ends"] - row["starts"]
-                db.execute("UPDATE bookings SET starts=?,ends=? WHERE id=?", (stamp,stamp+seconds,bid))
+                db.execute("UPDATE bookings SET starts=?,ends=?,amount=coalesce(?,amount) WHERE id=?",
+                           (stamp,stamp+seconds,confirmed_price,bid))
             else:
                 original = requests[0]["mid"] if requests else quoted_mid
                 if self.lookup(chat, original) or db.execute(
@@ -4732,14 +4772,31 @@ class Ledger:
         mid, ref = message["message_id"], target.get("message_id", 0)
         mentions = [e.get("user", {}).get("id") for e in message.get("entities", ())
                     if e.get("type") == "text_mention"]
-        if (len(mentions) != 1 or type(mentions[0]) is not int or mentions[0] <= 0
-                or not 0 < ref < mid or (source_topic(target) or 0) != topic):
+        if not 0 < ref < mid or (source_topic(target) or 0) != topic:
             return
         with self._write() as db:
             row = self._routed_work_reply(self._work_reply_candidates(db, chat, ref, include_retimes=True), chat)
             if row and row["state"] == "sent" and not row["overnight"]:
-                db.execute("INSERT OR IGNORE INTO ordinary_arrivals VALUES(?,?,?,?,?,?)",
-                           (chat, topic, mid, message["date"], mentions[0], row["id"]))
+                if len(mentions)==1 and type(mentions[0]) is int and mentions[0]>0:
+                    db.execute("INSERT OR IGNORE INTO ordinary_arrivals VALUES(?,?,?,?,?,?)",
+                               (chat, topic, mid, message["date"], mentions[0], row["id"]))
+                desk = message["from"]["id"]
+                if _direct_worker_author(target) and target["from"]["id"] == desk:
+                    db.execute("""INSERT OR IGNORE INTO arrival_prices(chat,mid,topic,desk,posted,booking_id)
+                                  VALUES(?,?,?,?,?,?)""", (chat,mid,topic,desk,message["date"],row["id"]))
+
+    def note_arrival_price(self, message, amount):
+        """Only the desk that replied to the original can confirm this price."""
+        chat, mid, posted = message["chat"]["id"], message["message_id"], message["date"]
+        with self._write() as db:
+            rows = db.execute("""SELECT a.mid,a.booking_id FROM arrival_prices a JOIN bookings b ON b.id=a.booking_id
+                WHERE a.chat=? AND a.topic=? AND a.desk=? AND a.mid<? AND a.posted BETWEEN ? AND ?
+                AND b.state='sent' AND b.starts<=? AND b.ends>? ORDER BY a.mid DESC""",
+                (chat,source_topic(message) or 0,message["from"]["id"],mid,posted-900,posted,posted+900,posted)).fetchall()
+            if len({r["booking_id"] for r in rows}) == 1:
+                db.execute("""UPDATE arrival_prices SET price_mid=?,price_at=?,amount=?
+                    WHERE chat=? AND mid=? AND (price_mid IS NULL OR price_mid<?)""",
+                    (mid,posted,amount,chat,rows[0]["mid"],mid))
 
     def revise_booking(self, message, reference, *, reply=False):
         """Replace one identified reservation, its occupied slot and its commercial details together."""
@@ -6579,6 +6636,10 @@ class BookingBot:
             if not edited and not message.get("edit_date"):
                 self.cancel_work_order(message)
             return True
+        if (not edited and not message.get("edit_date") and not message.get("reply_to_message")
+                and re.fullmatch(r"[1-9]\d{1,5}", text) and _direct_worker_author(message)
+                and self.db.is_destination(chat)):
+            self.db.note_arrival_price(message, text)
         if not edited and not message.get("edit_date") and self.review_wrong_room_order(message, text):
             return False  # Review owns the mismatch notice; allow normal translation.
         target = message.get("reply_to_message") or {}
@@ -6586,7 +6647,7 @@ class BookingBot:
                 and not edited and not message.get("edit_date") and _direct_worker_author(message, allow_quote=True)
                 and not target.get("is_automatic_forward") and not any(k.startswith("forward_") for k in target)
                 and self.db.is_destination(chat)):
-            if re.fullmatch(r"r\s+[^?？\n]{1,64}", text, _FLAGS):
+            if re.fullmatch(r"r(?:\s+[^?？\n]{1,64})?", text, _FLAGS):
                 self.db.note_ordinary_arrival(message, target)
             clock = _retime_clock(message)
             if clock is not None:

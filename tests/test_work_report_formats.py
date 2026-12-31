@@ -147,6 +147,42 @@ class WorkReportFormatsTest(unittest.TestCase):
         after = self.db.lookup(desk,39)
         self.assertEqual((after.id,after.start,after.end,after.amount),(before.id,at(21),at(23),'355'))
 
+    def test_chinese_compact_time_change_only_updates_quoted_booking(self):
+        original = self.post('263',10,'145pm 263 250',at(12,47))
+        room = fixture.ROOMS['263']
+        bid = self.db.lookup(room,10).id
+        self.post('263',11,'换230pm 299 250',at(12,50),reply_to_message=original)
+        self.assertEqual(self.db.get(bid).start,at(13,45))
+        for _ in range(2):
+            self.post('263',12,'换230pm 263 250',at(12,51),reply_to_message=original)
+        item, = self.db.upcoming('263',at(13))
+        self.assertEqual((item.id,item.start,item.end,item.amount),(bid,at(14,30),at(15,30),'250'))
+
+    def test_confirmed_price_attaches_native_in_and_out_and_prevents_no_show(self):
+        original = self.post('263',10,'1pm 263 250',at(12,47))
+        room = fixture.ROOMS['263']
+        bid = self.db.lookup(room,10).id
+        self.post('263',11,'R',at(12,59),reply_to_message=original)
+        self.post('263',12,'240',at(13,4))
+        self.assertEqual(self.db.get(bid).amount,'250')
+        for _ in range(2):
+            self.post('263',13,'1in240',at(13,4,51),sender=fixture.WORKER)
+        self.db.release_no_shows(at(13,20))
+        for _ in range(2):
+            self.post('263',14,'1Out240',at(13,30,45),sender=fixture.WORKER)
+        item = self.db.get(bid)
+        self.assertEqual((item.start,item.end,item.amount,item.state),(at(13,4),at(13,30),'240','sent'))
+        visit, = self.db._db.execute('SELECT mid,checkout_mid FROM ordinary_visits WHERE booking_id=?',(bid,))
+        self.assertEqual(tuple(visit),(13,14))
+
+    def test_different_authors_bare_price_cannot_reprice_a_visit(self):
+        original = self.post('263',10,'1pm 263 250',at(12,47))
+        self.post('263',11,'R',at(12,59),reply_to_message=original)
+        self.post('263',12,'240',at(13,4),sender={'id':945})
+        self.post('263',13,'1in240',at(13,5),sender=fixture.WORKER)
+        self.assertEqual(self.db.lookup(fixture.ROOMS['263'],10).amount,'250')
+        self.assertFalse(self.db._db.execute('SELECT 1 FROM ordinary_visits').fetchone())
+
     def test_session_count_is_independent_of_duration(self):
         for form, minutes in [('263 4.45pm 3s 315', None), ('263 4:45pm\n2h3s RM315', 120)]:
             parsed = booking.parse_order(booking._ordinary_work_line(form), at(16))
