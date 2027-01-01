@@ -5991,8 +5991,9 @@ def _dated_reference_rows(text, posted):
     # Only date-specific declarations from the owner's selected prebooking group.
     if (not text or re.search(r"[?？]|有没有|有沒有|待确认|待確認|取消|\b(?:ada|can|available|ask|wait|pending|cancel\w*|cc)\b", text, _FLAGS)):
         return []
-    if not re.search(r"\d/\d", text) and re.search(r"\b(?:tmr|tomorrow)\b", text, _FLAGS):
-        text = re.sub(r"\b(?:tmr|tomorrow)\b", (duty_day(posted)+timedelta(days=1)).strftime("%d/%m/%Y"), text, flags=_FLAGS)
+    if not re.search(r"\d/\d", text):
+        tomorrow = (duty_day(posted) + timedelta(days=1)).strftime("%d/%m/%Y")
+        text = re.sub(r"\b(?:tmr|tomorrow)\b|明天|明日", tomorrow, text, flags=_FLAGS)
     stamp = re.search(r"(?<![\d/])(\d{1,2}/\d{1,2}(?:/(?:\d{4}|\d{2}))?)(?![\d/])", text, _FLAGS)
     if not stamp:
         return []
@@ -6004,14 +6005,22 @@ def _dated_reference_rows(text, posted):
     if weekday and weekday[1].lower() not in {day.strftime("%A").lower(), day.strftime("%a").lower()}:
         return []
     # Codes occupy the leading booking field or start an individual package line.
-    body = (text[:stamp.start()] + " " + text[stamp.end():]).strip()
+    tail = text[stamp.end():]
+    weekday_cn = re.match(r"\s*(?:星期|礼拜|禮拜|周|週|拜)([一二三四五六日天1-7])(?=\s|$)", tail)
+    if weekday_cn:
+        label = weekday_cn[1]
+        number = int(label) if label.isdigit() else "一二三四五六日".index(label.replace("天", "日")) + 1
+        if number != day.isoweekday():
+            return []
+        tail = tail[weekday_cn.end():]
+    body = (text[:stamp.start()] + " " + tail).strip()
     body = re.sub(r"^\([a-z]+\)\s*", "", body, flags=_FLAGS)
     body = re.sub(r"^(?:明天|明日|tmr|tomorrow)\s*", "", body, flags=_FLAGS)
     heading = re.match(r"(?:book\s+)?((?:\d{3}|MM)(?:[ +,&]+(?:\d{3}|MM))*)(?=\s|$)", body, _FLAGS)
     codes = re.findall(r"\d{3}|MM", heading[1], _FLAGS) if heading else []
     codes.extend(re.findall(r"^\s*(\d{3}|MM)\s+(?=(?:6|8|10|12)\s*(?:h|小))", body, _FLAGS | re.M))
-    term = re.search(r"(?<!\d)(6|8|10|12|24)\s*(?:hours?|hrs?|h|jam|小时|小時)(?![A-Za-z])", body, _FLAGS)
-    if not codes or not (term or re.search(r"\b(?:ovn|overnight)\b|过夜|過夜", body, _FLAGS)):
+    term = re.search(r"(?<!\d)(6|8|10|12|24)\s*(?:hours?|hrs?|h|jam|(?:个|個)?\s*(?:小时|小時))(?![A-Za-z])", body, _FLAGS)
+    if not codes or not (term or re.search(r"\b(?:ovn|overnight)\b|过夜|過夜|包夜", body, _FLAGS)):
         return []
     clocks = list(re.finditer(rf"(?<![0-9]){_COMPACT_TIME}(?![A-Za-z0-9])", body, _FLAGS))
     if len({m["clock"].lower() for m in clocks}) > 1:
@@ -6025,7 +6034,7 @@ def _dated_reference_rows(text, posted):
         if start.hour < 3:
             start += timedelta(days=1)
         starts = _timestamp(start)
-    if (clocks and term and not re.search(r"\b(?:ovn|overnight)\b|过夜|過夜", body, _FLAGS)
+    if (clocks and term and not re.search(r"\b(?:ovn|overnight)\b|过夜|過夜|包夜", body, _FLAGS)
             and not _crosses_duty_close(start, int(term[1])) and int(term[1]) < 8):
         return []
     return [(code.upper(), day, starts, int(term[1])*60 if term else None) for code in set(codes)]
