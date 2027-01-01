@@ -155,6 +155,35 @@ _ZH_CLOCK = (
 _RESUME_CLOCK = rf"(?P<clock>{_AM_PM_CLOCK}|\d{{1,2}}:\d{{2}}|{_ZH_CLOCK})"
 _SHIFT_CLOCK = rf"(?P<clock>{_AM_PM_CLOCK}|\d{{1,2}}[.:]\d{{2}}|{_ZH_CLOCK})"
 _SHIFT_EN_END = r"(?: today)?(?: mai ka[?？]?| (?:na )?kh?a)?"
+_ROOM_OPENING = re.compile(
+    rf"(?:(?P<day>today|tomorrow|tmr) )?(?:i )?work(?:s|ing)?"
+    rf" (?:at |from )?{_SHIFT_CLOCK}(?: (?:na )?kh?a)?", _FLAGS)
+_ROOM_DAY_OFF = re.compile(
+    r"(?:วันนี้\s*(?:ฉัน|หนู|ผม)?\s*(?:ขอ)?หยุด(?:งาน)?(?:หนึ่งวัน|ทั้งวัน)?(?:นะคะ|ค่ะ|คะ|ครับ)?|"
+    r"(?:我)?今天(?:我)?(?:想|要|请|請)?(?:休息一天|休假|请假一天|請假一天)|"
+    r"(?:i(?:['’]d like to| want to| will) take (?:the|a) day off today|day off today|today off)"
+    r"(?: (?:na )?kh?a)?)", _FLAGS)
+
+
+def _room_shift_report(text, posted):
+    value = " ".join(text.strip().rstrip(".!。！").split())
+    if "\n" in text or len(text) > 100:
+        return None
+    local = datetime.fromtimestamp(posted, MYT)
+    day = duty_day(local)
+    if _ROOM_DAY_OFF.fullmatch(value):
+        return day, int(datetime.combine(day + timedelta(days=1), time(3), MYT).timestamp()), True
+    match = _ROOM_OPENING.fullmatch(value)
+    if not match:
+        return None
+    if (match["day"] or "").lower() in {"tomorrow", "tmr"}:
+        day += timedelta(days=1)
+    clock = _resume_clock(match["clock"], day)
+    if clock is None:
+        return None
+    return day, int(clock.timestamp()), False
+
+
 _RESUME_EN = re.compile(
     rf"(?:today[, ]+)?(?:(?:i (?:can |will )?|can )?(?:start work(?:ing)?|resume work)(?: again)?|"
     rf"(?:i(?:['’]m| am) )?(?:available|ready|back)|(?:my )?(?:work )?start time (?:is|changed to)|"
@@ -2475,6 +2504,15 @@ class Ledger:
                     SELECT day,code,MIN(COALESCE(retrospective_start,ends)) AS opens
                     FROM work_resume_updates GROUP BY day,code""")
 
+            if "day_off" not in columns:
+                db.execute("ALTER TABLE work_resume_updates ADD COLUMN day_off INTEGER NOT NULL DEFAULT 0")
+            db.execute("""CREATE VIEW IF NOT EXISTS effective_shift_ends AS
+                SELECT day,code,MIN(ended_at) AS ended_at FROM (
+                    SELECT day,code,ended_at FROM duty_shift_ends UNION ALL
+                    SELECT u.day,u.code,u.starts FROM work_resume_updates u
+                    WHERE u.day_off=1 AND NOT EXISTS (SELECT 1 FROM work_resume_updates later
+                        WHERE later.code=u.code AND later.day=u.day AND later.starts>u.starts)
+                ) GROUP BY day,code""")
             reported_sql = db.execute("SELECT sql FROM sqlite_master WHERE name='reported_starts'").fetchone()[0]
             if "room_delays" not in reported_sql:
                 db.execute("DROP VIEW reported_starts")
@@ -3264,7 +3302,7 @@ class Ledger:
                 or not raw or len(raw)>120 or _NON_SHIFT_TIME.search(raw) or message.get("reply_to_message")):
             return
         native = parse_work_resume(raw,message["date"])
-        if native or _canonical_work_checkin(raw) or _delay_notice(raw)[0]:
+        if native or _room_shift_report(raw, message["date"]) or _canonical_work_checkin(raw) or _delay_notice(raw)[0]:
             return
         clock = _answer_clock(raw,duty_day(datetime.fromtimestamp(message["date"],MYT)))
         clues = _SHIFT_INTENT.search(raw) or _DELAY_HINT.search(raw) or _SHIFT_TRANSLATION_HINT.search(raw)
@@ -3435,7 +3473,7 @@ class Ledger:
         codes = self.work_codes(chat)
         if len(codes) != 1 or self.is_roster_feed(chat) or self.is_ovn_source(chat, source_topic(message)):
             return
-        if self.room_delay(message, raw):
+        if _room_shift_report(raw, posted) or self.room_delay(message, raw):
             return
         if parse_work_resume(raw, posted) is not None:
             return
@@ -3464,20 +3502,23 @@ class Ledger:
             self.room_delay(message, english)
 
     def record_work_resume(self, chat, mid, posted, revision, until, *, reply_mid=None,
-                           short=False, adopt_manual=False, review_reference=None):
+                           short=False, adopt_manual=False, review_reference=None, report_day=None, day_off=False):
         """Apply a worker's latest report. Revisions preserve time preceding their arrival."""
         with self._write() as db:
             return self._record_work_resume(db, chat, mid, posted, revision, until, reply_mid=reply_mid,
-                                            short=short, adopt_manual=adopt_manual, review_reference=review_reference)
+                                            short=short, adopt_manual=adopt_manual, review_reference=review_reference,
+                                            report_day=report_day, day_off=day_off)
 
     def _record_work_resume(self, db, chat, mid, posted, revision, until, *, reply_mid=None,
-                            short=False, adopt_manual=False, review_reference=None):
-        day = duty_day(datetime.fromtimestamp(posted, MYT))
-        if revision < posted or duty_day(datetime.fromtimestamp(revision, MYT)) != day:
+                            short=False, adopt_manual=False, review_reference=None, report_day=None, day_off=False):
+        source_day = duty_day(datetime.fromtimestamp(posted, MYT))
+        day = report_day or source_day
+        if revision < posted or not source_day <= duty_day(datetime.fromtimestamp(revision, MYT)) <= day:
             return None
         opening = _timestamp(datetime.combine(day, time(11), MYT))
         closing = _timestamp(datetime.combine(day + timedelta(days=1), time(3), MYT))
-        begin = revision // 60 * 60
+        boundary = _timestamp(datetime.combine(day, time(3), MYT))
+        begin = max(boundary, revision // 60 * 60)
         if not opening <= until <= closing:
             return None
         routes = db.execute("SELECT code FROM routes WHERE target=? LIMIT 2", (chat,)).fetchall()
@@ -3506,18 +3547,43 @@ class Ledger:
             cut = max(last["starts"], min(begin, until))
             db.execute("UPDATE work_resume_updates SET ends=MIN(ends,?) "
                        "WHERE code=? AND day=? AND starts=?", (cut, *key, last["starts"]))
+        if report_day is not None:
+            db.execute("""UPDATE room_delays SET pending=0, ends=min(ends,?), last_mid=?
+                WHERE chat=? AND code=? AND day=? AND posted<=? AND mid<? AND ends>?""",
+                (begin,mid,chat,code,day.isoformat(),posted,mid,begin))
         if adopt_manual:
             db.execute("DELETE FROM staff_pauses WHERE code=? AND starts=? AND ends=?", (code, begin, until))
         db.execute(
-            """INSERT INTO work_resume_updates(code,day,chat,message_id,posted,revision,starts,ends,retrospective_start)
-               VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(code,day,starts) DO UPDATE SET chat=excluded.chat,
+            """INSERT INTO work_resume_updates(code,day,chat,message_id,posted,revision,starts,ends,retrospective_start,day_off)
+               VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(code,day,starts) DO UPDATE SET chat=excluded.chat,
                message_id=excluded.message_id,posted=excluded.posted,revision=excluded.revision,
-               ends=excluded.ends,retrospective_start=excluded.retrospective_start""",
-            (*key, chat, mid, posted, revision, begin, max(begin, until), until if until < begin else None))
+               ends=excluded.ends,retrospective_start=excluded.retrospective_start,day_off=excluded.day_off""",
+            (*key, chat, mid, posted, revision, begin, max(begin, until), until if until < begin else None,int(day_off)))
         db.execute("""UPDATE shift_clarifications SET done=1 WHERE chat=? AND code=? AND day=?
                       AND mid<=? AND done=0""", (chat,code,day.isoformat(),mid))
         self._resolve_shift_review(db, review_reference, chat, code, day.isoformat())
         return code
+
+    def restore_shift_baseline(self, day, entries):
+        """Restore a dated operator-confirmed schedule below the priority of live room reports."""
+        boundary = _timestamp(datetime.combine(day, time(3), MYT))
+        close = _timestamp(datetime.combine(day + timedelta(days=1), time(3), MYT))
+        restored = 0
+        with self._write() as db:
+            for code, value in entries.items():
+                off = value == "OFF"
+                clock = None if off else _resume_clock(value, day)
+                if not off and clock is None:
+                    raise ValueError("invalid baseline clock")
+                until = close if off else _timestamp(clock)
+                restored += db.execute("""
+                    INSERT INTO work_resume_updates(day,code,chat,message_id,posted,revision,starts,ends,day_off)
+                    SELECT ?,r.code,r.target,0,0,0,?,?,? FROM routes r WHERE r.code=?
+                      AND (SELECT count(*) FROM routes same WHERE same.target=r.target)=1
+                      AND NOT EXISTS (SELECT 1 FROM work_resume_updates u WHERE u.code=r.code AND u.day=?)
+                      AND NOT EXISTS (SELECT 1 FROM duty_shift_ends e WHERE e.code=r.code AND e.day=?)
+                    """, (day.isoformat(),boundary,until,off,code,day.isoformat(),day.isoformat())).rowcount
+        return restored
 
     def record_overnight_only(self, chat, mid, posted):
         day = duty_day(datetime.fromtimestamp(posted, MYT)).isoformat()
@@ -4651,7 +4717,7 @@ class Ledger:
                                        ORDER BY day DESC LIMIT 1) AS flags
                 FROM ranked r WHERE rank=1 AND opens IS NOT NULL AND (:code IS NULL OR r.code=:code)
                   AND NOT EXISTS (SELECT 1 FROM duty_days WHERE day=r.day)
-                  AND NOT EXISTS (SELECT 1 FROM duty_shift_ends s WHERE s.day=r.day AND s.code=r.code)
+                  AND NOT EXISTS (SELECT 1 FROM effective_shift_ends s WHERE s.day=r.day AND s.code=r.code)
                 ORDER BY opens,r.code""", {"day":day.isoformat(),"code":code}).fetchall()
 
     def read_duty(self, day: date) -> list[str] | None:
@@ -4699,7 +4765,7 @@ class Ledger:
                     ) AS flags
                     FROM segments JOIN duty_members USING (day)
                     JOIN routes USING (code) LEFT JOIN duty_windows AS w USING (day, code)
-                    LEFT JOIN duty_shift_ends AS s USING (day, code)
+                    LEFT JOIN effective_shift_ends AS s USING (day, code)
                     LEFT JOIN room_shift_starts a USING (day,code)
                     LEFT JOIN duty_ovn_only AS restricted USING (day,code)
                     WHERE (w.code IS NULL OR (min(w.starts,coalesce(a.opens,w.starts)) <= segments.starts
@@ -4785,7 +4851,7 @@ class Ledger:
                    LEFT JOIN duty_members m USING (day,code)
                    LEFT JOIN duty_overnight o USING (day,code)
                    LEFT JOIN duty_windows w USING (day,code)
-                   LEFT JOIN duty_shift_ends s USING (day,code)
+                   LEFT JOIN effective_shift_ends s USING (day,code)
                    LEFT JOIN room_shift_starts a USING (day,code)
                    LEFT JOIN duty_ovn_only restricted USING (day,code)""",
                 (day.isoformat(), key),
@@ -5041,7 +5107,7 @@ class Ledger:
                         SELECT m.code, o.flags, o.eligible, max(min(o.opens+?,coalesce(a.opens,o.opens+?)),?) AS first,
                                min(o.closes+?,?) AS closing, s.ended_at
                         FROM duty_members m JOIN routes USING (code) LEFT JOIN duty_overnight o USING (day,code)
-                        LEFT JOIN duty_shift_ends s ON s.day=? AND s.code=m.code
+                        LEFT JOIN effective_shift_ends s ON s.day=? AND s.code=m.code
                         LEFT JOIN room_shift_starts a ON a.day=? AND a.code=m.code
                         WHERE m.day=? AND (s.ended_at IS NULL OR s.ended_at>=?)
                         AND NOT EXISTS (
@@ -7380,6 +7446,14 @@ class BookingBot:
         self.observe_sp_overnight(message, edited=edited)
         chat, mid = message["chat"]["id"], message["message_id"]
         text = (message.get("text") or "").strip()
+        if message.get("date") and _direct_worker_author(message):
+            report = _room_shift_report(text, message["date"])
+            if report and not self.db.is_roster_feed(chat) and not self.db.is_ovn_source(chat, source_topic(message)):
+                day, until, day_off = report
+                if self.db.record_work_resume(chat, mid, message["date"], message.get("edit_date") or message["date"],
+                                              until, report_day=day, day_off=day_off,
+                                              review_reference=_shift_review_reference(message, self.owner)):
+                    return True
         if not edited and not message.get("edit_date") and self.db.room_delay(message, text):
             return True
         if not edited and self.db.shift_dialogue(message):
@@ -8058,6 +8132,17 @@ def install(bot, owner_id=None):
     except (OSError, sqlite3.Error, ValueError):
         log.warning("预约未启用，无法打开预约数据库。请核对持久磁盘的挂载路径和写入权限。")
         return None
+
+    baseline = os.environ.get("CONFIRMED_SHIFT_BASELINE")
+    if baseline:
+        try:
+            payload = json.loads(baseline)
+            day = date.fromisoformat(payload["day"])
+            if day == duty_day(datetime.now(MYT)):
+                count = db.restore_shift_baseline(day, payload["shifts"])
+                print(f"Confirmed room shifts restored: {count}/{len(payload['shifts'])}", flush=True)
+        except (KeyError, TypeError, ValueError, AttributeError, sqlite3.Error, MorningFormatError):
+            log.warning("无法恢复指定营业日的排班，继续读取编号群。")
 
     if callable(getattr(bot,"callback_query_handler",None)):
         @bot.callback_query_handler(func=lambda q: bool(re.fullmatch(r"cc:\d+:\d+",q.data or "")))
