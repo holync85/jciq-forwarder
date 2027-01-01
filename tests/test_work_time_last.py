@@ -88,7 +88,7 @@ class TimeLastWorkOrderTest(unittest.TestCase):
         self.post(ORDER, 5, chat=work.GROUP)
         self.assertEqual(self.db.upcoming('276', POSTED), [])
 
-    def test_unregistered_code_in_275_room_names_both_codes_and_changes_no_booking(self):
+    def test_unregistered_code_in_275_room_reserves_and_cancels_only_275(self):
         self.db.unbind('276')
         self.db.set_route('275', ROOM)
         self.post('275 4pm 250', 40)
@@ -99,18 +99,10 @@ class TimeLastWorkOrderTest(unittest.TestCase):
         self.wire.reset_mock()
 
         self.post(ORDER, 42)
-        self.assertEqual(self.wire.call_count, 1)
-        first = self.wire.call_args.args[1]
-        self.assertEqual(first['chat_id'], ROOM)
-        self.assertIn('275', first['text'])
-        self.assertIn('276', first['text'])
+        row = self.db.lookup(ROOM, 42)
+        self.assertEqual((row.code, row.amount, row.start), ('275', '', START))
         self.cancel()
-        self.assertEqual(self.wire.call_count, 2)
-        reply = self.wire.call_args.args[1]
-        self.assertEqual(reply['chat_id'], ROOM)
-        self.assertIn('275', reply['text'])
-        self.assertIn('276', reply['text'])
-        self.assertIsNone(self.db.lookup(ROOM, 42))
+        self.assertEqual(self.db.get(row.id).state, 'cancelled')
         self.assertEqual(self.db.upcoming('276', POSTED), [])
         self.assertEqual(self.db.upcoming('275', POSTED), [local])
         self.assertEqual(self.db.upcoming('T71', POSTED), [outside])

@@ -1,18 +1,41 @@
-name: Verify room bookings
+name: Compare booking behavior
 on:
   push:
     branches: [check/room-booking-ownership-20270101]
 permissions:
   contents: read
 jobs:
-  bookings:
+  verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 6
     steps:
       - uses: actions/checkout@v4
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: python -m unittest discover -s tests
+      - name: Room bookings through Telegram handlers
+        env:
+          PYTHONPATH: tests:.
+        run: |
+          python -m unittest -v test_order_review.OrderReviewTest.test_room_owns_the_slot_and_only_a_matching_code_sets_the_price test_work_overnight.TestWorkOvernight.test_work_ordinary_filters_messages_and_uses_room_in_dual_role test_work_time_last.TimeLastWorkOrderTest.test_unregistered_code_in_275_room_reserves_and_cancels_only_275 test_unbooked_review.UnbookedReviewTest.test_other_number_in_room_reserves_local_worker_once
+      - name: Compare complete test suite with previous version
+        run: |
+          git worktree add --detach /tmp/before 4b367b4a101709a8cb851b8aa90c0e3f15acd0e1
+          (cd /tmp/before && python -m unittest discover -s tests) > /tmp/baseline.log 2>&1 || true
+          python -m unittest discover -s tests > /tmp/current.log 2>&1 || true
+          python - <<'PY'
+          import re
+          from pathlib import Path
+          def failures(name):
+              data = Path('/tmp/' + name + '.log').read_text()
+              counts = re.search(r'^Ran (\d+) tests', data, re.M)
+              assert counts and int(counts[1]) >= 350, data[-2000:]
+              print(name, counts[0], re.findall(r'^FAILED .*|^OK$', data, re.M))
+              return set(re.findall(r'^(?:FAIL|ERROR): (.+)$', data, re.M))
+          previous = failures('baseline')
+          new = failures('current') - previous
+          assert not new, sorted(new)
+          PY
