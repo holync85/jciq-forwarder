@@ -29,20 +29,20 @@ class OrderReviewTest(unittest.TestCase):
         self.assertEqual(payload['chat_id'], uid)
         return payload['text']
 
-    def test_detects_original_in_wrong_room_once_and_shares_the_private_case(self):
-        wrong = '280 316pm\n260'
+    def test_room_owns_the_slot_and_only_a_matching_code_sets_the_price(self):
         for _ in range(2):
-            self.host.dispatch(wrong, chat=ROOM, mid=41)
-        for call in self.wire.call_args_list:
-            self.assertNotIn(NATIVE_LINK, str(call.args[1]))
-        self.assertEqual(self.db.upcoming('299', self.posted), [])
+            self.host.dispatch('280 316pm\n260', chat=ROOM, mid=41)
+        local, = self.db.upcoming('299', self.posted)
+        self.assertEqual((local.start, local.end, local.amount), (at(15, 16), at(16, 16), ''))
         self.assertEqual(self.db.upcoming('280', self.posted), [])
-        for uid in (fixture.OWNER, fixture.VIEWER):
-            with self.subTest(uid=uid):
-                review = self.view(uid)
-                self.assertEqual(review.count(NATIVE_LINK), 1)
-                self.assertIn('299', review)
-                self.assertIn('280', review)
+        self.assertNotIn(NATIVE_LINK, self.view())
+
+        self.host.dispatch('299 5pm 1h330', chat=ROOM, mid=42)
+        self.host.dispatch('280 7pm 1.5h330', chat=ROOM, mid=43)
+        self.host.dispatch('280 10pm 1h', chat=ROOM, mid=44)
+        slots = [(b.start, b.end, b.amount) for b in self.db.upcoming('299', self.posted)]
+        self.assertEqual(slots[1:], [(at(17), at(18), '330'), (at(19), at(20, 30), ''),
+                                     (at(22), at(23), '')])
 
     def test_done_only_closes_the_selected_case_and_replay_keeps_it_closed(self):
         self.host.dispatch('299 5pm 175', chat=ROOM, mid=38)
@@ -80,7 +80,7 @@ class OrderReviewTest(unittest.TestCase):
         self.assertEqual(len(self.db.upcoming('280', self.posted)), 1)
         for mid, text in (
             (60, '280 4pm 190?'), (61, 'Is 280 free at 4pm?'),
-            (62, '280 is that your room?'), (63, '988 4pm 190'),
+            (62, '280 is that your room?'), (63, '988 4pm 190?'),
         ):
             self.host.dispatch(text, chat=ROOM, mid=mid)
         self.host.dispatch('280 4pm 190', chat=ROOM, mid=64, forward_origin={'type': 'user'})

@@ -32,14 +32,17 @@ _LOOKS_LIKE_ORDER = re.compile(
     _FLAGS,
 )
 _DURATION = r"(?P<duration>\d{1,6}(?:\.\d{1,2})?)[ \t]*(?P<unit>hours?|hrs?|h|jam|小时|minutes?|mins?|m|分钟)"
-_BODY = re.compile(
+_ORDER_CLOCK = (
     r"(?:(?P<date>\d{4}-\d{2}-\d{2})[ \t]+)?"
     r"(?P<hour>\d{1,2})(?:[:.](?P<minute>\d{2})|(?P<compact_minute>\d{2})(?=[ \t]*[ap]m\b))?"
     r"(?:[ \t]*(?P<ampm>am|pm))?"
-    r"[ \t]+(?:RM[ \t]*)?(?P<amount>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)"
+)
+_BODY = re.compile(
+    _ORDER_CLOCK + r"[ \t]+(?:RM[ \t]*)?(?P<amount>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d{1,2})?)"
     rf"(?:[ \t]+(?P<ovn_prefix>OVN))?(?:[ \t]+{_DURATION})?(?:[ \t]+(?P<ovn_suffix>OVN))?",
     _FLAGS,
 )
+_ROOM_TIME_ONLY = re.compile(_ORDER_CLOCK + rf"(?:[ \t]+{_DURATION})?", _FLAGS)
 _FORMAT_HINT = "请按「编号 时间 金额」写一笔预约，例如 MM 5pm 680 1h。指定日期时，请在编号和时间之间加上 YYYY-MM-DD。"
 
 
@@ -79,7 +82,7 @@ def query_minutes(text: str, *, hint="查一小时发 /now，查两小时发 /no
     return duration_minutes(match)
 
 
-def parse_order(text: str, sent_at: datetime, *, allow_past: bool = False) -> Order | None:
+def parse_order(text: str, sent_at: datetime, *, allow_past: bool = False, room_code: str | None = None) -> Order | None:
     """Return None for chatter and raise OrderError for a malformed order."""
     if sent_at.tzinfo is None or sent_at.utcoffset() is None:
         raise ValueError("sent_at must be timezone-aware")
@@ -87,6 +90,9 @@ def parse_order(text: str, sent_at: datetime, *, allow_past: bool = False) -> Or
     if not header or not _LOOKS_LIKE_ORDER.match(header["body"]):
         return None
     body = _BODY.fullmatch(header["body"])
+    different_code = room_code is not None and room_code != header["code"].upper()
+    if not body and different_code:
+        body = _ROOM_TIME_ONLY.fullmatch(header["body"])
     if not body:
         raise OrderError(_FORMAT_HINT)
 
@@ -120,8 +126,13 @@ def parse_order(text: str, sent_at: datetime, *, allow_past: bool = False) -> Or
         start + timedelta(minutes=minutes or 1440)
     except OverflowError as exc:
         raise OrderError("预约结束日期超出范围，请检查时间和时长。") from exc
-    return Order(header["code"].upper(), start, body["amount"].replace(",", ""), minutes,
-                 bool(body["ovn_prefix"] or body["ovn_suffix"]))
+    fields = body.groupdict()
+    overnight = bool(fields.get("ovn_prefix") or fields.get("ovn_suffix"))
+    code = header["code"].upper()
+    amount = (fields.get("amount") or "").replace(",", "")
+    if different_code and not overnight:
+        code, amount = room_code, ""
+    return Order(code, start, amount, minutes, overnight)
 
 
 # Direct confirmations posted by a human in the assigned worker's own group.
@@ -1082,7 +1093,7 @@ _REVIEW_QUESTION = re.compile(
 _WORK_PACKAGE_FIELD = rf"{_DURATION}(?:[ \t]*[1-9]\d?[ \t]*s)?"
 _WORK_CODE_CLOCK_PACKAGE = re.compile(
     rf"(?P<code>{_CODE})[ \t]+(?P<clock>{_AM_PM_CLOCK}|\d{{1,2}}[.:]\d{{2}}|\d{{3,4}}[ap]m)"
-    rf"\s+{_WORK_PACKAGE_FIELD}[ \t]+{_WORK_PRICE_FIELD}", _FLAGS)
+    rf"\s+{_WORK_PACKAGE_FIELD}[ \t]*{_WORK_PRICE_FIELD}", _FLAGS)
 _WORK_TIME_LAST = re.compile(
     rf"(?P<code>{_CODE})[ \t]+(?:[1-9]\d?[ \t]*shots?[ \t]+)?{_WORK_PACKAGE_FIELD}[ \t]+{_WORK_PRICE_FIELD}[ \t]+{_WORK_CLOCK_FIELD}", _FLAGS)
 _WORK_TIME_FIRST = re.compile(
@@ -2843,6 +2854,29 @@ class Ledger:
             return [row["code"] for row in self._db.execute(
                 "SELECT code FROM routes WHERE target=? ORDER BY code", (chat_id,))]
 
+    def different_room_order(self, message):
+        """Read the slot from a single ordinary order posted in a different worker's room."""
+        chat = message["chat"]["id"]
+        text = (message.get("text") or message.get("caption") or "").strip()
+        if not text or _NONBOOKING.search(text) or not _direct_worker_author(message) or self.is_roster_feed(chat):
+            return None
+        line = _ordinary_work_line(text, posted=message["date"])
+        explicit = _EXPLICIT_BOOKING.fullmatch(text)
+        if explicit:
+            line = f"{explicit['code']} {explicit['clock']} {explicit['price']} {explicit['duration'] or ''}".strip()
+        header = _HEADER.fullmatch(line or "")
+        if not header or not _LOOKS_LIKE_ORDER.match(header["body"]):
+            return None
+        written = header["code"].upper()
+        codes = self.work_codes(chat)
+        if len(codes) != 1 or codes[0] == written or not (written.isdigit() or self.get_route(written) is not None):
+            return None
+        try:
+            order = parse_order(line, datetime.fromtimestamp(message["date"], MYT), room_code=codes[0])
+        except OrderError:
+            return None
+        return order if order and not order.overnight else None
+
     def checkin_alias_known(self, chat, code, sender, phrase, signal, mid):
         with self._lock:
             return self._db.execute("""SELECT 1 FROM worker_checkin_aliases
@@ -3121,7 +3155,7 @@ class Ledger:
             start = _timestamp(order.start)
             if (not booking or booking["code"] != order.code or booking["state"] != "sent" or booking["overnight"]
                     or booking["starts"] != start or booking["ends"] != start + (order.minutes or 60) * 60
-                    or not booking["amount"] or Decimal(booking["amount"]) != Decimal(order.amount)
+                    or not booking["amount"] or not order.amount or Decimal(booking["amount"]) != Decimal(order.amount)
                     or self.lookup(chat, original_mid) or self._work_reply_candidates(db, chat, original_mid)):
                 return
             linked = db.execute("""INSERT INTO work_ovn_receipts(chat,message_id,booking_id) VALUES(?,?,?)
@@ -3697,13 +3731,17 @@ class Ledger:
                     ).fetchone() is not None
                 if work_confirmed or (worker_origin and not overnight):
                     matches = (len(occupied) == 1 and (occupied[0]["starts"], occupied[0]["ends"]) == (begin, finish)
-                               and bool(existing.amount) and Decimal(existing.amount) == Decimal(str(amount))
+                               and (not existing.amount or amount == "" or Decimal(existing.amount) == Decimal(str(amount)))
+                               and not db.execute("SELECT 1 FROM pending_ovn_pair_members WHERE booking_id=?",
+                                                  (existing.id,)).fetchone()
                                and not db.execute("SELECT 1 FROM ovn_booking_tags WHERE booking_id=? UNION ALL "
                                                   "SELECT 1 FROM ovn_order_members WHERE booking_id=?",
                                                   (existing.id, existing.id)).fetchone())
                     db.execute("INSERT INTO work_ovn_receipts(chat,message_id,booking_id) VALUES(?,?,?)",
                                (*event, existing.id if matches else None))
                     if matches:
+                        if not existing.amount and amount:
+                            db.execute("UPDATE bookings SET amount=? WHERE id=?", (str(amount), existing.id))
                         if work_confirmed and existing.state != "sent":
                             db.execute("UPDATE bookings SET state='sent',target_message=? WHERE id=?",
                                        (source_message, existing.id))
@@ -4279,7 +4317,7 @@ class Ledger:
                     minutes = minutes or (matches[0]["ends"]-matches[0]["starts"])//60
             else:
                 matches = db.execute(f"""SELECT b.* FROM bookings b WHERE b.code=? AND b.target_chat=?
-                    AND b.state='sent' AND (b.amount=? OR ?) AND b.starts<=? AND b.ends>? AND NOT {IS_OVERNIGHT_BOOKING}
+                    AND b.state='sent' AND (b.amount=? OR b.amount='' OR ?) AND b.starts<=? AND b.ends>? AND NOT {IS_OVERNIGHT_BOOKING}
                     AND NOT EXISTS(SELECT 1 FROM work_outcalls o WHERE o.booking_id=b.id)
                     AND NOT EXISTS(SELECT 1 FROM work_extensions e WHERE e.chat=b.source_chat AND e.message_id=b.source_message)
                     LIMIT 2""", (code,chat,amount,amount is None,stamp if requests and not minutes else stamp+900,stamp)).fetchall()
@@ -5377,7 +5415,11 @@ class Ledger:
                     start = datetime.combine(old_day + timedelta(days=clock.hour < 3), clock, MYT)
                     updated = Order(anchor["code"],start,anchor["amount"],None,bool(anchor["overnight"]))
                 else:
-                    updated = _booking_revision_fields(message, anchor, reply)
+                    updated = None
+                    if not reply and not anchor["overnight"] and chat == anchor["target_chat"]:
+                        updated = self.different_room_order(message)
+                    if updated is None:
+                        updated = _booking_revision_fields(message, anchor, reply)
             except (OrderError, MorningFormatError, ValueError):
                 updated = None
             if not updated:
@@ -5396,7 +5438,7 @@ class Ledger:
                     amounts = {updated.code:str(base+fee)}
                 else:
                     amounts = {updated.code:updated.amount}
-                    base, fee = Decimal(updated.amount), 0
+                    base, fee = Decimal(updated.amount or "0"), 0
             start = _timestamp(updated.start)
             seconds = updated.minutes * 60 if updated.minutes else anchor["ends"] - anchor["starts"]
             end = start + seconds
@@ -7426,7 +7468,8 @@ class BookingBot:
             self.reply(message,f"已按编辑后的原单取消预约 #{result.booking.id} · {result.booking.code}。")
         elif result.status == "revised":
             item = result.booking
-            self.reply(message,f"已更新预约 #{item.id} · {item.code} · {_slot_range(item.start,item.end,duty_day(item.start))} · RM{item.amount}")
+            price = f"RM{item.amount}" if item.amount else "金额待定"
+            self.reply(message,f"已更新预约 #{item.id} · {item.code} · {_slot_range(item.start,item.end,duty_day(item.start))} · {price}")
         elif result.status == "unclear":
             self.reply(message,"未能从这次修改核实完整预约，请核对原消息中的编号、时间、时长和金额。原时段已保留。")
         elif result.status == "conflict":
@@ -7493,6 +7536,13 @@ class BookingBot:
                 and re.fullmatch(r"[1-9]\d{1,5}", text) and _direct_worker_author(message)
                 and self.db.is_destination(chat)):
             self.db.note_arrival_price(message, text)
+        local_order = self.db.different_room_order(message)
+        if local_order:
+            result = self.db.reserve(chat, mid, local_order.code, local_order.start, local_order.minutes,
+                                     local_order.amount, work_confirmed=True)
+            if result.status == "conflict":
+                self.reply(message, f"{local_order.code} 的这个时段已有预约，请核对原单。")
+            return True
         if not edited and not message.get("edit_date") and self.review_wrong_room_order(message, text):
             return False  # Review owns the mismatch notice; allow normal translation.
         target = message.get("reply_to_message") or {}
