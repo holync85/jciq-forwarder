@@ -1,0 +1,18 @@
+name: Verify room bookings
+on:
+  push:
+    branches: [check/room-booking-ownership-20270101]
+permissions:
+  contents: read
+jobs:
+  bookings:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m unittest discover -s tests
