@@ -1437,6 +1437,10 @@ def _booking_revision_fields(message, anchor, reply):
         return Order(package["code"].upper(), start, amount, minutes, bool(anchor["overnight"]))
     if heading:
         return None
+    if not reply:
+        shared = _shared_room_slot(text, anchor["code"], message["date"])
+        if shared:
+            return shared
     line = _ordinary_work_line(text, posted=message["date"]) if not reply else body
     parsed = parse_order(line, when, allow_past=True) if line else None
     if parsed is None:
@@ -1902,6 +1906,24 @@ def _joint_package_outcall(lines, posted):
     if 3<=start.hour<11 or not _crosses_duty_close(start,hours):
         return None
     return JointOutcall(start,tuple(sorted(shares.items())),fees[0],hours,venues[0],next(iter(sessions),0))
+
+
+_SHARED_ROOM_ORDER = re.compile(
+    rf"(?P<first>{_CODE})\s+(?P<second>{_CODE})\s+3p\s+(?:rm\s*)?(?P<total>[1-9]\d*)"
+    rf"\s+(?P<term>{_DURATION})\s+{_COMPACT_TIME}", _FLAGS)
+
+
+def _shared_room_slot(text, code, posted):
+    fields = _SHARED_ROOM_ORDER.fullmatch(text.strip())
+    if not fields:
+        return None
+    codes = {fields["first"].upper(), fields["second"].upper()}
+    if code not in codes or len(codes) != 2:
+        return None
+    # Each numbered room confirms its own participant. The price is for the whole order.
+    order = parse_order(f"{code} {fields['clock']} {fields['total']} {fields['term']}",
+                        datetime.fromtimestamp(posted, MYT))
+    return Order(code, order.start, "", order.minutes)
 
 
 def _room_booking_fields(body, code):
@@ -2963,6 +2985,28 @@ class Ledger:
                 body=excluded.body,status='seen' WHERE booking_intake.revision<excluded.revision""",
                 (chat,mid,topic or 0,posted,revision,day,"/".join(codes),"sp" if sp else "room",text,(message.get("reply_to_message") or {}).get("message_id")))
 
+    def restore_future_room_slots(self, now):
+        """Recover still-future native originals missed by the previous parser."""
+        with self._lock:
+            rows = self._db.execute("""SELECT i.*, w.message_id AS rejected_mid
+                FROM booking_intake i LEFT JOIN work_ovn_receipts w ON w.chat=i.chat AND w.message_id=i.mid
+                WHERE i.day=? AND i.source='room' AND i.revision=i.posted AND i.reply_mid IS NULL
+                  AND w.booking_id IS NULL AND NOT EXISTS (SELECT 1 FROM bookings b
+                    WHERE b.source_chat=i.chat AND b.source_message=i.mid)""", (duty_day(now).isoformat(),)).fetchall()
+        for row in rows:
+            if self.work_codes(row["chat"]) != [row["code"]]:
+                continue
+            try:
+                order = _shared_room_slot(row["body"], row["code"], row["posted"])
+                if not order and row["rejected_mid"] is not None:
+                    line = _ordinary_work_line(row["body"], posted=row["posted"])
+                    order = parse_order(line, datetime.fromtimestamp(row["posted"], MYT)) if line else None
+            except OrderError:
+                continue
+            if order and order.code == row["code"] and not order.overnight and order.start > now:
+                self.reserve(row["chat"], row["mid"], order.code, order.start, order.minutes, order.amount,
+                             work_confirmed=True, room_priority=True, recover=True)
+
     def retry_dispatch_intake(self, now):
         # Recover an interrupted, just-arrived dispatch only before another room event could supersede it.
         with self._lock:
@@ -3691,7 +3735,7 @@ class Ledger:
             ).fetchone())
 
     def reserve(self, source_chat, source_message, code, start, minutes, amount, *, topic=None,
-                overnight=False, origin="", work_confirmed=False, record_only=False):
+                overnight=False, origin="", work_confirmed=False, record_only=False, room_priority=False, recover=False):
         key = _code(code)
         begin = _timestamp(start)
         with self._write() as db:
@@ -3706,6 +3750,15 @@ class Ledger:
                 return Result("duplicate", previous)
             event = (source_chat, source_message)
             # This deployed receipt table also links ordinary worker confirmations and SP mirrors.
+            if recover and room_priority and work_confirmed:
+                # Never replay an original over a subsequent cancellation, edit, or new room order.
+                if db.execute("""SELECT 1 FROM booking_intake WHERE chat=? AND mid>?
+                        UNION ALL SELECT 1 FROM work_cancel_events WHERE chat=? AND message_id>?
+                        UNION ALL SELECT 1 FROM work_retime_events WHERE chat=? AND message_id>?
+                        UNION ALL SELECT 1 FROM work_order_reviews WHERE chat=? AND message_id=? AND closed=1
+                        LIMIT 1""", event*4).fetchone():
+                    return Result("superseded")
+                db.execute("DELETE FROM work_ovn_receipts WHERE chat=? AND message_id=? AND booking_id IS NULL",event)
             if db.execute("SELECT 1 FROM work_ovn_receipts WHERE chat=? AND message_id=?", event).fetchone():
                 return Result("observed")
             if target is None:
@@ -3718,35 +3771,42 @@ class Ledger:
             finish = _timestamp(start + timedelta(minutes=duration))
             occupied = db.execute(
                 f"SELECT * FROM bookings WHERE code=? AND {OVERLAPS_BOOKING} "
-                "ORDER BY starts, id LIMIT 2",
-                (key, finish, begin),
+                "ORDER BY (starts=? AND ends=?) DESC, starts, id",
+                (key, finish, begin, begin, finish),
             ).fetchall()
             if occupied:
                 existing = _booking(occupied[0])
                 worker_origin = existing.source_chat == existing.target_chat == target
-                if not overnight and not worker_origin and not work_confirmed:
+                if not overnight and not worker_origin:
                     worker_origin = db.execute(
                         "SELECT 1 FROM work_ovn_receipts WHERE chat=? AND booking_id=? LIMIT 1",
                         (target, existing.id),
                     ).fetchone() is not None
+                room_price_wins = room_priority and work_confirmed and not worker_origin
                 if work_confirmed or (worker_origin and not overnight):
-                    matches = (len(occupied) == 1 and (occupied[0]["starts"], occupied[0]["ends"]) == (begin, finish)
-                               and (not existing.amount or amount == "" or Decimal(existing.amount) == Decimal(str(amount)))
+                    matches = ((len(occupied) == 1 or room_priority) and (occupied[0]["starts"], occupied[0]["ends"]) == (begin, finish)
+                               and (room_price_wins or not existing.amount or amount == "" or Decimal(existing.amount) == Decimal(str(amount)))
                                and not db.execute("SELECT 1 FROM pending_ovn_pair_members WHERE booking_id=?",
                                                   (existing.id,)).fetchone()
                                and not db.execute("SELECT 1 FROM ovn_booking_tags WHERE booking_id=? UNION ALL "
                                                   "SELECT 1 FROM ovn_order_members WHERE booking_id=?",
                                                   (existing.id, existing.id)).fetchone())
-                    db.execute("INSERT INTO work_ovn_receipts(chat,message_id,booking_id) VALUES(?,?,?)",
-                               (*event, existing.id if matches else None))
                     if matches:
-                        if not existing.amount and amount:
+                        db.execute("INSERT INTO work_ovn_receipts(chat,message_id,booking_id) VALUES(?,?,?)",
+                                   (*event, existing.id))
+                        if amount and (room_price_wins or not existing.amount):
                             db.execute("UPDATE bookings SET amount=? WHERE id=?", (str(amount), existing.id))
                         if work_confirmed and existing.state != "sent":
                             db.execute("UPDATE bookings SET state='sent',target_message=? WHERE id=?",
                                        (source_message, existing.id))
                         return Result("matched", self.get(existing.id))
-                return Result("conflict", existing)
+                # A confirmed room slot must still block availability when a desk booking
+                # or an overnight reservation overlaps. Keep both original message identities.
+                already_covered = occupied[0]["starts"] <= begin and occupied[0]["ends"] >= finish
+                if not (room_priority and work_confirmed) or (already_covered and worker_origin):
+                    if work_confirmed or (worker_origin and not overnight):
+                        db.execute("INSERT INTO work_ovn_receipts(chat,message_id,booking_id) VALUES(?,?,NULL)", event)
+                    return Result("conflict", existing)
             if not work_confirmed and db.execute(
                     "SELECT 1 FROM outcall_travel WHERE code=? AND starts<? AND ends>? LIMIT 1",
                     (key,finish,begin)).fetchone():
@@ -3764,6 +3824,8 @@ class Ledger:
             if overnight:
                 db.execute("INSERT INTO ovn_booking_tags (booking_id,duty_day,origin) VALUES (?,?,?)",
                            (inserted.lastrowid, duty_day(start).isoformat(), origin))
+            if occupied:
+                return Result("room_overlap", existing)
             return Result("new", self.get(inserted.lastrowid))
 
     def queue_outcall(self, chat, mid, topic, posted, code, minutes, base, fee, *, send_now=False, service=None):
@@ -7545,11 +7607,23 @@ class BookingBot:
                 and re.fullmatch(r"[1-9]\d{1,5}", text) and _direct_worker_author(message)
                 and self.db.is_destination(chat)):
             self.db.note_arrival_price(message, text)
-        local_order = self.db.different_room_order(message)
+        local_order = None
+        body = (text or message.get("caption") or "").strip()
+        if _SHARED_ROOM_ORDER.fullmatch(body) and _direct_worker_author(message):
+            codes = self.db.work_codes(chat)
+            if len(codes) == 1 and not self.db.is_roster_feed(chat) and not self.db.is_ovn_source(chat, source_topic(message)):
+                try:
+                    local_order = _shared_room_slot(body, codes[0], message["date"])
+                except OrderError as error:
+                    self.reply(message, str(error))
+                    return True
+        local_order = local_order or self.db.different_room_order(message)
         if local_order:
             result = self.db.reserve(chat, mid, local_order.code, local_order.start, local_order.minutes,
-                                     local_order.amount, work_confirmed=True)
-            if result.status == "conflict":
+                                     local_order.amount, work_confirmed=True, room_priority=not message.get("reply_to_message"))
+            if result.status == "room_overlap":
+                self.reply(message, self.room_overlap_notice(local_order, result.booking))
+            elif result.status == "conflict":
                 self.reply(message, f"{local_order.code} 的这个时段已有预约，请核对原单。")
             return True
         if not edited and not message.get("edit_date") and self.review_wrong_room_order(message, text):
@@ -7685,12 +7759,22 @@ class BookingBot:
                 self.reply(message, str(error))
             return True
         if order is not None and not order.overnight:
-            result = self.db.reserve(chat, mid, order.code, order.start, order.minutes, order.amount, work_confirmed=True)
+            result = self.db.reserve(chat, mid, order.code, order.start, order.minutes, order.amount, work_confirmed=True,
+                                     room_priority=not message.get("reply_to_message"))
             if message.get("reply_to_message") and result.status in {"new", "matched", "duplicate", "observed"}:
                 self.db.link_reviewed_work_reply(message, order, self.owner)
-            if result.status == "conflict" and not self.review_unbooked_work_order(message, review_text, "conflict"):
+            if result.status == "room_overlap":
+                self.reply(message, self.room_overlap_notice(order, result.booking))
+            elif result.status == "conflict" and not self.review_unbooked_work_order(message, review_text, "conflict"):
                 self.reply(message, f"{order.code} 的这个时段已有预约，本条未新增。请负责人核对原单。")
         return True
+
+    @staticmethod
+    def room_overlap_notice(order, other):
+        day = duty_day(order.start)
+        current = _slot_range(order.start, order.start + timedelta(minutes=order.minutes or 60), day)
+        previous = _slot_range(other.start, other.end, day)
+        return f"{order.code} 已按编号群原单登记 {current}。与已有预约 {previous} 撞期，请核对。"
 
     def observe_work_overnight(self, message):
         chat = message["chat"]["id"]
@@ -8101,6 +8185,7 @@ class _LiveAvailabilityBoards:
                 day = duty_day(now)
                 if day != archived_day:
                     self.db.archive_past_signals(day)
+                    self.db.restore_future_room_slots(now)
                     archived_day = day
                 self.refresh(now, stopped)
             except Exception:
