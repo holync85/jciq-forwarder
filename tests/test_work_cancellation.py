@@ -56,8 +56,11 @@ class TestWorkCancellation(unittest.TestCase):
             self.cancel(2, 20, **args)
         for text in ['cc #2', '请取消', '取消。', '/cc']:
             self.cancel(2, 20, text)
-        self.original('cc', mid=25)
         self.wire.assert_not_called()
+        self.original('cc', mid=25)
+        self.wire.assert_called_once()
+        self.assertEqual(self.wire.call_args.args[1]['chat_id'], 81)
+        self.assertEqual(self.db.get(bid).state, 'sent')
         self.cancel(2, 30, original_chat=-90)
         self.assertIn('未释放', self.wire.call_args.args[1]['text'])
         self.cancel(3, 31)
@@ -70,6 +73,29 @@ class TestWorkCancellation(unittest.TestCase):
         self.cancel(2, 33)
         self.assertIn('未释放', self.wire.call_args.args[1]['text'])
         self.assertEqual(self.db.get(bid).state, 'sent')
+
+    def test_quoted_dispatch_with_no_booking_never_proposes_another_slot(self):
+        target = {'chat': {'id': work.GROUP}, 'message_id': 2,
+                  'text': 'T71\nTest Hotel (Outcall)\n3.00am Send\n8H\n3S\nRM800+RM130=RM930'}
+        self.original(target['text'], mid=2)
+        self.original('Cc', mid=4, reply_to_message=target)
+        self.original('T71 12am 250', mid=5)
+        self.original('Cc', mid=6, reply_to_message=target)
+        self.original('Cc', mid=6, reply_to_message=target)
+        rows = self.db._db.execute(
+            'SELECT mid,decision,proposed,quoted FROM cc_trials ORDER BY mid').fetchall()
+        self.assertEqual([tuple(r) for r in rows],
+                         [(4, 'review', None, None), (6, 'review', None, None)])
+        self.assertEqual(self.db.lookup(work.GROUP, 5).state, 'sent')
+
+    def test_confirmation_after_business_day_close_preserves_booking(self):
+        self.original('T71 12am 250', mid=2)
+        self.original('cc', mid=3)
+        case, proposed = self.db._db.execute('SELECT rowid,proposed FROM cc_trials').fetchone()
+        self.assertEqual(proposed, self.db.lookup(work.GROUP, 2).id)
+        later = work.NOW + timedelta(days=1)
+        self.assertIn('已变', self.db.resolve_cc_trial(case, proposed, later))
+        self.assertEqual(self.db.get(proposed).state, 'sent')
 
     def test_historic_sp_delivery_anchor_and_worker_receipt_both_remain_valid(self):
         self.original('T71 12am 250', mid=2, chat=work.SOURCE)
