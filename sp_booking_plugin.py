@@ -1140,6 +1140,11 @@ _ARRIVAL_LAST = re.compile(
     r"(?P<hour>\d{1,2})[.:](?P<minute>[0-5]\d)\s*(?P<period>am|pm)?\s*到", _FLAGS)
 
 
+_RELATIVE_PACKAGE_LAST = re.compile(
+    r"(?P<code>[0-9]{2,4}|MM)\s+[1-9]\d?\s*s\s+(?P<hours>[1-9]\d?)\s*(?:h|hrs?|hours?)"
+    r"\s+(?:rm\s*)?(?P<price>[1-9]\d{1,5})\s+(?P<delay>[1-9]\d?)\s*min(?:s|utes?)?", _FLAGS)
+
+
 def _ordinary_work_line(text, *, allow_source=True, posted=None):
     """Normalize an ordinary native work order for the shared booking parser."""
     lines = [line.strip() for line in text.splitlines() if line.strip()]
@@ -1149,6 +1154,11 @@ def _ordinary_work_line(text, *, allow_source=True, posted=None):
         r"([0-9]{2,4}|MM)\s+([1-9]\d?)\s*min(?:utes?)?\s+(?:rm\s*)?([1-9]\d{1,5})"
         r"\s+([1-9]\d?)\s*(?:hr?s?|hours?)\s*[1-9]\d?s(?:\s*\n(?:华人生客|華人生客))?",
         "\n".join(lines), _FLAGS)
+    trailing = _RELATIVE_PACKAGE_LAST.fullmatch(" ".join(lines))
+    if trailing and type(posted) is int:
+        sent = datetime.fromtimestamp(posted, MYT).replace(second=0, microsecond=0)
+        start = sent + timedelta(minutes=int(trailing["delay"]))
+        return f"{trailing['code']} {start:%Y-%m-%d %H:%M} {trailing['price']} {trailing['hours']}h"
     if relative and type(posted) is int:
         start = datetime.fromtimestamp(posted, MYT).replace(second=0, microsecond=0) + timedelta(minutes=int(relative[2]))
         return f"{relative[1]} {start:%Y-%m-%d %H:%M} {relative[3]} {relative[4]}h"
@@ -2998,12 +3008,14 @@ class Ledger:
                 continue
             try:
                 order = _shared_room_slot(row["body"], row["code"], row["posted"])
-                if not order and row["rejected_mid"] is not None:
+                trailing = _RELATIVE_PACKAGE_LAST.fullmatch(" ".join(row["body"].split()))
+                if not order and (trailing or row["rejected_mid"] is not None):
                     line = _ordinary_work_line(row["body"], posted=row["posted"])
                     order = parse_order(line, datetime.fromtimestamp(row["posted"], MYT)) if line else None
             except OrderError:
                 continue
-            if order and order.code == row["code"] and not order.overnight and order.start > now:
+            if order and order.code == row["code"] and not order.overnight and (
+                    order.start > now or (trailing and now < order.start + timedelta(seconds=CHECKIN_GRACE_SECONDS))):
                 self.reserve(row["chat"], row["mid"], order.code, order.start, order.minutes, order.amount,
                              work_confirmed=True, room_priority=True, recover=True)
 
