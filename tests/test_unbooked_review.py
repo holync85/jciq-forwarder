@@ -49,17 +49,13 @@ class UnbookedReviewTest(unittest.TestCase):
             self.assertIn('950', report)
             self.assertEqual(report.count(LINK + '71'), 1)
 
-    def test_wrong_number_alert_replies_only_in_the_receiving_group(self):
+    def test_other_number_in_room_reserves_local_worker_once(self):
         self.db.set_route('280', -1001234567280)
         for _ in range(2):
             self.host.dispatch('280 11.30pm\n250', chat=ROOM, mid=76)
-        self.assertEqual(len(self.wire.call_args_list), 1)
-        payload = self.wire.call_args.args[1]
-        self.assertEqual(payload['chat_id'], ROOM)
-        self.assertEqual(payload['reply_parameters']['message_id'], 76)
-        self.assertNotIn(LINK, payload['text'])
-        self.assertIn(LINK + '76', self.reviews())
-        self.assertEqual(self.db.upcoming('950', self.posted), [])
+        row, = self.db.upcoming('950', self.posted)
+        self.assertEqual((row.amount, row.source_message), ('', 76))
+        self.assertNotIn(LINK + '76', self.reviews())
         self.assertEqual(self.db.upcoming('280', self.posted), [])
 
     def test_rate_limited_alert_retries_the_original_on_a_later_update(self):

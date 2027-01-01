@@ -207,7 +207,7 @@ class TestWorkOvernight(unittest.TestCase):
         self.assertEqual(self.db.overnight_starts(NOW), [('T71', '🇹🇭', int(first.end.timestamp()))])
         self.assertEqual(self.report(), [])
 
-    def test_work_ordinary_filters_messages_and_preserves_sp_topic_in_dual_role(self):
+    def test_work_ordinary_filters_messages_and_uses_room_in_dual_role(self):
         self.db.set_route('T72', -18)
         for extra in ({'sender_chat':{'id':GROUP}}, {'from':{'id':3,'is_bot':True}},
                       {'sender_business_bot':{'id':7}}, {'via_bot':{'id':7}},
@@ -218,16 +218,14 @@ class TestWorkOvernight(unittest.TestCase):
         self.original('T71 12am 250', chat=-44)
         self.assertEqual(self.count(), 0)
         self.wire.assert_not_called()
-        self.original('T72 12am 250')
-        self.assertIn('绑定不符', self.wire.call_args.args[1]['text'])
-        self.wire.reset_mock()
+        self.original('T72 12am 250', mid=5)
+        self.assertEqual(self.db.lookup(GROUP, 5).amount, '')
         self.db.add_source(GROUP, topic=4)
-        self.original('T71 12am 250', mid=6, topic=4)
+        self.original('T71 1am 250', mid=6, topic=4)
         self.assertEqual(self.db.lookup(GROUP, 6).target_chat, GROUP)
-        self.assertEqual(self.translated[-1], 'T71 12am 250')
-        self.wire.assert_not_called()
-        self.original('T72 12am 250', mid=7, topic=4)
-        self.assertEqual(self.db.lookup(GROUP, 7).target_chat, -18)
+        self.original('T72 2am 250', mid=7, topic=4)
+        later = self.db.lookup(GROUP, 7)
+        self.assertEqual((later.target_chat, later.code, later.amount), (GROUP, 'T71', ''))
         self.wire.assert_not_called()
 
     def test_sp_order_is_silent_and_blocks_one_hour_in_both_groups(self):
