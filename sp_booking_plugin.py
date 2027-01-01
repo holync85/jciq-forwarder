@@ -1160,6 +1160,9 @@ def _ordinary_work_line(text, *, allow_source=True, posted=None):
         line = lines[1]
     else:
         return None
+    labeled = re.fullmatch(rf"(?P<code>{_CODE})[ \t]+booking[ \t]+{_WORK_CLOCK_FIELD}[ \t]+{_WORK_PRICE_FIELD}", line, _FLAGS)
+    if labeled:
+        return f"{labeled['code']} {labeled['clock']} {labeled['price']}"
     arrival = _ARRIVAL_LAST.fullmatch(line)
     if arrival and type(posted) is int:
         sent = datetime.fromtimestamp(posted, MYT).replace(second=0,microsecond=0)
@@ -2339,6 +2342,11 @@ class Ledger:
             CREATE TABLE IF NOT EXISTS no_show_policy (
                 singleton INTEGER PRIMARY KEY CHECK(singleton=1), enabled_at INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS cc_work_context (
+                chat INTEGER NOT NULL, mid INTEGER NOT NULL, posted INTEGER NOT NULL,
+                PRIMARY KEY(chat,mid)
+            );
+            CREATE INDEX IF NOT EXISTS cc_context_time ON cc_work_context(chat,posted);
             CREATE TABLE IF NOT EXISTS cc_trials (
                 chat INTEGER NOT NULL, mid INTEGER NOT NULL, posted INTEGER NOT NULL, code TEXT NOT NULL,
                 candidates TEXT NOT NULL, proposed INTEGER, quoted INTEGER, had_reply INTEGER NOT NULL,
@@ -5507,6 +5515,17 @@ class Ledger:
             db.execute("UPDATE work_retime_events SET applied=1 WHERE chat=? AND message_id=?", (chat, mid))
             return Result("rescheduled", self.get(anchor["id"]))
 
+    def note_cc_context(self, message, text):
+        """Remember direct evidence of a competing walk-in or mirror for a bare CC."""
+        if not re.fullmatch(r"(?:[A-Z0-9]+\s+\d+\s+\d+s|\d+\s+\d+s\s+mirror\s+r|no see ctm|\d{2,4}\s*\+\s*\d{2,4}\s+room\s+\d+)", text, _FLAGS):
+            return
+        chat = message["chat"]["id"]
+        if source_topic(message) or len(self.work_codes(chat)) != 1 or self.has_source(chat) or self.is_roster_feed(chat):
+            return
+        with self._write() as db:
+            db.execute("INSERT OR IGNORE INTO cc_work_context(chat,mid,posted) VALUES(?,?,?)",
+                       (chat, message["message_id"], message["date"]))
+
     def trial_cancel(self, message, clock):
         """Freeze the evidence before an ordinary cancellation changes it."""
         chat, mid, posted = message["chat"]["id"], message["message_id"], message["date"]
@@ -5529,6 +5548,10 @@ class Ledger:
                 UNION ALL SELECT 1 FROM work_outcalls WHERE chat=:chat AND closing>:posted AND cancelled=0 AND booking_id IS NULL
                 UNION ALL SELECT 1 FROM room_requests WHERE chat=:chat AND closed=0 AND posted>=:opens LIMIT 1""",
                 dict(params, opens=closes-86400)).fetchone()
+            if clock is None and not message.get("reply_to_message") and not other:
+                other = db.execute("""SELECT 1 FROM cc_work_context WHERE chat=:chat AND mid<:mid
+                    AND posted BETWEEN :earliest AND :posted LIMIT 1""",
+                    dict(params, earliest=max(posted-900, closes-86400))).fetchone()
             matching = rows if clock is None else [
                 r for r in rows if datetime.fromtimestamp(r["starts"], MYT).time() in clock]
             proposed = None
@@ -5546,6 +5569,8 @@ class Ledger:
                 anchor = self._routed_work_reply(anchors, chat)
                 if anchor is not None:
                     quoted = anchor["id"]
+            if reply and proposed is not None and proposed != quoted:
+                proposed, decision = None, "review"
             snapshots = [(r["id"],r["starts"],r["ends"]) for r in matching if r["state"]=="sent" and r["starts"]>posted]
             cur = db.execute("INSERT INTO cc_trials(chat,mid,posted,code,candidates,proposed,quoted,had_reply,decision) "
                              "VALUES(?,?,?,?,?,?,?,?,?)", (chat,mid,posted,codes[0],json.dumps(snapshots),proposed,
@@ -7460,6 +7485,7 @@ class BookingBot:
             return True
         if (not edited and not message.get("edit_date") and message.get("date")
                 and _direct_worker_author(message, allow_quote=True)):
+            self.db.note_cc_context(message, text)
             if not message.get("quote"):
                 self.db.acknowledge_mirror(message, text)
             if self.db.short_mirror_followup(message, text):
