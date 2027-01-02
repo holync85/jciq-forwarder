@@ -624,7 +624,7 @@ _MIRROR_ARRIVAL = re.compile(
     r"(?:[ \t]+(?:rm[ \t]*)?[1-9]\d{1,4})?(?:[ \t]+room)?[.!。！]?", _FLAGS)
 _ARRIVAL_CUE = re.compile(
     r"(?:(?:customer|ctm|guest)[ \t]+)?(?:r|reach(?:ed)?|arrived|(?:dah[ \t]+|sudah[ \t]+)?sampai|room(?:[ \t]+lai)?)"
-    r"|(?:客人|顾客|顧客)?(?:已经|已經|已)?到(?:了|啦)", _FLAGS)
+    r"(?:[ \t]+(?:bro|boss))?|(?:客人|顾客|顧客)?(?:已经|已經|已)?到(?:了|啦)", _FLAGS)
 _ROOM_ARRIVAL_CARD = re.compile(
     r"(?:(?:[A-Z][A-Z0-9_-]{0,25})\s+)?(?P<code>[1-9]\d{2}|MM)\s+rm\s*(?P<price>[1-9]\d{1,4})"
     r"\s+[1-9]\d?\s*(?:s|shots?)\s+(?P<cue>[^\n]+)", _FLAGS)
@@ -688,6 +688,7 @@ def _mirror_offer(message, text):
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if not lines:
         return None
+    package = re.fullmatch(r"(?:rm\s*)?([1-9]\d{1,4})\s+([1-9]\d?)h[1-9]\d?s\s+mirror(?:\s+r)?", lines[0], _FLAGS) if len(lines)==1 else None
     compact = _MIRROR_SHORT.fullmatch(lines[0]) if len(lines) == 1 else None
     local_prices = _LOCAL_MIRROR_PRICES.fullmatch(lines[0]) if len(lines) == 1 else None
     pair = _MIRROR_PRICE_PAIR.fullmatch(" ".join(lines))
@@ -695,6 +696,10 @@ def _mirror_offer(message, text):
     arrival = len(lines) == 1 and _MIRROR_ARRIVAL.fullmatch(lines[0])
     if pair or arrival:
         codes, minutes, amount = None, 60, ""
+    elif package:
+        if int(package[2]) > 24:
+            return None
+        codes, minutes, amount = None, int(package[2])*60, package[1]
     elif listed:
         codes, minutes, amount = listed["codes"].split("-"), 60, listed["price"]
     elif local_prices:
@@ -731,7 +736,7 @@ def _mirror_offer(message, text):
             or type(sent) is not int or not 0 < sent <= posted
             or duty_day(datetime.fromtimestamp(sent, MYT)) != duty_day(datetime.fromtimestamp(posted, MYT))):
         return None
-    short = compact or local_prices or pair or arrival
+    short = package or compact or local_prices or pair or arrival
     label = "short:" + " ".join(text.lower().split()) if short else "/".join(sorted(codes))
     key = f"{sender['id']}:{sent}:{minutes}:{amount}:" + label
     if short and not origin and not any(k.startswith("forward_") for k in message):
@@ -1341,6 +1346,24 @@ _RELATIVE_PACKAGE_LAST = re.compile(
     r"\s+(?:rm\s*)?(?P<price>[1-9]\d{1,5})\s+(?P<delay>[1-9]\d?)\s*min(?:s|utes?)?", _FLAGS)
 
 
+_MENU_BOOKING = re.compile(
+    rf"(?P<code>{_CODE})\s+(?P<clock>{_AM_PM_CLOCK}|\d{{1,2}}:\d{{2}})\s+"
+    r"(?:rm\s*)?(?P<first>[1-9]\d{1,4})(?:[ \t]*/[ \t]*[1-9]\d{1,4}){1,5}"
+    r"(?:\s+(?:cus|customer) (?:maybe |may )?(?:will )?pay (?:sgd|rm|cash))?", _FLAGS)
+
+
+def _menu_booking(text, posted):
+    menu = _MENU_BOOKING.fullmatch(text.strip())
+    if menu and posted:
+        # Parse the clock using the normal order rules. A price list is not a confirmed price.
+        try:
+            order = parse_order(f"{menu['code']} {menu['clock']} {menu['first']}", datetime.fromtimestamp(posted, MYT))
+        except OrderError:
+            return None
+        if order:
+            return replace(order, amount="")
+
+
 def _stacked_room_order(text):
     """Read a source label followed by the ordinary order fields on separate lines."""
     lines = [line.strip() for line in text.splitlines() if line.strip()]
@@ -1674,6 +1697,9 @@ def _booking_revision_fields(message, anchor, reply):
     if heading:
         return None
     if not reply:
+        menu = _menu_booking(text, message["date"])
+        if menu and not anchor["overnight"]:
+            return menu
         shared = _shared_room_slot(text, anchor["code"], message["date"])
         if shared:
             return shared
@@ -2797,6 +2823,8 @@ class Ledger:
                     AND NOT EXISTS(SELECT 1 FROM ordinary_visits v WHERE v.booking_id=b.id)""")
                 db.execute("DROP VIEW early_wait_intervals")
             wait_columns = {r["name"] for r in db.execute("PRAGMA table_info(booking_waits)")}
+            if "arrived" not in wait_columns:
+                db.execute("ALTER TABLE booking_waits ADD COLUMN arrived INTEGER NOT NULL DEFAULT 0")
             if "prompt_mid" not in wait_columns:
                 db.execute("ALTER TABLE booking_waits ADD COLUMN prompt_mid INTEGER")
                 db.execute("ALTER TABLE booking_waits ADD COLUMN answer_by INTEGER")
@@ -3437,6 +3465,8 @@ class Ledger:
                 continue
             try:
                 order = _shared_room_slot(row["body"], row["code"], row["posted"])
+                menu = _menu_booking(row["body"],row["posted"])
+                order = order or menu
                 trailing = _RELATIVE_PACKAGE_LAST.fullmatch(" ".join(row["body"].split()))
                 if not order and (trailing or row["rejected_mid"] is not None or _stacked_room_order(row["body"])):
                     line = _ordinary_work_line(row["body"], posted=row["posted"])
@@ -3444,7 +3474,7 @@ class Ledger:
             except OrderError:
                 continue
             if order and order.code == row["code"] and not order.overnight and (
-                    order.start > now or (trailing and now < order.start + timedelta(seconds=CHECKIN_GRACE_SECONDS))):
+                    order.start > now or ((trailing or menu) and now < order.start + timedelta(seconds=CHECKIN_GRACE_SECONDS))):
                 self.reserve(row["chat"], row["mid"], order.code, order.start, order.minutes, order.amount,
                              work_confirmed=True, room_priority=True, recover=True, posted=row["posted"], topic=row["topic"])
 
@@ -4246,6 +4276,60 @@ class Ledger:
             for row in rows:
                 self._track_early_booking(db,row["id"],row["revision"],row["topic"])
 
+    def scheduled_arrival(self, message):
+        """Attach an arrival to the quoted booking. Message IDs belong to their own chat and topic."""
+        target = message.get("reply_to_message") or {}
+        chat, mid, posted = message["chat"]["id"], message["message_id"], message.get("date")
+        ref, topic = target.get("message_id"), source_topic(message)
+        if (not posted or not isinstance(ref,int) or not 0 < ref < mid or target.get("chat",{}).get("id") != chat
+                or source_topic(target) != topic or not _sp_original(message) or not _room_arrival_cue(message)):
+            return False
+        with self._write() as db:
+            source = self.is_ovn_source(chat, topic)
+            if source:
+                rows = db.execute("""SELECT b.* FROM bookings b WHERE (b.source_chat=? AND b.source_message=?)
+                    OR b.id IN (SELECT booking_id FROM work_ovn_receipts WHERE chat=? AND message_id=?)""",
+                    (chat,ref,chat,ref)).fetchall()
+                if not rows and _sp_original(target):
+                    # Passive SP topics do not create a booking. Match the exact native room copy.
+                    body = (target.get("text") or target.get("caption") or "").strip()
+                    order = _menu_booking(body,target.get("date")) or _quoted_work_order(message,target)
+                    if order and not order.overnight:
+                        rows = db.execute("""SELECT DISTINCT b.* FROM booking_intake i
+                            JOIN work_ovn_receipts r ON r.chat=i.chat AND r.message_id=i.mid
+                            JOIN bookings b ON b.id=r.booking_id WHERE i.source='room' AND i.body=?
+                            AND b.target_chat=i.chat AND b.code=? AND b.starts=?""",
+                            (body,order.code,_timestamp(order.start))).fetchall()
+            else:
+                rows = self._work_reply_candidates(db,chat,ref,include_retimes=True)
+            if len(rows)!=1:
+                return False
+            row = rows[0]
+            bid, room = row["id"], row["target_chat"]
+            if self.get_route(row["code"])!=room or (not source and room!=chat):
+                return False
+            if row["state"]!="sent":
+                return False
+            if db.execute(f"""SELECT 1 FROM bookings b WHERE b.id=? AND ({IS_OVERNIGHT_BOOKING}
+                    OR EXISTS(SELECT 1 FROM ordinary_visits WHERE booking_id=b.id)
+                    OR EXISTS(SELECT 1 FROM booking_attendance WHERE booking_id=b.id)
+                    OR EXISTS(SELECT 1 FROM work_outcalls WHERE booking_id=b.id))""",(bid,)).fetchone():
+                return False
+            if not row["starts"]-3600 <= posted <= row["starts"]+CHECKIN_GRACE_SECONDS:
+                return False
+            if source:
+                anchor = db.execute("""SELECT r.message_id,i.topic FROM work_ovn_receipts r
+                    JOIN booking_intake i ON i.chat=r.chat AND i.mid=r.message_id
+                    WHERE r.chat=? AND r.booking_id=? AND i.source='room' ORDER BY i.posted LIMIT 1""",
+                    (room,bid)).fetchone()
+                local_mid, local_topic = (anchor[0],anchor[1]) if anchor else (-bid,0)
+            else:
+                local_mid, local_topic = mid, topic or 0
+            db.execute("""INSERT INTO booking_waits(booking_id,chat,topic,mid,posted,follow_up,arrived)
+                VALUES(?,?,?,?,?,?,1) ON CONFLICT(booking_id) DO UPDATE SET arrived=1""",
+                (bid,room,local_topic,local_mid,posted,row["starts"]+CHECKIN_GRACE_SECONDS))
+            return True
+
     def room_wait_update(self, message, text):
         cancel = _WAIT_CANCEL.fullmatch(text)
         if not (cancel or _ROOM_WAIT.fullmatch(text)) or not _direct_worker_author(message) or not message.get("date"):
@@ -4596,7 +4680,8 @@ class Ledger:
             code = codes[0]
             if self.mirror_copy(chat, mid, topic):
                 return True
-            if reply and self._work_reply_candidates(db,chat,reply.get("message_id"),include_retimes=True):
+            if reply and (_menu_booking(reply.get("text") or reply.get("caption") or "",reply.get("date"))
+                          or self._work_reply_candidates(db,chat,reply.get("message_id"),include_retimes=True)):
                 return False
             if db.execute(f"""SELECT 1 FROM bookings WHERE code=:code AND state IN {OCCUPIED}
                     AND starts<=:soon AND ends>:now
@@ -4721,10 +4806,15 @@ class Ledger:
                 AND (? IS NULL OR EXISTS (SELECT 1 FROM mirror_copies copy WHERE copy.chat=o.chat
                     AND copy.mid=? AND copy.original=o.mid)) LIMIT 2""",
                 (chat,topic,mid,posted,posted,reply and reply.get("message_id"),reply and reply.get("message_id"))).fetchall()
-            if len(rows) != 1 or rows[0]["arrival_activity"] is None:
+            if len(rows) != 1 or (not cancel and rows[0]["arrival_activity"] is None):
                 return False
             offer = rows[0]
             if cancel:
+                if not reply and offer["arrival_activity"] is None and db.execute("""SELECT 1 FROM booking_intake i WHERE i.chat=? AND i.topic=?
+                        AND i.mid>? AND i.mid<? AND EXISTS (SELECT 1 FROM work_ovn_receipts r
+                            WHERE r.chat=i.chat AND r.message_id=i.mid AND r.booking_id IS NOT NULL)""",
+                        (chat,topic,offer["mid"],mid)).fetchone():
+                    return False
                 db.execute("""UPDATE mirror_offers SET closed=?,close_mid=?,closed_by=?,close_reason='cancelled'
                     WHERE chat=? AND mid=?""", (posted,mid,message["from"]["id"],chat,offer["mid"]))
                 return True
@@ -5163,7 +5253,7 @@ class Ledger:
                     return False
                 seconds = minutes * 60 if minutes else row["ends"] - row["starts"]
                 db.execute("UPDATE bookings SET starts=?,ends=?,amount=coalesce(?,amount) WHERE id=?",
-                           (stamp,stamp+seconds,confirmed_price,bid))
+                           (stamp,stamp+seconds,confirmed_price or (amount if not row["amount"] else None),bid))
             else:
                 original = requests[0]["mid"] if requests else quoted_mid
                 if self.lookup(chat, original) or db.execute(
@@ -7789,6 +7879,14 @@ class BookingBot:
         waiting = any(row[0] == code for row in self.db.waiting_room_arrivals(posted))
         if waiting:
             page += "\n有单，待签到"
+        with self.db._lock:
+            arrival = self.db._db.execute("""SELECT w.* FROM booking_waits w JOIN bookings b ON b.id=w.booking_id
+                WHERE b.code=? AND w.arrived=1 AND w.posted<=? ORDER BY w.posted DESC LIMIT 1""",
+                (code,_timestamp(posted))).fetchone()
+        if arrival:
+            page += "\n顾客已到，等待签到"
+            clock = datetime.fromtimestamp(arrival["answer_by"] or arrival["follow_up"], MYT)
+            page += " · " + ("等回复至 " if arrival["answer_by"] else "跟进 ") + _slot_time(clock, day).replace(".",":")
         pending = self.db.pending_delay(code, cutoff)
         if pending:
             page += "\n暂停接单，等待本人回复开工时间。"
@@ -7798,7 +7896,13 @@ class BookingBot:
         for kind, start, end in schedule.slots:
             if end <= _timestamp(posted):
                 continue
-            if waiting and kind == "booked" and start <= _timestamp(posted) < end:
+            if arrival and kind in {"mirror","free"}:
+                if not arrival["answer_by"]:
+                    continue
+                start = max(start,arrival["answer_by"])
+                if end <= start:
+                    continue
+            if (waiting or arrival) and kind == "booked" and start <= _timestamp(posted) < end:
                 continue
             if kind == "pause" and pending and end > pending["starts"]:
                 continue
@@ -8246,7 +8350,7 @@ class BookingBot:
         early = []
         if heading=="Now":
             with self.db._lock:
-                holds = self.db._db.execute("""SELECT b.code,o.flags,w.follow_up,w.answer_by FROM booking_waits w
+                holds = self.db._db.execute("""SELECT b.code,o.flags,w.follow_up,w.answer_by,w.arrived FROM booking_waits w
                     JOIN bookings b ON b.id=w.booking_id JOIN duty_members d ON d.code=b.code AND d.day=?
                     JOIN routes r ON r.code=b.code AND r.target=w.chat
                     LEFT JOIN duty_overnight o ON o.day=d.day AND o.code=d.code
@@ -8259,6 +8363,7 @@ class BookingBot:
                     AND q.posted<=? AND q.expires>? ORDER BY q.scheduled,q.code""",
                     (duty_day(now).isoformat(),current+59,current)).fetchall()
             codes = {r["code"] for r in (*early,*holds)}
+            mirror = [r for r in mirror if r[0].split("👉")[0] not in codes]
             pending = [r for r in pending if r[0] not in codes]
             ready = [r for r in ready if r[0] not in codes]
             later = [r for r in later if r[0] not in codes]
@@ -8312,10 +8417,10 @@ class BookingBot:
             section = "\n\n有单，待签到"
             append(section, section)
             append_groups(pending, section)
-        if holds:
-            section = "\n\n顾客未到，继续等"
+        for arrived, group_holds in groupby(sorted(holds,key=itemgetter(4)),key=itemgetter(4)):
+            section = "\n\n顾客已到，等待签到" if arrived else "\n\n顾客未到，继续等"
             append(section,section)
-            for code,flags,follow_up,answer_by in holds:
+            for code,flags,follow_up,answer_by,_ in group_holds:
                 clock = datetime.fromtimestamp(answer_by or follow_up,MYT)
                 label = _slot_time(clock,duty_day(clock)).replace(".",":")
                 action = "等回复至" if answer_by else "跟进"
@@ -8898,6 +9003,16 @@ class BookingBot:
                 if answer:
                     self.reply(message, answer)
                 return True
+        if not edited and not message.get("edit_date"):
+            if self.db.scheduled_arrival(message):
+                if self.db.is_destination(message["chat"]["id"]):
+                    self.db.note_ordinary_arrival(message,message["reply_to_message"])
+                return True
+            if choice in {"cc","取消"} and _direct_worker_author(message,allow_quote=True):
+                reference = (message.get("reply_to_message") or {}).get("message_id")
+                if reference and self.db.mirror_copy(message["chat"]["id"],reference,source_topic(message)):
+                    if self.observe_mirror(message,body):
+                        return True
         if self.db.room_wait_update(message,body):
             return True
         if not edited:
@@ -8969,6 +9084,14 @@ class BookingBot:
             self.db.note_arrival_price(message, text)
         local_order = None
         body = (text or message.get("caption") or "").strip()
+        menu = _menu_booking(body,message.get("date"))
+        if menu and _direct_worker_author(message) and not edited:
+            if self.db.is_source(chat,source_topic(message)):
+                self.db.reserve(chat,mid,menu.code,menu.start,self.db.get_default(menu.code) or 60,"",
+                                topic=source_topic(message),record_only=True,posted=message["date"])
+                return True
+            if self.db.work_codes(chat)==[menu.code] and not self.db.is_roster_feed(chat):
+                local_order = menu
         if _SHARED_ROOM_ORDER.fullmatch(body) and _direct_worker_author(message):
             codes = self.db.work_codes(chat)
             if len(codes) == 1 and not self.db.is_roster_feed(chat) and not self.db.is_ovn_source(chat, source_topic(message)):
@@ -9296,7 +9419,7 @@ def _board_states(pages):
         for line in _BOARD_FOOTER.sub("",page).splitlines()[1:]:
             if line in ("OVN Booking", "Ovn Booking wait confirm"):
                 break
-            if line in ("Mirror 等待","外出待确认","顾客未到，继续等","提前预约待确认","有单，待签到"):
+            if line in ("Mirror 等待","外出待确认","顾客未到，继续等","提前预约待确认","有单，待签到","顾客已到，等待签到"):
                 waiting_section = line
                 continue
             prefix, _, members = line.partition(" ")
@@ -9477,7 +9600,9 @@ class _LiveAvailabilityBoards:
                 if not claimed.rowcount:
                     continue
             try:
-                prompt = self.client.send(row["chat"],WAIT_QUESTION,reply_to=row["mid"] if row["mid"]>0 else None,
+                question = ("Has the customer checked in? Reply In to start, wait to extend 15 minutes, or cc to cancel."
+                            if row["arrived"] else WAIT_QUESTION)
+                prompt = self.client.send(row["chat"],question,reply_to=row["mid"] if row["mid"]>0 else None,
                                           message_thread_id=row["topic"] or None)
             except SendRejected as exc:
                 delay = max(60,exc.retry_after or (300 if exc.code in (400,403) else 60))
