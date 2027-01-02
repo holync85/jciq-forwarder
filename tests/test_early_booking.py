@@ -186,3 +186,82 @@ class EarlyBookingTest(unittest.TestCase):
         self.post("222", 36, "in1/250", at(14,30), sender=fixture.WORKER, reply_to_message=wait)
         self.assertEqual(self.db.lookup(fixture.ROOMS["222"],15).end,at(15,30))
         self.assertTrue(self.free(15,30))
+
+    def start_followup(self):
+        self.book()
+        self.post("222", 35, "顾客还没到", at(13,25), sender=fixture.WORKER)
+        self.wire.reset_mock()
+        return booking._LiveAvailabilityBoards(self.db,self.bot.tg,fixture.fixture.OWNER,"test")
+
+    def send_followup(self, boards, when, mid):
+        booking.datetime.now.return_value = when
+        self.wire.return_value = {"message_id": mid}
+        boards.ask_pending_delays(when)
+        payload = self.wire.call_args.args[1]
+        self.assertEqual((payload["chat_id"],payload["text"]), (fixture.ROOMS["222"],booking.WAIT_QUESTION))
+        return {"chat":{"id":fixture.ROOMS["222"]},"message_id":mid,"text":booking.WAIT_QUESTION,
+                "from":{"id":987654,"is_bot":True}}
+
+    def test_followup_silence_releases_at_delivered_deadline(self):
+        boards = self.start_followup()
+        boards.ask_pending_delays(at(13,39,59))
+        self.wire.assert_not_called()
+        self.send_followup(boards,at(13,40),45)
+        self.assertEqual(self.wire.call_args.args[1]["reply_parameters"]["message_id"],35)
+        self.wire.reset_mock()
+        boards.ask_pending_delays(at(13,54))
+        self.wire.assert_not_called()
+        self.assertEqual(self.db.release_no_shows(at(13,54,59)),0)
+        self.assertFalse(self.free(13,54))
+        self.assertEqual(self.db.release_no_shows(at(13,55)),1)
+        self.assertTrue(self.free(13,55))
+        self.assertEqual(self.db.release_no_shows(at(13,56)),0)
+
+    def test_wait_reply_resets_question_and_release_windows(self):
+        boards = self.start_followup()
+        prompt = self.send_followup(boards,at(13,40),45)
+        self.post("222", 48, "wait", at(13,45), sender=fixture.WORKER,reply_to_message=prompt)
+        self.assertEqual(self.db.release_no_shows(at(13,55)),0)
+        self.wire.reset_mock()
+        boards.ask_pending_delays(at(13,59,59))
+        self.wire.assert_not_called()
+        new_prompt = self.send_followup(boards,at(14),55)
+        self.assertEqual(self.wire.call_args.args[1]["reply_parameters"]["message_id"],48)
+        self.post("222", 56, "in", at(14,4),sender=fixture.WORKER,reply_to_message=new_prompt)
+        self.assertEqual(self.db.lookup(fixture.ROOMS["222"],15).end,at(15,4))
+        self.assertEqual(self.db.release_no_shows(at(14,16)),0)
+        self.assertFalse(self.free(15,3))
+        self.assertTrue(self.free(15,4))
+
+    def test_replied_cancel_stops_prompt_cycle(self):
+        boards = self.start_followup()
+        prompt = self.send_followup(boards,at(13,40),45)
+        self.post("222", 46, "取消", at(13,42), sender=fixture.WORKER,reply_to_message=prompt)
+        self.assertTrue(self.free(13,42))
+        self.wire.reset_mock()
+        boards.ask_pending_delays(at(13,56))
+        self.wire.assert_not_called()
+
+    def test_undelivered_question_has_no_release_deadline(self):
+        boards = self.start_followup()
+        self.wire.side_effect = booking.SendUncertain("test delivery")
+        boards.ask_pending_delays(at(13,40))
+        self.assertEqual(self.db.release_no_shows(at(13,58)),0)
+        self.wire.side_effect = None
+        self.send_followup(boards,at(14),51)
+        self.assertEqual(self.db.release_no_shows(at(14,14,59)),0)
+        self.assertEqual(self.db.release_no_shows(at(14,15)),1)
+
+    def test_wait_renewed_in_flight_is_not_expired_by_old_prompt(self):
+        boards = self.start_followup()
+        def renew(method, payload):
+            self.db.room_wait_update({"from":fixture.WORKER,"chat":{"id":fixture.ROOMS["222"],"type":"supergroup"},
+                                      "message_id":46,"date":int(at(13,41).timestamp())}, "wait")
+            return {"message_id":45}
+        self.wire.side_effect = renew
+        boards.ask_pending_delays(at(13,40))
+        self.assertEqual(self.db.release_no_shows(at(13,55)),0)
+        self.assertIsNone(self.db._db.execute("SELECT prompt_mid FROM booking_waits").fetchone()[0])
+        self.wire.side_effect = None
+        self.send_followup(boards,at(13,56),52)
+        self.assertEqual(self.db.release_no_shows(at(14,11)),1)
