@@ -2577,6 +2577,10 @@ class Ledger:
                 SELECT s.* FROM ovn_reference_slots s JOIN ovn_reference_groups USING(chat)
                 WHERE NOT EXISTS (SELECT 1 FROM ovn_reference_revisions v
                     WHERE (v.chat,v.mid,v.code,v.day)=(s.chat,s.mid,s.code,s.day));
+            CREATE TABLE IF NOT EXISTS ovn_off_alerts (
+                chat INTEGER, mid INTEGER, day TEXT, workers TEXT, retry_at INTEGER,
+                PRIMARY KEY(chat,mid,day,workers)
+            );
             CREATE TABLE IF NOT EXISTS ovn_reference_details (
                 chat INTEGER, mid INTEGER, body TEXT, source TEXT, PRIMARY KEY(chat,mid)
             );
@@ -5479,18 +5483,25 @@ class Ledger:
                      AND date(o.posted,'unixepoch','+5 hours')=:day
                      AND o.departed+o.minutes*60>CAST(strftime('%s',:day||'T03:00:00+08:00','+1 day') AS INTEGER)
                    )
-                   SELECT m.*, r.flags, s.title AS matched_title FROM members m
+                   SELECT m.*, r.flags, s.title AS matched_title,
+                      EXISTS (SELECT 1 FROM bookings b WHERE b.id=m.id AND m.kind<>3 AND b.state='sent'
+                          AND (b.source_chat=b.target_chat OR b.target_message>0 OR EXISTS (
+                              SELECT 1 FROM work_ovn_receipts w WHERE w.booking_id=b.id AND w.chat=b.target_chat)))
+                          OR m.kind=3 AS room_posted
+                   FROM members m
                    LEFT JOIN matched s ON s.order_key=m.key
                    LEFT JOIN duty_overnight r ON r.day=:day AND r.code=m.code
                    ORDER BY m.kind,m.key,m.id""", {"day": day.isoformat()}
             ).fetchall()
         ordered = []
+        room_slots = set()
         for _, members in groupby(rows, itemgetter("kind", "key")):
             group_rows = list(members)
             active = [r for r in group_rows if r["state"] not in {"cancelled", "rejected"}]
             if not active:
                 continue
             first = active[0]
+            room_slots.update((r["code"],r["starts"]) for r in active if r["room_posted"])
             notes = []
             if first["kind"] == 3:
                 notes.append("外出待签到")
@@ -5520,6 +5531,13 @@ class Ledger:
                 FROM active_ovn_references s
                 LEFT JOIN ovn_reference_details d USING(chat,mid) WHERE s.day=?
                 ORDER BY s.chat,s.mid,s.code""",(day.isoformat(),)).fetchall()
+        reference_slots = {(r["code"], r["starts"]) for r in refs}
+        for idx,(stamp,ident,order) in enumerate(ordered):
+            missing = [code for code,(start,_) in zip(order.codes,order.member_slots)
+                       if (code,start) in reference_slots and (code,start) not in room_slots]
+            if missing:
+                note = "预订群⚠️ · " + "+".join(missing) + " 编号群未出单"
+                ordered[idx] = (stamp,ident,replace(order,status="、".join(filter(None,(order.status,note)))))
         # A forwarded original can identify the source of an otherwise unnamed room order.
         for idx,(stamp,ident,order) in enumerate(ordered):
             if order.agent not in ("","未注明") or len(order.codes)!=1 or len(order.member_slots)!=1:
@@ -5583,7 +5601,7 @@ class Ledger:
                     service += sessions[1]+"S"
             if venue:
                 service += " · "+venue
-            order = OvernightOrder(stamp,stamp,first["source"] or "预约群","",codes,service,base,fee,total,"",
+            order = OvernightOrder(stamp,stamp,first["source"] or "预订群","",codes,service,base,fee,total,"预订群⚠️ · 编号群未出单",
                                    code_flags=tuple(r["flags"] for r in members),slot_label=slot_label)
             ordered.append((stamp,first["mid"],order))
         return [order for _, _, order in sorted(ordered, key=itemgetter(0, 1))]
@@ -5613,7 +5631,7 @@ class Ledger:
                 target = int(marker[1])
             case = db.execute("SELECT * FROM ovn_decisions WHERE chat=? AND mid=? AND topic=?",
                               (chat,target,topic)).fetchone()
-            if case:
+            if case and not (case["state"]=="new" and not marker and command[1].lower()=="cc"):
                 if marker and author.get("is_bot") and username and author.get("username","").lower() == username:
                     stamp = re.search(r"^OVN #\d+ v(\d+) ", reply.get("text") or "")
                     if not stamp or int(stamp[1]) != case["revision"]:
@@ -7723,10 +7741,25 @@ class BookingBot:
     def show_overnight(self, message):
         self.show_board(message, "ovn")
 
+    def ovn_booking_lines(self, now):
+        day = duty_day(now)
+        opening = _timestamp(datetime.combine(day, time(3), MYT))
+        rows = self.db._db.execute(f"""WITH slots(code,starts) AS (
+            SELECT code,starts FROM active_ovn_references WHERE day=:day
+                AND (starts IS NULL OR minutes IS NULL OR starts+minutes*60>:now)
+            UNION SELECT b.code,b.starts FROM bookings b WHERE b.state IN {OCCUPIED}
+                AND {IS_OVERNIGHT_BOOKING} AND b.ends>:now
+                AND b.starts>=:opening AND b.starts<:opening+86400)
+            SELECT code,starts FROM slots ORDER BY starts,code""",
+            {"day":day.isoformat(), "now":_timestamp(now), "opening":opening}).fetchall()
+        return [f"{code}👉{_slot_time(datetime.fromtimestamp(stamp,MYT),day) if stamp is not None else '时间待补'}"
+                for code,stamp in rows]
+
     def render_overnight(self, message):
         queried = self.now().astimezone(MYT)
         now = queried.replace(second=0, microsecond=0)
         with self.db.read_snapshot():
+            booking_lines = self.ovn_booking_lines(now)
             rows = self.db.overnight_starts(now, references=True)
             booked = {r[0] for r in self.db._db.execute("SELECT DISTINCT code FROM active_ovn_references WHERE day=?",
                                                         (duty_day(now).isoformat(),))}
@@ -7735,12 +7768,15 @@ class BookingBot:
             waiting = self.db.mirror_waiting_codes(queried)
         if rows is None:
             reports = self.room_report_lines(duty_day(now))
-            self.reply(message, "\n".join(["OVN 资格待确认 · 编号群已报开工时间", *reports])
-                       if reports else "今晚的完整上班名单或过夜资料尚未录入。")
+            label = "\n".join(["OVN 资格待确认 · 编号群已报开工时间", *reports]) if reports else "今晚的完整上班名单或过夜资料尚未录入。"
+            if booking_lines:
+                self.reply_grouped_codes(message, "Ovn list", [], empty=label, booking_lines=booking_lines)
+            else:
+                self.reply(message, label)
             return
-        self.reply_available_starts(message, "Ovn list", now, rows, waiting=waiting)
+        self.reply_available_starts(message, "Ovn list", now, rows, waiting=waiting, booking_lines=booking_lines or None)
 
-    def reply_available_starts(self, message, heading, now, rows, *, waiting=()):
+    def reply_available_starts(self, message, heading, now, rows, *, waiting=(), booking_lines=None):
         pending = self.db.waiting_room_arrivals(self.now() if heading in ("Now", "Ovn list") else now)
         pending_codes = {row[0] for row in pending}
         rows = [row for row in rows if row[0] not in pending_codes]
@@ -7780,7 +7816,6 @@ class BookingBot:
             pending = [r for r in pending if r[0] not in codes]
             ready = [r for r in ready if r[0] not in codes]
             later = [r for r in later if r[0] not in codes]
-        booking_lines = None
         if heading == "Now":
             day = duty_day(now)
             with self.db._lock:
@@ -7873,7 +7908,7 @@ class BookingBot:
             section = "\n\nOVN Booking"
             append(section, "")
             for line in booking_lines or ["暂无"]:
-                append("\n" + line, section)
+                append("\n" + line, section + "\n" + line)
         for page in pages:
             self.reply(message, page)
 
@@ -9019,6 +9054,57 @@ class _LiveAvailabilityBoards:
             with self.db._write() as db:
                 db.execute(f"UPDATE {table} SET prompt=? WHERE chat=? AND mid=?{current_question}", (mid,*key,*version))
 
+    def remind_off_bookings(self, now):
+        day = duty_day(now)
+        stamp = _timestamp(now)
+        with self.db.read_snapshot():
+            refs = self.db._db.execute("""SELECT s.chat,s.mid,s.code,s.starts,s.minutes,
+                    e.ended_at, d.day IS NOT NULL AND m.code IS NULL AND a.opens IS NULL AS absent
+                FROM active_ovn_references s
+                LEFT JOIN effective_shift_ends e USING(day,code)
+                LEFT JOIN duty_days d USING(day) LEFT JOIN duty_members m USING(day,code)
+                LEFT JOIN room_shift_starts a USING(day,code)
+                WHERE s.day=? ORDER BY s.chat,s.mid,s.code""",(day.isoformat(),)).fetchall()
+            status = self.db.overnight_roster_status(day)
+        for (chat,mid), group_rows in groupby(refs,itemgetter("chat","mid")):
+            rows = list(group_rows)
+            conflicts = []
+            for r in rows:
+                if r["starts"] and r["minutes"] and r["starts"] + r["minutes"]*60 <= stamp:
+                    continue
+                if r["ended_at"] is not None and r["ended_at"] <= (r["starts"] or stamp):
+                    reason = "已 OFF"
+                elif status.get(r["code"]) == "out":
+                    reason = "已 OUT"
+                elif r["absent"]:
+                    reason = "不在当天 Working List"
+                else:
+                    continue
+                conflicts.append((r["code"],reason))
+            if not conflicts:
+                continue
+            codes = "+".join(r["code"] for r in rows)
+            key = (chat,mid,day.isoformat(),",".join(code for code,_ in conflicts))
+            with self.db._write() as db:
+                claimed = db.execute("""INSERT INTO ovn_off_alerts VALUES(?,?,?,?,NULL)
+                    ON CONFLICT(chat,mid,day,workers) DO UPDATE SET retry_at=NULL
+                    WHERE retry_at<=?""",(*key,stamp)).rowcount
+            if not claimed:
+                continue
+            details = "、".join(code+" "+reason for code,reason in conflicts)
+            try:
+                self.client.send(chat, f"⚠️ {day:%d/%m} OVN {codes}：{details}。请核对，需取消这张预约请回复原单 cc。",
+                                 reply_to=mid, require_reply=True)
+                print(f"OVN OFF reminder delivered for {codes} ({key[-1]})", flush=True)
+            except SendRejected as exc:
+                if exc.code == 429:
+                    with self.db._write() as db:
+                        db.execute("""UPDATE ovn_off_alerts SET retry_at=? WHERE
+                            chat=? AND mid=? AND day=? AND workers=?""",(stamp+max(60,exc.retry_after or 0),*key))
+                log.warning("OVN OFF reminder rejected for %s (%s)",codes,exc.code)
+            except SendUncertain:
+                log.warning("OVN OFF reminder delivery unconfirmed for %s",codes)
+
     def note_board_failure(self,key,board):
         with self.db._write() as db:
             row=db.execute("""INSERT INTO board_sync_failures VALUES(?,?,?,?,1,0)
@@ -9040,6 +9126,7 @@ class _LiveAvailabilityBoards:
         timestamp = now.timestamp()
         if timestamp < self.flood_until:
             return
+        self.remind_off_bookings(now)
         self.ask_pending_delays(now)
         self.db.retry_dispatch_intake(now)
         for row in self.db.reconcile_intake(now):
