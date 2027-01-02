@@ -2448,6 +2448,17 @@ class Ledger:
                 ),
                 UNIQUE(source_chat, source_message)
             );
+            CREATE INDEX IF NOT EXISTS overlap_booking_by_slot ON bookings(code,starts,ends);
+            CREATE INDEX IF NOT EXISTS overlap_booking_end ON bookings(ends);
+            CREATE TABLE IF NOT EXISTS overlap_notices (
+                id INTEGER PRIMARY KEY, newer INTEGER NOT NULL, older INTEGER NOT NULL, chat INTEGER NOT NULL,
+                starts INTEGER NOT NULL, ends INTEGER NOT NULL, old_start INTEGER NOT NULL, old_end INTEGER NOT NULL,
+                topic INTEGER NOT NULL, prompt INTEGER, retry_at INTEGER NOT NULL DEFAULT 0, decision TEXT,
+                UNIQUE(newer,older,chat,starts,ends,old_start,old_end)
+            );
+            CREATE TABLE IF NOT EXISTS overlap_answers (
+                chat INTEGER NOT NULL, mid INTEGER NOT NULL, PRIMARY KEY(chat,mid)
+            );
             CREATE TABLE IF NOT EXISTS work_outcalls (
                 chat INTEGER NOT NULL, original INTEGER NOT NULL, code TEXT NOT NULL, topic INTEGER NOT NULL,
                 posted INTEGER NOT NULL, closing INTEGER NOT NULL, minutes INTEGER NOT NULL,
@@ -2867,6 +2878,54 @@ class Ledger:
                 )
                 SELECT day,code,min(opens) AS opens FROM openings GROUP BY day,code""")
 
+            db.execute(f"""CREATE VIEW IF NOT EXISTS room_booking_overlaps AS
+                SELECT n.id AS newer, o.id AS older, n.target_chat AS chat, n.code, n.starts, n.ends,
+                       o.starts AS old_start, o.ends AS old_end,
+                       min(n.ends,o.ends)-max(n.starts,o.starts) AS seconds,
+                       CASE WHEN n.source_chat=n.target_chat THEN n.source_message ELSE n.target_message END AS original,
+                       coalesce(i.topic,0) AS topic
+                FROM bookings n JOIN routes r ON r.code=n.code AND r.target=n.target_chat
+                JOIN bookings o ON o.code=n.code AND o.id<n.id AND o.state IN {OCCUPIED}
+                    AND o.starts<n.ends AND o.ends>n.starts
+                LEFT JOIN booking_intake i ON i.chat=n.target_chat AND i.mid=CASE
+                    WHEN n.source_chat=n.target_chat THEN n.source_message ELSE n.target_message END
+                WHERE n.state IN {OCCUPIED} AND min(n.ends,o.ends)-max(n.starts,o.starts)>1800""")
+
+    def overlap_answer(self, message, choice):
+        chat, mid = message["chat"]["id"], message["message_id"]
+        posted, topic = message["date"], source_topic(message) or 0
+        reply = message.get("reply_to_message")
+        if reply and (reply.get("chat", {}).get("id") != chat or source_topic(reply) != source_topic(message)):
+            return None
+        ref = reply.get("message_id") if reply else None
+        with self._write() as db:
+            if db.execute("SELECT 1 FROM overlap_answers WHERE chat=? AND mid=?", (chat,mid)).fetchone():
+                return ""
+            rows = db.execute("""SELECT a.id,a.newer,v.code,v.starts,v.ends FROM overlap_notices a
+                JOIN room_booking_overlaps v USING(newer,older,chat,starts,ends,old_start,old_end)
+                WHERE a.chat=? AND a.topic=? AND a.decision IS NULL AND a.prompt<? AND min(v.ends,v.old_end)>?
+                  AND (? IS NULL OR ? IN (a.prompt,v.original)) ORDER BY a.newer""",
+                (chat,topic,mid,posted,ref,ref)).fetchall()
+            if not rows:
+                if ref and db.execute("SELECT 1 FROM overlap_notices WHERE chat=? AND topic=? AND prompt=?",
+                                      (chat,topic,ref)).fetchone():
+                    return "这条撞期提醒已处理，或预约时段已有变化。"
+                return None
+            db.execute("INSERT INTO overlap_answers VALUES(?,?)",(chat,mid))
+            if len({r["newer"] for r in rows})>1:
+                return "本群有多张新单撞期，请直接回复对应的撞期提醒，写 new 或 cc。"
+            row=rows[0]
+            if choice=="cc":
+                db.execute(f"UPDATE bookings SET state='cancelled' WHERE id=? AND state IN {OCCUPIED}", (row["newer"],))
+                db.execute("INSERT OR IGNORE INTO room_rebook_events VALUES(?,?,'cancel',NULL)", (row["newer"],mid))
+            db.execute("""UPDATE overlap_notices SET decision=? WHERE newer=? AND chat=?
+                          AND starts=? AND ends=? AND decision IS NULL""",
+                       (choice,row["newer"],chat,row["starts"],row["ends"]))
+            start=datetime.fromtimestamp(row["starts"],MYT)
+            slot=_slot_range(start,datetime.fromtimestamp(row["ends"],MYT),duty_day(start))
+            action="已确认" if choice=="new" else "已取消"
+            return f"{row['code']} {slot} 新单{action}。"
+
     def close(self):
         with self._lock:
             self._closing = True
@@ -3102,8 +3161,9 @@ class Ledger:
                         if (r["ends"]<=start-OVERNIGHT_LEAD_SECONDS or
                                 (r["starts"]>=end and not r["overnight"])):
                             continue
+                        if r["source_chat"]!=room or r["source_message"] not in originals:
+                            continue
                         if (code in ids or r["state"]!="sent" or r["overnight"] or r["starts"]!=start
-                                or r["source_chat"]!=room or r["source_message"] not in originals
                                 or r["amount"]!=str(shares[code]) or r["ends"] not in (start+3600,end)
                                 or db.execute("SELECT 1 FROM ordinary_visits WHERE booking_id=?",(r["id"],)).fetchone()):
                             return
@@ -4245,10 +4305,8 @@ class Ledger:
                             db.execute("UPDATE bookings SET state='sent',target_message=? WHERE id=?",
                                        (source_message, existing.id))
                         return Result("matched", self.get(existing.id))
-                # A confirmed room slot must still block availability when a desk booking
-                # or an overnight reservation overlaps. Keep both original message identities.
-                already_covered = occupied[0]["starts"] <= begin and occupied[0]["ends"] >= finish
-                if not (room_priority and work_confirmed) or (already_covered and worker_origin):
+                # Native originals and registered desk orders are held while the room decides.
+                if not (room_priority or record_only or (work_confirmed and posted is None)):
                     if work_confirmed or (worker_origin and not overnight):
                         db.execute("INSERT INTO work_ovn_receipts(chat,message_id,booking_id) VALUES(?,?,NULL)", event)
                     return Result("conflict", existing)
@@ -4277,8 +4335,6 @@ class Ledger:
                            (inserted.lastrowid, duty_day(start).isoformat(), origin))
             if not overnight:
                 self._track_early_booking(db,inserted.lastrowid,posted,topic)
-            if occupied:
-                return Result("room_overlap", existing)
             return Result("new", self.get(inserted.lastrowid))
 
     def queue_outcall(self, chat, mid, topic, posted, code, minutes, base, fee, *, send_now=False, service=None):
@@ -4896,17 +4952,9 @@ class Ledger:
                         minutes = minutes or duration
             if len(matches) > 1 or not (matches or requests or quoted_mid):
                 return False
-            if minutes:
-                end = stamp + minutes * 60
-                overlaps = db.execute(f"""
-                    SELECT 1 FROM bookings b WHERE b.code=:code AND b.state IN {OCCUPIED}
-                      AND b.id!=:existing AND b.ends>:start
-                      AND (b.starts<:end OR (b.starts<:standby AND {IS_OVERNIGHT_BOOKING}))
-                    UNION ALL SELECT 1 FROM outcall_travel WHERE code=:code AND starts<:end AND ends>:start
-                    LIMIT 1""", {"code": code, "start": stamp, "end": end, "standby": end + OVERNIGHT_LEAD_SECONDS,
-                                 "existing": matches[0]["id"] if matches else -1}).fetchone()
-                if overlaps:
-                    return False
+            if minutes and db.execute("""SELECT 1 FROM outcall_travel WHERE code=? AND starts<? AND ends>?
+                    LIMIT 1""",(code,stamp+minutes*60,stamp)).fetchone():
+                return False
             if matches:
                 row = matches[0]
                 bid = row["id"]
@@ -4998,14 +5046,14 @@ class Ledger:
                 db.execute("UPDATE work_ovn_receipts SET booking_id=? WHERE chat=? AND message_id=?",
                            (previous.id, chat, mid))
                 return "duplicate"
-            existing = db.execute(
-                f"SELECT * FROM bookings WHERE code=? AND {OVERLAPS_BOOKING} ORDER BY starts,id",
-                (order.code, end, start),
-            ).fetchall()
+            # Only an exact overnight record can be a copy of this commercial order.
+            existing = db.execute(f"""SELECT b.* FROM bookings b WHERE code=? AND starts=? AND ends=?
+                    AND state IN {OCCUPIED} AND {IS_OVERNIGHT_BOOKING} ORDER BY id""",
+                    (order.code,start,end)).fetchall()
+            if len(existing)>1:
+                return "conflict"
             if existing:
                 booking = existing[0]
-                if len(existing) != 1 or (booking["starts"], booking["ends"]) != (start, end):
-                    return "conflict"
                 bid = booking["id"]
                 header = db.execute(
                     "SELECT o.* FROM ovn_orders o JOIN ovn_order_members m USING(order_key) WHERE m.booking_id=?",
@@ -5055,7 +5103,8 @@ class Ledger:
                 f"""SELECT b.*, COALESCE(m.order_key,p.order_key) AS group_key FROM bookings b
                     LEFT JOIN ovn_order_members m ON m.booking_id=b.id
                     LEFT JOIN pending_ovn_pair_members p ON p.booking_id=b.id
-                    WHERE b.code IN (?,?) AND {OVERLAPS_BOOKING}""", (*pair.codes, end, start),
+                    WHERE b.code IN (?,?) AND b.starts=? AND b.ends=? AND b.state IN {OCCUPIED}
+                      AND COALESCE(m.order_key,p.order_key) IS NOT NULL""", (*pair.codes, start, end),
             ).fetchall()
             if overlaps:
                 key = overlaps[0]["group_key"]
@@ -8123,8 +8172,7 @@ class BookingBot:
             if checkin:
                 self.review_unhandled_work_signal(message)
             self.reply(message, "This outcall already has a different booking on record. Please ask the person in charge to check it.")
-        elif result.status == "conflict":
-            self.reply(message, f"Booking recorded for {result.booking.code}. Please check the time: it overlaps an existing booking or an overnight hold.")
+
         return result.status != "unmatched"
 
     def observe_extension(self, message, text):
@@ -8154,8 +8202,7 @@ class BookingBot:
             self.reply(message, "Several extensions are waiting to start. Reply “in” to the original extension message you mean.")
         elif result.status in ("started", "conflict"):
             booking = result.booking
-            note = " Please check the time: it overlaps an existing booking or an overnight hold." if result.status == "conflict" else ""
-            self.reply(message, f"Extension recorded for {booking.code} · {interval(booking)}.{note}")
+            self.reply(message, f"Extension recorded for {booking.code} · {interval(booking)}.")
         return result.status != "unmatched"
 
     def observe_joint_outcall(self, message, *, edited=False):
@@ -8518,6 +8565,14 @@ class BookingBot:
 
     def _apply_work_order(self, message, *, edited):
         body = (message.get("text") or "").strip()
+        choice = body.casefold()
+        if (choice in {"new","cc"} and not edited and not message.get("edit_date") and message.get("date")
+                and _direct_worker_author(message,allow_quote=True) and self.db.is_destination(message["chat"]["id"])):
+            answer = self.db.overlap_answer(message, choice)
+            if answer is not None:
+                if answer:
+                    self.reply(message, answer)
+                return True
         if self.db.room_wait_update(message,body):
             return True
         if not edited:
@@ -8597,9 +8652,7 @@ class BookingBot:
             result = self.db.reserve(chat, mid, local_order.code, local_order.start, local_order.minutes,
                                      local_order.amount, work_confirmed=True, room_priority=not message.get("reply_to_message"),
                                      posted=message["date"], topic=source_topic(message))
-            if result.status == "room_overlap":
-                self.reply(message, self.room_overlap_notice(local_order, result.booking))
-            elif result.status == "conflict":
+            if result.status == "conflict":
                 self.reply(message, f"{local_order.code} already has a booking at this time. Please check the original message.")
             return True
         if not edited and not message.get("edit_date") and self.review_wrong_room_order(message, text):
@@ -8760,18 +8813,9 @@ class BookingBot:
                                      room_priority=not message.get("reply_to_message"), posted=message["date"], topic=source_topic(message))
             if message.get("reply_to_message") and result.status in {"new", "matched", "duplicate", "observed"}:
                 self.db.link_reviewed_work_reply(message, order, self.owner)
-            if result.status == "room_overlap":
-                self.reply(message, self.room_overlap_notice(order, result.booking))
-            elif result.status == "conflict" and not self.review_unbooked_work_order(message, review_text, "conflict"):
+            if result.status == "conflict" and not self.review_unbooked_work_order(message, review_text, "conflict"):
                 self.reply(message, f"{order.code} already has a booking at this time. No new booking was added. Please ask the person in charge to check the original message.")
         return True
-
-    @staticmethod
-    def room_overlap_notice(order, other):
-        day = duty_day(order.start)
-        current = _slot_range(order.start, order.start + timedelta(minutes=order.minutes or 60), day)
-        previous = _slot_range(other.start, other.end, day)
-        return f"{order.code} is booked for {current} as requested in the work group. This overlaps the existing booking at {previous}. Please check both bookings."
 
     def observe_work_overnight(self, message):
         chat = message["chat"]["id"]
@@ -9137,6 +9181,41 @@ class _LiveAvailabilityBoards:
             with self.db._write() as db:
                 db.execute(f"UPDATE {table} SET prompt=? WHERE chat=? AND mid=?{current_question}", (mid,*key,*version))
 
+    def remind_booking_overlaps(self, now):
+        stamp = _timestamp(now)
+        with self.db._write() as db:
+            db.execute("""INSERT OR IGNORE INTO overlap_notices(newer,older,chat,starts,ends,old_start,old_end,topic)
+                SELECT newer,older,chat,starts,ends,old_start,old_end,topic FROM room_booking_overlaps
+                WHERE min(ends,old_end)>?""",(stamp,))
+            rows = db.execute("""SELECT a.id,a.chat,a.topic,v.* FROM overlap_notices a JOIN room_booking_overlaps v
+                USING(newer,older,chat,starts,ends,old_start,old_end)
+                WHERE a.decision IS NULL AND a.prompt IS NULL AND a.retry_at<=? AND min(v.ends,v.old_end)>?""",
+                (stamp,stamp)).fetchall()
+        for row in rows:
+            with self.db._write() as db:
+                if not db.execute("""UPDATE overlap_notices SET retry_at=? WHERE id=? AND prompt IS NULL
+                                    AND decision IS NULL AND retry_at<=?""",(stamp+120,row["id"],stamp)).rowcount:
+                    continue
+            def slot(start,end):
+                begin=datetime.fromtimestamp(start,MYT)
+                return _slot_range(begin,datetime.fromtimestamp(end,MYT),duty_day(begin))
+            minutes=(row["seconds"]+59)//60
+            question=(f"⚠️ {row['code']} 撞期 {minutes} 分钟\n原单 {slot(row['old_start'],row['old_end'])}"
+                      f"\n新单 #{row['newer']}  {slot(row['starts'],row['ends'])}"
+                      "\n确定接新单写 new，取消新单写 cc。")
+            try:
+                prompt=self.client.send(row["chat"],question,reply_to=row["original"] or None,
+                                        message_thread_id=row["topic"] or None)
+            except SendRejected as error:
+                with self.db._write() as db:
+                    db.execute("UPDATE overlap_notices SET retry_at=? WHERE id=?",
+                               (stamp+max(60,error.retry_after or 0),row["id"]))
+                continue
+            except SendUncertain:
+                continue
+            with self.db._write() as db:
+                db.execute("UPDATE overlap_notices SET prompt=? WHERE id=?",(prompt,row["id"]))
+
     def remind_off_bookings(self, now):
         day = duty_day(now)
         stamp = _timestamp(now)
@@ -9209,6 +9288,7 @@ class _LiveAvailabilityBoards:
         timestamp = now.timestamp()
         if timestamp < self.flood_until:
             return
+        self.remind_booking_overlaps(now)
         self.remind_off_bookings(now)
         self.ask_pending_delays(now)
         self.db.retry_dispatch_intake(now)
