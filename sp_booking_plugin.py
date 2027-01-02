@@ -243,6 +243,10 @@ def _room_shift_report(text, posted):
     value = " ".join(value.split())
     local = datetime.fromtimestamp(posted, MYT)
     day = duty_day(local)
+    after_job = re.fullmatch(rf"(?:(?:可以(?:接)?|能接)[，,、 ]*)?(?:接完|做完|结束|結束)(?:这|這)(?:一)?[单單][，,、 ]*{_SHIFT_CLOCK}\s*(?:才|再)?(?:开工|開工|上班|接单|接單)", value, _FLAGS)
+    if after_job:
+        clock = _resume_clock(after_job["clock"], day)
+        return (day, int(clock.timestamp()), False) if clock else None
     if _ROOM_DAY_OFF.fullmatch(value):
         return day, int(datetime.combine(day + timedelta(days=1), time(3), MYT).timestamp()), True
     opening = _local_opening_clock(value, day)
@@ -2466,6 +2470,17 @@ class Ledger:
                 booking_id INTEGER PRIMARY KEY REFERENCES bookings(id), deadline INTEGER NOT NULL,
                 released_at INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS early_bookings (
+                booking_id INTEGER PRIMARY KEY REFERENCES bookings(id), day TEXT NOT NULL, code TEXT NOT NULL,
+                chat INTEGER NOT NULL, mid INTEGER NOT NULL, topic INTEGER NOT NULL, posted INTEGER NOT NULL,
+                scheduled INTEGER NOT NULL, expires INTEGER NOT NULL, question TEXT NOT NULL,
+                prompt INTEGER, retry_at INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending',
+                UNIQUE(chat,mid)
+            );
+            CREATE TABLE IF NOT EXISTS early_shift_openings (
+                booking_id INTEGER PRIMARY KEY, day TEXT NOT NULL, code TEXT NOT NULL, opens INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS early_open_by_day ON early_shift_openings(day,code);
             CREATE TABLE IF NOT EXISTS no_show_policy (
                 singleton INTEGER PRIMARY KEY CHECK(singleton=1), enabled_at INTEGER NOT NULL
             );
@@ -2537,12 +2552,35 @@ class Ledger:
             if not any(row["name"] == "proposed_markup" for row in db.execute("PRAGMA table_info(availability_board_history)")):
                 db.execute("ALTER TABLE availability_board_history ADD COLUMN proposed_markup TEXT")
             pause_sql = db.execute("SELECT sql FROM sqlite_master WHERE name='work_pauses'").fetchone()[0]
-            if "dispatch_questions" not in pause_sql:
+            db.execute("""CREATE VIEW IF NOT EXISTS early_wait_intervals AS
+                SELECT q.booking_id,q.code,b.ends AS starts,
+                       CAST(strftime('%s',q.day||'T03:00:00+08:00','+1 day') AS INTEGER) AS ends
+                FROM early_bookings q JOIN bookings b ON b.id=q.booking_id
+                WHERE q.status='waiting' AND b.state='sent' AND q.scheduled=b.starts""")
+            db.execute("""CREATE VIEW IF NOT EXISTS accepted_early_starts AS
+                SELECT q.code,q.day,q.posted,q.scheduled FROM early_bookings q
+                JOIN bookings b ON b.id=q.booking_id JOIN routes r ON r.code=q.code AND r.target=q.chat
+                WHERE q.status='accepted' AND b.state='sent' AND q.scheduled=b.starts""")
+            db.execute("""CREATE VIEW IF NOT EXISTS effective_room_pauses AS
+                SELECT u.*, CASE WHEN u.day_off=1 THEN u.ends ELSE min(u.ends,coalesce(
+                    (SELECT min(a.scheduled) FROM accepted_early_starts a WHERE a.code=u.code
+                     AND a.day=u.day AND a.posted>=u.revision),u.ends)) END AS effective_end
+                FROM work_resume_updates u""")
+            db.execute("""CREATE VIEW IF NOT EXISTS booking_time_blocks AS
+                SELECT code,starts,ends,NULL AS opening_revision,NULL AS waiting_for FROM staff_pauses UNION ALL
+                SELECT code,starts,effective_end,CASE WHEN day_off=0 THEN revision END,NULL
+                    FROM effective_room_pauses WHERE effective_end>starts UNION ALL
+                SELECT code,starts,ends,NULL,NULL FROM room_delays WHERE ends>starts UNION ALL
+                SELECT code,posted,expires,NULL,NULL FROM dispatch_questions WHERE done=0 UNION ALL
+                SELECT code,starts,ends,NULL,booking_id FROM early_wait_intervals UNION ALL
+                SELECT code,starts,ends,NULL,NULL FROM outcall_travel WHERE ends>starts""")
+            if "early_wait_intervals" not in pause_sql:
                 db.execute("DROP VIEW work_pauses")
                 db.execute("""CREATE VIEW work_pauses AS SELECT code,starts,ends FROM staff_pauses UNION ALL
-                    SELECT code,starts,ends FROM work_resume_updates WHERE ends>starts UNION ALL
+                    SELECT code,starts,effective_end FROM effective_room_pauses WHERE effective_end>starts UNION ALL
                     SELECT code,starts,ends FROM room_delays WHERE ends>starts UNION ALL
-                    SELECT code,posted,expires FROM dispatch_questions WHERE done=0""")
+                    SELECT code,posted,expires FROM dispatch_questions WHERE done=0 UNION ALL
+                    SELECT code,starts,ends FROM early_wait_intervals WHERE ends>starts""")
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='live_now'").fetchone():
                 db.execute("""INSERT OR IGNORE INTO live_availability(chat,topic,command_mid,kind,duration,pages)
                               SELECT chat,topic,command_mid,'now',duration,pages FROM live_now""")
@@ -2651,8 +2689,9 @@ class Ledger:
                     UNION ALL SELECT day,code,ends FROM room_delays WHERE pending=0 AND last_mid>0)
                     GROUP BY day,code""")
 
-            # Only a real work event can advance a roster start. Future reservations,
-            # Mirror offers and unrecognized messages carry no opening-time evidence.
+            shift_view = db.execute("SELECT sql FROM sqlite_master WHERE name='room_shift_starts'").fetchone()
+            if shift_view and "early_shift_openings" not in shift_view[0]:
+                db.execute("DROP VIEW room_shift_starts")
             db.execute("""CREATE VIEW IF NOT EXISTS room_shift_starts AS
                 WITH checkins(day,code,posted) AS (
                     SELECT day,code,posted FROM ordinary_visits
@@ -2672,6 +2711,8 @@ class Ledger:
                     FROM booking_attendance a JOIN bookings b ON b.id=a.booking_id
                 ), openings(day,code,opens) AS (
                     SELECT day,code,opens FROM reported_starts
+                    UNION ALL SELECT day,code,opens FROM early_shift_openings
+                    UNION ALL SELECT day,code,scheduled FROM accepted_early_starts
                     UNION ALL
                     SELECT day,code,max((posted/60)*60,CAST(strftime('%s',day||'T11:00:00+08:00') AS INTEGER))
                     FROM checkins
@@ -3104,7 +3145,7 @@ class Ledger:
             if order and order.code == row["code"] and not order.overnight and (
                     order.start > now or (trailing and now < order.start + timedelta(seconds=CHECKIN_GRACE_SECONDS))):
                 self.reserve(row["chat"], row["mid"], order.code, order.start, order.minutes, order.amount,
-                             work_confirmed=True, room_priority=True, recover=True)
+                             work_confirmed=True, room_priority=True, recover=True, posted=row["posted"], topic=row["topic"])
 
     def retry_dispatch_intake(self, now):
         # Recover an interrupted, just-arrived dispatch only before another room event could supersede it.
@@ -3848,8 +3889,97 @@ class Ledger:
                 (source_chat, source_message),
             ).fetchone())
 
+    def _track_early_booking(self, db, bid, posted, topic=0):
+        if posted is None:
+            return
+        row = db.execute(f"""SELECT b.*, w.starts AS roster_start FROM bookings b
+                LEFT JOIN duty_windows w ON w.code=b.code AND w.day=date(b.starts,'unixepoch','+5 hours')
+                WHERE b.id=? AND b.state IN {OCCUPIED} AND NOT {IS_OVERNIGHT_BOOKING}""", (bid,)).fetchone()
+        if not row or posted >= row["starts"] + CHECKIN_GRACE_SECONDS:
+            return
+        start = datetime.fromtimestamp(row["starts"], MYT)
+        day = duty_day(start).isoformat()
+        report = db.execute("""SELECT revision,ends,day_off FROM work_resume_updates
+                WHERE code=? AND day=? ORDER BY revision DESC,message_id DESC LIMIT 1""",
+                (row["code"],day)).fetchone()
+        opening = report["ends"] if report else row["roster_start"]
+        if (opening is None or opening <= row["starts"] or report and report["day_off"]
+                or not report and db.execute("""SELECT 1 FROM room_shift_starts
+                    WHERE day=? AND code=? AND opens<=?""",(day,row["code"],row["starts"])).fetchone()):
+            return
+        clock = _slot_time(start,duty_day(start)).replace(".",":")
+        local = row["source_chat"] == row["target_chat"]
+        db.execute("""INSERT OR IGNORE INTO early_bookings
+                (booking_id,day,code,chat,mid,topic,posted,scheduled,expires,question)
+                VALUES(?,?,?,?,?,?,?,?,?,?)""", (bid,day,row["code"],row["target_chat"],
+                row["source_message"] if local else -bid, (topic or 0) if local else 0,
+                posted,row["starts"],row["starts"]+CHECKIN_GRACE_SECONDS,
+                f"{row['code']} · {clock} 预约待确认。请问这单 {clock} 可以提早接吗？"))
+
+    @staticmethod
+    def _open_early_shift(db, bid, opens):
+        early = db.execute("SELECT * FROM early_bookings WHERE booking_id=?", (bid,)).fetchone()
+        if not early:
+            return
+        db.execute("""INSERT INTO early_shift_openings VALUES(?,?,?,?)
+                ON CONFLICT(booking_id) DO UPDATE SET opens=min(opens,excluded.opens)""",
+                (bid,early["day"],early["code"],opens))
+        # Clip the original opening notice only. A new room report, independent
+        # break, day off or other appointment has its own lifetime.
+        db.execute("""UPDATE work_resume_updates SET ends=max(starts,?)
+                WHERE day=? AND code=? AND revision<=? AND day_off=0 AND ends>?""",
+                (opens,early["day"],early["code"],early["posted"],opens))
+
+    def restore_early_bookings(self, now):
+        """Recover still-live ordinary orders on upgrade using their recorded message time."""
+        stamp = _timestamp(now)
+        with self._write() as db:
+            rows = db.execute(f"""SELECT b.id,i.revision,i.topic FROM bookings b
+                    JOIN booking_intake i ON i.chat=b.source_chat AND i.mid=b.source_message
+                    JOIN routes r ON r.code=b.code AND r.target=b.target_chat
+                    WHERE b.state='sent' AND b.starts BETWEEN ? AND ?
+                    AND NOT {IS_OVERNIGHT_BOOKING}
+                    AND NOT EXISTS(SELECT 1 FROM early_bookings q WHERE q.booking_id=b.id)
+                    AND NOT EXISTS(SELECT 1 FROM ordinary_visits v WHERE v.booking_id=b.id)
+                    AND NOT EXISTS(SELECT 1 FROM booking_attendance a WHERE a.booking_id=b.id)""",
+                    (stamp-CHECKIN_GRACE_SECONDS,stamp+86400)).fetchall()
+            for row in rows:
+                self._track_early_booking(db,row["id"],row["revision"],row["topic"])
+
+    def answer_early_booking(self, message, text):
+        if not _direct_worker_author(message) or not message.get("date"):
+            return False
+        yes = _CONTEXT_YES.fullmatch(text) or re.fullmatch(r"(?:这单|這單)?(?:可以(?:提早)?接?|能接|boleh|can)",text,_FLAGS)
+        no = _CONTEXT_NO.fullmatch(text) or re.fullmatch(r"(?:这单|這單)?(?:不可以|不能接|接不了|tak boleh|cannot)",text,_FLAGS)
+        waiting = re.fullmatch(r"继续等(?:待)?|繼續等(?:待)?|还在等|還在等|没人来|沒人來|still waiting|keep waiting",text,_FLAGS)
+        if not (yes or no or waiting):
+            return False
+        reply = message.get("reply_to_message") or {}
+        chat, posted = message["chat"]["id"], message["date"]
+        ref = reply.get("message_id")
+        if reply and (reply.get("chat",{}).get("id") != chat or source_topic(reply)!=source_topic(message)):
+            return False
+        with self._write() as db:
+            rows = db.execute("""SELECT q.* FROM early_bookings q JOIN bookings b ON b.id=q.booking_id
+                    JOIN routes r ON r.code=b.code AND r.target=q.chat
+                    WHERE q.chat=? AND q.topic=? AND q.status IN ('pending','accepted','waiting')
+                    AND b.state='sent' AND q.scheduled=b.starts AND q.posted<=? AND q.expires>?
+                    AND NOT EXISTS(SELECT 1 FROM ordinary_visits v WHERE v.booking_id=b.id)
+                    AND ((? IS NOT NULL AND ? IN (q.mid,q.prompt)) OR
+                         (? IS NULL AND (q.prompt=? OR (? AND q.scheduled<=?)))) LIMIT 2""",
+                    (chat,source_topic(message) or 0,posted,posted,ref,ref,ref,message["message_id"]-1,
+                     bool(waiting),posted)).fetchall()
+            if len(rows)!=1:
+                return False
+            row = rows[0]
+            if no:
+                db.execute("UPDATE bookings SET state='cancelled' WHERE id=?", (row["booking_id"],))
+            db.execute("UPDATE early_bookings SET status=? WHERE booking_id=?",
+                       ("refused" if no else "waiting" if waiting else "accepted",row["booking_id"]))
+            return True
+
     def reserve(self, source_chat, source_message, code, start, minutes, amount, *, topic=None,
-                overnight=False, origin="", work_confirmed=False, record_only=False, room_priority=False, recover=False):
+                overnight=False, origin="", work_confirmed=False, record_only=False, room_priority=False, recover=False, posted=None):
         key = _code(code)
         begin = _timestamp(start)
         with self._write() as db:
@@ -3938,6 +4068,8 @@ class Ledger:
             if overnight:
                 db.execute("INSERT INTO ovn_booking_tags (booking_id,duty_day,origin) VALUES (?,?,?)",
                            (inserted.lastrowid, duty_day(start).isoformat(), origin))
+            if not overnight:
+                self._track_early_booking(db,inserted.lastrowid,posted,topic)
             if occupied:
                 return Result("room_overlap", existing)
             return Result("new", self.get(inserted.lastrowid))
@@ -4493,10 +4625,12 @@ class Ledger:
                     minutes = minutes or (matches[0]["ends"]-matches[0]["starts"])//60
             else:
                 matches = db.execute(f"""SELECT b.* FROM bookings b WHERE b.code=? AND b.target_chat=?
-                    AND b.state='sent' AND (b.amount=? OR b.amount='' OR ?) AND b.starts<=? AND b.ends>? AND NOT {IS_OVERNIGHT_BOOKING}
+                    AND b.state='sent' AND (b.amount=? OR b.amount='' OR ?) AND b.starts<=?
+                    AND (b.ends>? OR EXISTS(SELECT 1 FROM early_wait_intervals ew WHERE ew.booking_id=b.id AND ew.ends>?))
+                    AND NOT {IS_OVERNIGHT_BOOKING}
                     AND NOT EXISTS(SELECT 1 FROM work_outcalls o WHERE o.booking_id=b.id)
                     AND NOT EXISTS(SELECT 1 FROM work_extensions e WHERE e.chat=b.source_chat AND e.message_id=b.source_message)
-                    LIMIT 2""", (code,chat,amount,amount is None,stamp if requests and not minutes else stamp+900,stamp)).fetchall()
+                    LIMIT 2""", (code,chat,amount,amount is None,stamp if requests and not minutes else stamp+900,stamp,stamp)).fetchall()
             confirmed_price = None
             if arrived and amount and reference is None and not requests:
                 priced = db.execute(f"""SELECT DISTINCT b.* FROM arrival_prices a JOIN bookings b ON b.id=a.booking_id
@@ -4580,6 +4714,8 @@ class Ledger:
                 bid = db.execute("""INSERT INTO bookings(source_chat,source_message,code,starts,ends,amount,
                     target_chat,target_message,state) VALUES(?,?,?,?,?,?,?,?,'sent')""",
                     (chat,original,code,stamp,stamp+(minutes or 60)*60,amount,chat,original)).lastrowid
+            self._open_early_shift(db,bid,stamp)
+            db.execute("UPDATE early_bookings SET status='started' WHERE booking_id=?", (bid,))
             if requests:
                 original = requests[0]["mid"]
                 db.execute("UPDATE room_requests SET closed=1 WHERE chat=? AND mid=?", (chat,original))
@@ -5636,7 +5772,9 @@ class Ledger:
                 if changed_slot and db.execute(f"""SELECT 1 FROM bookings b WHERE b.code=:code AND b.id!=:id
                         AND b.state IN {OCCUPIED} AND b.ends>:hold AND (b.starts<:end OR
                         (b.starts<:lead AND {IS_OVERNIGHT_BOOKING}))
-                        UNION ALL SELECT 1 FROM work_unavailable WHERE code=:code AND starts<:end AND ends>:hold LIMIT 1""",
+                        UNION ALL SELECT 1 FROM booking_time_blocks WHERE code=:code AND starts<:end AND ends>:hold
+                        AND waiting_for IS NOT :id AND NOT EXISTS (SELECT 1 FROM early_bookings q WHERE
+                            q.booking_id=:id AND opening_revision<=q.posted AND q.scheduled<ends) LIMIT 1""",
                         dict(code=row["code"],id=row["id"],hold=hold,end=end,lead=end+OVERNIGHT_LEAD_SECONDS)).fetchone():
                     return Result("conflict")
             db.executemany("UPDATE bookings SET starts=?,ends=?,amount=? WHERE id=?",
@@ -5666,6 +5804,11 @@ class Ledger:
                 if not key:
                     db.execute("INSERT OR IGNORE INTO ovn_booking_tags VALUES(?,?,?)",
                                (bid,day,_sp_source_title(message["chat"].get("title") or "") if chat!=anchor["target_chat"] else ""))
+            for row in members:
+                if row["starts"] != start or overnight != bool(anchor["overnight"]):
+                    db.execute("DELETE FROM early_bookings WHERE booking_id=?", (row["id"],))
+                    if not overnight:
+                        self._track_early_booking(db,row["id"],version,source_topic(message))
             db.execute("""INSERT INTO work_retime_events VALUES(?,?,?,?,1) ON CONFLICT(chat,message_id)
                 DO UPDATE SET posted=excluded.posted,applied=1""",(chat,mid,version,bid))
             return Result("revised",self.get(bid))
@@ -5716,12 +5859,19 @@ class Ledger:
                 if start != row["starts"] and db.execute(
                         f"""SELECT 1 FROM bookings b WHERE b.code=:code AND b.id!=:id AND b.state IN {OCCUPIED}
                             AND b.ends>:hold AND (b.starts<:end OR (b.starts<:lead AND {IS_OVERNIGHT_BOOKING}))
-                            UNION ALL SELECT 1 FROM work_unavailable WHERE code=:code AND starts<:end AND ends>:hold
+                            UNION ALL SELECT 1 FROM booking_time_blocks WHERE code=:code AND starts<:end AND ends>:hold
+                        AND waiting_for IS NOT :id AND NOT EXISTS (SELECT 1 FROM early_bookings q WHERE
+                            q.booking_id=:id AND opening_revision<=q.posted AND q.scheduled<ends)
                             LIMIT 1""", {"code": row["code"], "id": row["id"], "hold": hold,
                                          "end": end, "lead": end + OVERNIGHT_LEAD_SECONDS}).fetchone():
                     return Result("conflict")
             db.executemany("UPDATE bookings SET starts=?, ends=ends-starts+? WHERE id=?",
                            [(start, start, row["id"]) for row in members])
+            for row in members:
+                if start != row["starts"]:
+                    old = db.execute("SELECT topic FROM early_bookings WHERE booking_id=?", (row["id"],)).fetchone()
+                    db.execute("DELETE FROM early_bookings WHERE booking_id=?", (row["id"],))
+                    self._track_early_booking(db,row["id"],posted,old[0] if old else 0)
             db.execute("UPDATE work_retime_events SET applied=1 WHERE chat=? AND message_id=?", (chat, mid))
             return Result("rescheduled", self.get(anchor["id"]))
 
@@ -5880,14 +6030,18 @@ class Ledger:
             db.execute("INSERT OR IGNORE INTO no_show_policy VALUES(1,?)", (stamp,))
             rows = db.execute(f"""SELECT b.id,b.starts FROM bookings b
                 WHERE b.state IN {OCCUPIED} AND b.starts<=?
+                  AND NOT EXISTS (SELECT 1 FROM early_bookings q WHERE q.booking_id=b.id
+                                  AND q.status='waiting' AND q.scheduled=b.starts AND
+                                  CAST(strftime('%s',q.day||'T03:00:00+08:00','+1 day') AS INTEGER)>?)
                   AND b.ends>(SELECT enabled_at FROM no_show_policy WHERE singleton=1)
                   AND NOT EXISTS (SELECT 1 FROM ordinary_visits v WHERE v.booking_id=b.id)
                   AND NOT EXISTS (SELECT 1 FROM booking_attendance a WHERE a.booking_id=b.id)
                   AND NOT EXISTS (SELECT 1 FROM work_outcalls o WHERE o.booking_id=b.id)
                   AND NOT EXISTS (SELECT 1 FROM work_extensions e WHERE e.chat=b.source_chat
                                   AND e.message_id=b.source_message AND e.status='started')
-                """, (stamp-CHECKIN_GRACE_SECONDS,)).fetchall()
+                """, (stamp-CHECKIN_GRACE_SECONDS,stamp)).fetchall()
             for row in rows:
+                self._open_early_shift(db,row["id"],row["starts"]+CHECKIN_GRACE_SECONDS)
                 db.execute("INSERT OR REPLACE INTO no_show_releases VALUES(?,?,?)",
                            (row["id"],row["starts"]+CHECKIN_GRACE_SECONDS,stamp))
                 db.execute("UPDATE bookings SET state='cancelled' WHERE id=?", (row["id"],))
@@ -7072,10 +7226,24 @@ class BookingBot:
                 JOIN duty_members d ON d.code=q.code AND d.day=? LEFT JOIN duty_overnight o USING(day,code)
                 WHERE q.done=0 AND q.posted<=? AND q.expires>? ORDER BY q.code""",
                 (duty_day(now).isoformat(),current+59,current)).fetchall()
-        self.reply_grouped_codes(message, heading, ready, later=later, mirror=mirror, clarifying=clarifying, pending=pending)
+        early = []
+        if heading=="Now":
+            with self.db._lock:
+                early = self.db._db.execute("""SELECT q.code,q.scheduled,o.flags FROM early_bookings q
+                    JOIN bookings b ON b.id=q.booking_id JOIN duty_members d ON d.day=q.day AND d.code=q.code
+                    JOIN routes r ON r.code=q.code AND r.target=q.chat
+                    LEFT JOIN duty_overnight o ON o.day=d.day AND o.code=d.code
+                    WHERE q.day=? AND q.status='pending' AND b.state='sent' AND q.scheduled=b.starts
+                    AND q.posted<=? AND q.expires>? ORDER BY q.scheduled,q.code""",
+                    (duty_day(now).isoformat(),current+59,current)).fetchall()
+            codes = {r["code"] for r in early}
+            ready = [r for r in ready if r[0] not in codes]
+            later = [r for r in later if r[0] not in codes]
+        self.reply_grouped_codes(message, heading, ready, later=later, mirror=mirror, clarifying=clarifying,
+                                pending=pending, early=early)
 
-    def reply_grouped_codes(self, message, heading, rows, *, later=(), mirror=(), clarifying=(), pending=()):
-        if not rows and not later and not mirror and not clarifying and not pending:
+    def reply_grouped_codes(self, message, heading, rows, *, later=(), mirror=(), clarifying=(), pending=(), early=()):
+        if not rows and not later and not mirror and not clarifying and not pending and not early:
             self.reply(message, heading + "\n暂无")
             return
         ranks = {"": 6, "🇲🇾": 0, "🇻🇳": 2, "🇹🇭": 3, "🇮🇩": 4, "🇱🇦": 5}
@@ -7119,6 +7287,14 @@ class BookingBot:
             section = "\n\n有单，待签到"
             append(section, section)
             append_groups(pending, section)
+        if early:
+            section = "\n\n提前预约待确认"
+            append(section,section)
+            for code,stamp,flags in early:
+                clock = datetime.fromtimestamp(stamp,MYT)
+                label = _slot_time(clock,duty_day(clock)).replace(".",":")
+                line = f"\n{flags or '国旗未注明'} {code}👉{label}"
+                append(line,section+line)
         if clarifying:
             section="\n\n外出待确认"
             append(section,section)
@@ -7664,6 +7840,12 @@ class BookingBot:
         return True
 
     def _apply_work_order(self, message, *, edited):
+        if not edited:
+            body = (message.get("text") or "").strip()
+            if re.match(r"^(?:可以(?:接)?|能接)[，,、 ]*(?:接完|做完)[这這]",body):
+                self.db.answer_early_booking(message,"可以")
+            elif self.db.answer_early_booking(message,body):
+                return True
         if not edited and message.get("date"):
             self.db.record_group_checkin(message, message.get("text") or message.get("caption") or "")
         if not edited and self.db.dispatch_question(message, (message.get("text") or message.get("caption") or "").strip()):
@@ -7734,7 +7916,8 @@ class BookingBot:
         local_order = local_order or self.db.different_room_order(message)
         if local_order:
             result = self.db.reserve(chat, mid, local_order.code, local_order.start, local_order.minutes,
-                                     local_order.amount, work_confirmed=True, room_priority=not message.get("reply_to_message"))
+                                     local_order.amount, work_confirmed=True, room_priority=not message.get("reply_to_message"),
+                                     posted=message["date"], topic=source_topic(message))
             if result.status == "room_overlap":
                 self.reply(message, self.room_overlap_notice(local_order, result.booking))
             elif result.status == "conflict":
@@ -7874,7 +8057,7 @@ class BookingBot:
             return True
         if order is not None and not order.overnight:
             result = self.db.reserve(chat, mid, order.code, order.start, order.minutes, order.amount, work_confirmed=True,
-                                     room_priority=not message.get("reply_to_message"))
+                                     room_priority=not message.get("reply_to_message"), posted=message["date"], topic=source_topic(message))
             if message.get("reply_to_message") and result.status in {"new", "matched", "duplicate", "observed"}:
                 self.db.link_reviewed_work_reply(message, order, self.owner)
             if result.status == "room_overlap":
@@ -7978,7 +8161,7 @@ class BookingBot:
             self.reply(message, f"{order.code} 的开始时间已过，请核对日期和时间后重新下单。")
             return
         result = self.db.reserve(source, mid, order.code, order.start, order.minutes, order.amount,
-                                 topic=source_topic(message), overnight=order.overnight, record_only=True,
+                                 topic=source_topic(message), overnight=order.overnight, record_only=True, posted=message["date"],
                                  origin=_sp_source_title(message["chat"].get("title") or ""))
         booking = result.booking
         if manual and result.status == "matched":
@@ -8173,7 +8356,10 @@ class _LiveAvailabilityBoards:
             self._deliver(key,command,duration,pages,private,index,page)
 
     def ask_pending_delays(self, now):
-        for table,condition,expiry in (("dispatch_questions","done=0","expires"),("room_delays","pending=1","ends"),
+        active_early = """status='pending' AND EXISTS (SELECT 1 FROM bookings b JOIN routes r
+            ON r.code=b.code AND r.target=b.target_chat WHERE b.id=early_bookings.booking_id AND b.state='sent'
+            AND b.starts=early_bookings.scheduled AND b.target_chat=early_bookings.chat)"""
+        for table,condition,expiry in (("early_bookings",active_early,"expires"),("dispatch_questions","done=0","expires"),("room_delays","pending=1","ends"),
                                        ("shift_clarifications","done=0","expires")):
             self._send_due_questions(now, table, condition, expiry)
 
@@ -8184,22 +8370,24 @@ class _LiveAvailabilityBoards:
                 AND prompt IS NULL AND retry_at<=? ORDER BY posted LIMIT 10""", (stamp,stamp)).fetchall()
         for row in rows:
             key = row["chat"], row["mid"]
+            current_question = " AND scheduled=?" if table=="early_bookings" else ""
+            version = (row["scheduled"],) if current_question else ()
             with self.db._write() as db:
                 if not db.execute(f"""UPDATE {table} SET retry_at=? WHERE chat=? AND mid=?
-                        AND {condition} AND prompt IS NULL AND retry_at<=?""", (stamp+120,*key,stamp)).rowcount:
+                        AND {condition} AND prompt IS NULL AND retry_at<=?{current_question}""", (stamp+120,*key,stamp,*version)).rowcount:
                     continue
             try:
-                mid = self.client.send(row["chat"], row["question"], reply_to=row["mid"],
+                mid = self.client.send(row["chat"], row["question"], reply_to=row["mid"] if row["mid"]>0 else None,
                                        message_thread_id=row["topic"] or None, require_reply=True)
             except SendRejected as error:
                 retry = stamp + max(60,error.retry_after or 0) if error.code == 429 else row[expiry]
                 with self.db._write() as db:
-                    db.execute(f"UPDATE {table} SET retry_at=? WHERE chat=? AND mid=?", (retry,*key))
+                    db.execute(f"UPDATE {table} SET retry_at=? WHERE chat=? AND mid=?{current_question}", (retry,*key,*version))
                 continue
             except SendUncertain:
                 continue
             with self.db._write() as db:
-                db.execute(f"UPDATE {table} SET prompt=? WHERE chat=? AND mid=?", (mid,*key))
+                db.execute(f"UPDATE {table} SET prompt=? WHERE chat=? AND mid=?{current_question}", (mid,*key,*version))
 
     def note_board_failure(self,key,board):
         with self.db._write() as db:
@@ -8300,6 +8488,7 @@ class _LiveAvailabilityBoards:
                 if day != archived_day:
                     self.db.archive_past_signals(day)
                     self.db.restore_future_room_slots(now)
+                    self.db.restore_early_bookings(now)
                     archived_day = day
                 self.refresh(now, stopped)
             except Exception:
