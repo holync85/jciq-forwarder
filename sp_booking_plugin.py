@@ -8639,6 +8639,18 @@ class BookingBot:
         if self.observe_outcall(message, text, edited=edited):
             return True
         if edited:
+            # An existing booking's edits are handled by observe_booking_revision.
+            # A bare photo can acquire its first complete order in a later caption.
+            if message.get("photo") and not text and body and _direct_worker_author(message):
+                line = _ordinary_work_line(body, posted=message["date"])
+                if line and self._ordinary_fields_complete(line) and not _NONBOOKING.search(body):
+                    try:
+                        slot = parse_order(line, datetime.fromtimestamp(message["date"], MYT))
+                    except OrderError:
+                        return False
+                    if (slot and self.db.work_codes(chat) == [slot.code] and not slot.overnight
+                            and _timestamp(slot.start) >= (message.get("edit_date") or message["date"])):
+                        return self._record_room_booking(message)
             return False
         if self.observe_extension(message, text):
             return True
@@ -8656,6 +8668,16 @@ class BookingBot:
             code = None if self_off else shift_end["code"]
             return self.db.end_work_shift(chat, message["date"], code,
                                           review_reference=_shift_review_reference(message, self.owner)) is not None
+        return self._record_room_booking(message)
+
+    def _record_room_booking(self, message):
+        chat, mid = message["chat"]["id"], message["message_id"]
+        text = (message.get("text") or "").strip()
+        if not text and message.get("photo") and message.get("caption"):
+            if not _direct_worker_author(message) or not self.db.is_destination(chat):
+                return False
+            text = message["caption"].strip()
+            message = dict(message, text=text, entities=message.get("caption_entities") or [])
         if (("\n" in text or text.lower().startswith("book ")) and _direct_worker_author(message)
                 and self.db.is_destination(chat)):
             try:
@@ -8676,14 +8698,13 @@ class BookingBot:
                 self.reply(message, error.english)
                 return True
         order_line = _ordinary_work_line(text, posted=message.get("date"))
-        body = text or ((message.get("caption") or "").strip() if message.get("photo") else "")
-        explicit = _EXPLICIT_BOOKING.fullmatch(body) if len(body) <= 200 else None
-        if (body and not explicit and not edited and _direct_worker_author(message)
+        explicit = _EXPLICIT_BOOKING.fullmatch(text) if len(text) <= 200 else None
+        if (text and not explicit and _direct_worker_author(message)
                 and (not order_line or not self._ordinary_fields_complete(order_line))
                 and not self.db.is_roster_feed(chat) and not self.db.is_ovn_source(chat,source_topic(message))):
             bound = self.db.work_codes(chat)
             if len(bound)==1:
-                order_line = _room_booking_fields(body,bound[0]) or order_line
+                order_line = _room_booking_fields(text,bound[0]) or order_line
         review_text = text
         if (explicit and _direct_worker_author(message) and self.db.work_codes(chat) == [explicit["code"].upper()]
                 and not self.db.is_roster_feed(chat) and not self.db.is_ovn_source(chat, source_topic(message))):
