@@ -180,6 +180,35 @@ _ROOM_DAY_OFF = re.compile(
     r"(?: (?:na )?kh?a)?)", _FLAGS)
 
 
+# Match a complete opening report. Daypart words bind to the clock in the
+# original sentence, so translating "petang" or "ng umaga" cannot flip AM/PM.
+_ROOM_LOCAL_START = re.compile(
+    r"(?:(?:hari ini\s+)?(?:saya|aku|sy)\s+(?:mula(?:kan)?\s+(?:kerja|syif)|masuk\s+(?:kerja|shift)|kerja)"
+    r"(?:\s+hari ini)?(?:\s+(?:pukul|jam))?|(?:ang\s+)?(?:pasok|shift)\s+ko(?:\s+ngayon)?"
+    r"(?:\s+(?:ay|sa|ng))*|(?:papasok|magsisimula)\s+(?:na\s+)?ako(?:\s+sa\s+trabaho)?(?:\s+(?:ng|sa))?)"
+    r"\s+(?:alas[-\s]*)?(?P<h>\d{1,2}|[a-z]+(?: belas)?)(?:[.:](?P<m>\d{2}))?\s*"
+    r"(?:(?:ng|sa)\s+)?(?P<period>am|pm|pagi|petang|malam|umaga|hapon|gabi)(?:\s+po)?", _FLAGS)
+_DAYPART = {"pagi":"am","umaga":"am","petang":"pm","malam":"pm","hapon":"pm","gabi":"pm"}
+
+
+_ROOM_HOUR_WORDS = {
+    word: hour for words in (
+        ("una", "dos", "tres", "kuwatro", "singko", "sais", "siyete", "otso", "nuebe", "diyes", "onse", "dose"),
+        ("satu", "dua", "tiga", "empat", "lima", "enam", "tujuh", "lapan", "sembilan", "sepuluh", "sebelas", "dua belas"),
+    ) for hour, word in enumerate(words, 1)
+}
+
+
+def _local_opening_clock(text, day):
+    report = _ROOM_LOCAL_START.fullmatch(text)
+    if not report:
+        return None
+    period = report["period"].lower()
+    hour = _ROOM_HOUR_WORDS.get(report["h"].lower(), report["h"])
+    meridiem = "am" if str(hour) == "12" and period in ("malam","gabi") else _DAYPART.get(period,period)
+    return _resume_clock(f"{hour}:{report['m'] or '00'}{meridiem}", day)
+
+
 def _room_shift_report(text, posted):
     value = " ".join(text.strip().rstrip(".!。！").split())
     if "\n" in text or len(text) > 100:
@@ -188,6 +217,9 @@ def _room_shift_report(text, posted):
     day = duty_day(local)
     if _ROOM_DAY_OFF.fullmatch(value):
         return day, int(datetime.combine(day + timedelta(days=1), time(3), MYT).timestamp()), True
+    opening = _local_opening_clock(value, day)
+    if opening is not None:
+        return day, int(opening.timestamp()), False
     match = _ROOM_OPENING.fullmatch(value) or _ROOM_COMPANY_START_TH.fullmatch(value)
     if not match:
         return None
@@ -210,7 +242,7 @@ _RESUME_TH = re.compile(
     r"(?:วันนี้)?\s*(?:หนู|ฉัน)?\s*(?:ขอ|ขิ)?\s*(?:เริ่มงาน|เริ่มทำงาน|เข้างาน|กลับมาเริ่มงาน)"
     r"\s*(?:ตามเวลา|อีกครั้ง)?\s*(?:นะคะ|ค่ะ|คะ)?\s*(?:ตอน|เวลา)?\s*"
     r"(?P<clock>\d{1,2}(?:[.:](?:\d{2}|oo))?(?:\s*[ap]m)?)\s*(?:นาฬิกา|น\.?)?\s*(?:นะคะ|นะคั|ค่ะ|คะ|ได้ไหมคะ(?:\s+ท้องเสีย)?)?", _FLAGS)
-_RESUME_VERB = r"(?:开工|開工|上班|接单|接單|有空)"
+_RESUME_VERB = r"(?:开工|開工|上班|到岗|到崗|接单|接單|有空)"
 _RESUME_ZH_AFTER = re.compile(
     rf"(?:今天|今日)?我?(?:今天|今日)?(?:要到|等到|改到|改成)?{_SHIFT_CLOCK}\s*(?:才|再)?(?:开始|開始|能|可以|恢复|恢復)?{_RESUME_VERB}", _FLAGS)
 _RESUME_ZH_BEFORE = re.compile(
@@ -224,6 +256,17 @@ _SHIFT_QUESTION = re.compile(
     r"(?:你|妳)?(?:今天)?(?:几点|幾點)(?:开工|開工|上班)|"
     r"(?:วันนี้)?(?:เริ่มงาน|เข้างาน)กี่โมง(?:คะ|ค่ะ)?)\s*[?？]?", _FLAGS)
 _SHIFT_REPLY_CLOCK = re.compile(rf"{_SHIFT_CLOCK}{_SHIFT_EN_END}", _FLAGS)
+
+
+# The room translator can use several English constructions for the same
+# first-person statement. Third-person times, questions and bookings do not match.
+_TRANSLATED_SHIFT = re.compile(
+    rf"(?:(?:today[, ]+)?(?:my (?:shift|workday|work|working hours?) (?:starts?|begins?|is)|"
+    rf"i(?:['’]ll| will)? (?:start(?: my shift| working| work)|begin (?:work|my shift)|"
+    rf"(?:clock|come) in(?: for work)?|go (?:in )?to work)|i(?:['’]m| am) (?:starting work|clocking in))"
+    rf"\s+(?:at |from )?){_SHIFT_CLOCK}(?: today)?[.!]?", _FLAGS)
+_TRANSLATED_SHIFT_INTENT = re.compile(r"\b(?:my (?:shift|workday) (?:starts?|begins?)|my start time|"
+    r"i (?:usually )?(?:start|begin|resume) work|clock(?:ing)? in|start(?:ing)? (?:my shift|work))\b", re.I)
 
 
 def _answers_shift_question(message, original, text):
@@ -241,16 +284,16 @@ def _answers_shift_question(message, original, text):
 # A clock in a room is only an answer when the conversation establishes its purpose.
 _CONTEXT_TIME = re.compile(r"(?<![0-9])(?P<h>2[0-3]|1[0-9]|0?[0-9])(?:[.:](?P<m>[0-5][0-9]))?\s*(?P<p>am|pm)?(?![0-9])", re.I)
 _CONTEXT_QUESTION = re.compile(r"(?:start work time|work start time|what time (?:start work|you start)|"
-    r"几点上班|幾點上班|几点开工|幾點開工|pukul berapa (?:mula|masuk) kerja|"
+    r"几点上班|幾點上班|几点开工|幾點開工|anong oras (?:ang (?:pasok|shift) mo|ka papasok)|pukul berapa (?:mula|masuk) kerja|"
     r"(?:mula|masuk) kerja pukul berapa|mấy giờ (?:đi|bắt đầu) làm)\s*[?？]?", re.I)
-_CONTEXT_YES = re.compile(r"(?:yes|yeah|correct|ok(?:ay)?(?: ka)?|是的?|对的?|對|没错|是|ya|betul|ใช่(?:ค่ะ|คะ)?|ค่ะ|đúng(?: rồi)?)\s*[.!。！]?", re.I)
-_CONTEXT_NO = re.compile(r"(?:no(?: ka)?|不是|不对|不對|ไม่ใช่(?:ค่ะ)?|bukan|tidak|không)\s*[.!。！]?", re.I)
+_CONTEXT_YES = re.compile(r"(?:yes|yeah|correct|ok(?:ay)?(?: ka)?|是的?|对的?|對|没错|是|oo(?: po)?|opo|tama(?: po)?|ya|betul|ใช่(?:ค่ะ|คะ)?|ค่ะ|đúng(?: rồi)?)\s*[.!。！]?", re.I)
+_CONTEXT_NO = re.compile(r"(?:no(?: ka)?|不是|不对|不對|ไม่ใช่(?:ค่ะ)?|bukan|tidak|hindi(?: po)?|không)\s*[.!。！]?", re.I)
 _SHIFT_TRANSLATION_HINT = re.compile(r"trễ|bận|đến muộn|quay lại|retard|reviens|empiezo|vuelvo|sampai|balik|"
-                                    r"มาช้า|มาสาย|กลับมา|赶不及|趕不及|晚点到|晚點到|晚一点到|晚一點到", re.I)
+                                    r"\b(?:pasok|papasok|magsisimula|trabaho|alas|kerja|syif|pukul)\b|到岗|到崗|返工|上工|มาช้า|มาสาย|กลับมา|赶不及|趕不及|晚点到|晚點到|晚一点到|晚一點到", re.I)
 _SHIFT_INTENT = re.compile(r"开工|開工|上班|才[来來到]|เริ่มงาน|เข้างาน|มาทำงาน|mula kerja|masuk kerja|"
                            r"bắt đầu làm|đi làm|\b(?:my shift|start work|come in|clock in)\b", re.I)
 _NON_SHIFT_TIME = re.compile(r"[?？/@=#\n]|\b(?:customer|booking|cash|rm|shot|mirror|cancel|if|maybe|not|tomorrow)\b|"
-                             r"客[人户戶]|预[约訂]|預約|如果|可能|不是|明天|她|他|你|ลูกค้า|พรุ่งนี้|pelanggan|esok", re.I)
+                             r"\b(?:client|guest|appointment|paid|payment|yesterday|bukas|kahapon|baka|kung|hindi|mungkin|kalau|semalam|bukan|tidak)\b|客[人户戶]|预[约訂]|預約|如果|可能|不是|明天|她|他|你|ลูกค้า|พรุ่งนี้|pelanggan|esok", re.I)
 
 
 def _shift_question(message):
@@ -274,6 +317,9 @@ def _answer_clock(text, day):
     # Keep meridiem ambiguous until the worker confirms it or has confirmed this convention.
     value = re.sub(r"([一二两兩三四五六七八九十]{1,3})(?=[点點])",
                    lambda m: str(int(_meal_number(m[1]))) if _meal_number(m[1]) else m[1], value)
+    value = re.sub(r"\b(12(?:[.:]\d{2})?)\s*(?:(?:ng|sa)\s+)?(?:malam|gabi)\b", r"\1am", value)
+    value = re.sub(r"(?<=\d)\s*(?:(?:ng|sa)\s+)?(pagi|umaga|petang|malam|hapon|gabi)\b",
+                   lambda m: _DAYPART[m[1]], value)
     matches = list(_CONTEXT_TIME.finditer(value))
     if len(matches)!=1:
         return None
@@ -305,15 +351,18 @@ def _confirm_shift_text(message, proposed):
     lang = (message.get("from",{}).get("language_code") or "").lower().split("-")[0]
     if re.search(r"[\u0e00-\u0e7f]",text): lang="th"
     elif re.search(r"[\u3400-\u9fff]",text): lang="zh"
+    elif re.search(r"\b(?:pasok|papasok|trabaho|umaga|hapon|alas)\b",text,re.I) or lang in ("fil","tl"): lang="fil"
     elif re.search(r"\b(?:saya|masuk|pukul|kerja)\b",text,re.I): lang="ms"
     elif lang not in ("th","zh","vi","ms","id","en") and "🇹🇭" in message.get("chat",{}).get("title",""): lang="th"
-    prompts = {"th":"หมายถึงเริ่มงาน {t} ใช่ไหมคะ? ถ้าไม่ใช่ บอกเวลาเริ่มงานพร้อม AM/PM ได้เลย",
+    prompts = {"fil":"Magsisimula ka ba ng trabaho nang {t}? Kung iba, pakisagot ang oras at AM/PM.",
+               "th":"หมายถึงเริ่มงาน {t} ใช่ไหมคะ? ถ้าไม่ใช่ บอกเวลาเริ่มงานพร้อม AM/PM ได้เลย",
                "zh":"你是说 {t} 开工吗？如果时间不同，请回复开工时间并注明 AM/PM。",
                "ms":"Maksud awak mula kerja {t}? Jika lain, balas waktu mula dengan AM/PM.",
                "id":"Maksudnya mulai kerja {t}? Jika berbeda, balas jam mulai dengan AM/PM.",
                "vi":"Bạn bắt đầu làm lúc {t} đúng không? Nếu khác, hãy trả lời giờ bắt đầu kèm AM/PM."}
     if proposed is None:
-        followup = {"th":"เริ่มงานกี่โมงคะ? กรุณาระบุ AM/PM", "zh":"你几点开工？请注明 AM/PM。",
+        followup = {"fil":"Anong oras ang pasok mo? Pakisama ang AM/PM.",
+                    "th":"เริ่มงานกี่โมงคะ? กรุณาระบุ AM/PM", "zh":"你几点开工？请注明 AM/PM。",
                     "ms":"Pukul berapa mula kerja? Sila nyatakan AM/PM.", "id":"Jam berapa mulai kerja? Sertakan AM/PM.",
                     "vi":"Bạn bắt đầu làm lúc mấy giờ? Vui lòng ghi AM/PM."}
         return followup.get(lang,"What time do you start work? Please include AM/PM.")
@@ -3313,7 +3362,7 @@ class Ledger:
                 if until is not None:
                     # Confirmation is a new report; business time is the explicitly agreed clock.
                     recorded = self._record_work_resume(db,chat,mid,posted,posted,until)
-                    if recorded and datetime.fromtimestamp(until,MYT).hour%12==pending["hour"]%12:
+                    if recorded and pending["hour"] >= 0 and datetime.fromtimestamp(until,MYT).hour%12==pending["hour"]%12:
                         db.execute("""INSERT INTO shift_clock_habits VALUES(?,?,?,?,?,?,?)
                             ON CONFLICT(chat,code,sender,style,hour) DO UPDATE SET period=excluded.period,
                             learned=excluded.learned WHERE excluded.learned>shift_clock_habits.learned""",
@@ -3384,8 +3433,8 @@ class Ledger:
         db.execute("""INSERT OR IGNORE INTO shift_clarifications
             (chat,mid,topic,code,sender,day,posted,until,style,hour,question,expires)
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
-            (chat,mid,topic,code,sender,day.isoformat(),posted,int(chosen.timestamp()),style,h,
-             _confirm_shift_text(message,_slot_time(chosen,day)),
+            (chat,mid,topic,code,sender,day.isoformat(),posted,int(chosen.timestamp()) if chosen else None,style,h,
+             _confirm_shift_text(message,_slot_time(chosen,day) if chosen else None),
              min(posted+1800,int(datetime.combine(day+timedelta(days=1),time(3),MYT).timestamp()))))
 
 
@@ -3438,7 +3487,13 @@ class Ledger:
                 continue
             original = message["date"]
             day = duty_day(datetime.fromtimestamp(original,MYT))
+            english = re.sub(r"\b([ap])\.\s*m\.", r"\1m", english.strip(), flags=re.I)
             interpreted = parse_work_resume(english,original)
+            if not interpreted:
+                statement = _TRANSLATED_SHIFT.fullmatch(english)
+                start = _resume_clock(statement["clock"], day) if statement else None
+                if start is not None:
+                    interpreted = int(start.timestamp()), False
             clock = _answer_clock(raw,day)
             with self._write() as db:
                 if not db.execute("SELECT 1 FROM shift_translation_jobs WHERE chat=? AND mid=? AND version=?",key).fetchone():
@@ -3461,9 +3516,11 @@ class Ledger:
                         self._queue_shift_confirmation(db,message,job["code"],clock,chosen)
                     db.execute("DELETE FROM shift_translation_jobs WHERE chat=? AND mid=? AND version=?",key)
                     continue
-                if (clock and _SHIFT_INTENT.search(raw) and _SHIFT_INTENT.search(english)
+                if ((_TRANSLATED_SHIFT_INTENT.search(english) or
+                     (clock and _SHIFT_INTENT.search(raw) and _SHIFT_INTENT.search(english)))
                         and not _NON_SHIFT_TIME.search(english)):
-                    self._queue_shift_confirmation(db,message,job["code"],clock,clock[3][0])
+                    style = clock or ("spoken:"+raw.casefold(),False,-1,[],True)
+                    self._queue_shift_confirmation(db,message,job["code"],style,clock[3][0] if clock else None)
                     db.execute("DELETE FROM shift_translation_jobs WHERE chat=? AND mid=? AND version=?",key)
                     continue
             # Use the established pause/return handlers with the original author and timestamp.
