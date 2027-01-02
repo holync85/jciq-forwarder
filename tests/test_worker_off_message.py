@@ -11,7 +11,7 @@ class WorkerOffMessageTest(unittest.TestCase):
 
     def test_signoff_after_reason_hides_wait_and_free_until_shift_changes(self):
         self.post('263', 1, mirror.OFFER, at(19, 32))
-        self.assertIn('263', self.lists(at(21, 50))[1])
+        self.assertIn('263', self.lists(at(19, 40))[1])
         signoff = 'Brother just now I have other plans I off ka🙏🏻🙏🏻'
         self.post('263', 2, signoff, at(21, 51, 58), sender=mirror.WORKER)
         self.post('263', 2, signoff, at(21, 51, 58), sender=mirror.WORKER)

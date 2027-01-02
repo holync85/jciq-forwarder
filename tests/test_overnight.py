@@ -50,7 +50,7 @@ class TestOvernight(unittest.TestCase):
         self.addCleanup(self.db.close)
         self.db.set_roster_feed(FEED, 8, False)
         self.db.add_source(FORUM, topic=3)
-        self.send = Mock()
+        self.send = Mock(spec=booking.Telegram)
         self.bot = booking.BookingBot(self.db, self.send, 81, 'TestBot', clock=lambda: NOW)
 
     def post(self, text=ROSTER, mid=1, rev=None, chat=FEED):
@@ -72,23 +72,27 @@ class TestOvernight(unittest.TestCase):
                                              ('T10',at23), ('T12',at23)], 30):
             self.add_booking(code, start, 480, mid)
         self.bot.handle(self.post('/ovn@TestBot', chat=-300))
-        self.send.send.assert_called_once_with(-300, 'Ovn list\n🇲🇾 M01\n🇹🇭 T02/T05/T06/T07/T09/T13', reply_to=1)
+        self.send.send.assert_called_once_with(-300, booking._stamp_board('Ovn list\n🇲🇾 M01\n🇹🇭 T02/T05/T06/T07/T09/T13', NOW), reply_to=1)
         self.assertFalse(self.db.has_source(-300))
         self.assertIsNone(self.db.get_route('M01'))
 
     def test_list_groups_ready_workers_then_shows_delayed_workers_individually(self):
         self.bot.observe_morning(self.post())
         for mid, name in enumerate(('T03', 'T04', 'T08', 'T10', 'T12'), 130):
-            self.add_booking(name, NOW.replace(hour=23), 480, mid)
+            start = NOW.replace(hour=23)
+            self.add_booking(name, start, 480, mid)
+            row = self.db.lookup(FORUM, mid)
+            self.db._db.execute("INSERT INTO booking_attendance VALUES(?,?,?,?)",
+                                (row.id, -30, mid + 1000, int(start.timestamp())))
         # Ordinary booking in the shared ledger moves the worker's first overnight start to 01:00.
         self.add_booking('T09', NOW, 420, 140)
         self.bot.handle(self.post('/ovn', chat=-300))
         expected = 'Ovn list\n🇲🇾 M01\n🇹🇭 T02/T05/T06/T07/T13\n🇹🇭 T09👉1am'
-        self.send.send.assert_called_once_with(-300, expected, reply_to=1)
+        self.send.send.assert_called_once_with(-300, booking._stamp_board(expected, NOW), reply_to=1)
         # Crossing a boundary changes the grouping using the same business day's roster.
         self.bot.now = lambda: NOW + timedelta(hours=7, seconds=42)
         self.bot.handle(self.post('/ovn', chat=-300))
-        self.assertEqual(self.send.send.call_args.args[1], 'Ovn list\n🇲🇾 M01\n🇹🇭 T02/T05/T06/T07/T09/T13')
+        self.assertEqual(booking._BOARD_FOOTER.sub('', self.send.send.call_args.args[1]), 'Ovn list\n🇲🇾 M01\n🇹🇭 T02/T05/T06/T07/T09/T13')
 
     def test_delayed_starts_include_late_shift_and_exact_eight_hour_gap(self):
         roster = ROSTER.replace('M01🇲🇾 - 1PM', 'M01🇲🇾 - 12AM').replace('T02🇹🇭 - 2PM', 'T02🇹🇭 - 12AM')
@@ -101,7 +105,7 @@ class TestOvernight(unittest.TestCase):
         self.add_booking('T10', NOW, 360, 55)
         self.add_booking('T12', NOW, 540, 56)  # checkout at 03:00 is too late to open an order
         self.bot.handle(self.post('/OvN', chat=-300))
-        lines = self.send.send.call_args.args[1].splitlines()
+        lines = booking._BOARD_FOOTER.sub('', self.send.send.call_args.args[1]).splitlines()
         self.assertEqual(lines[-5:], ['🇲🇾 M01👉12am', '🇹🇭 T02👉12am', '🇹🇭 T10👉12am',
                                       '🇹🇭 T05👉1am', '🇹🇭 T09👉1:30am'])
         self.assertNotIn('T06', '\n'.join(lines))
@@ -113,7 +117,7 @@ class TestOvernight(unittest.TestCase):
         self.bot.observe_morning(self.post())
         self.bot.now = lambda: NOW.replace(hour=8)
         self.bot.handle(self.post('/ovn', chat=-300))
-        lines = self.send.send.call_args.args[1].splitlines()
+        lines = booking._BOARD_FOOTER.sub('', self.send.send.call_args.args[1]).splitlines()
         self.assertTrue(all('👉' in line for line in lines[1:]))
         self.assertIn('🇹🇭 T03👉11am', lines)
         self.assertIn('🇲🇾 M01👉1pm', lines)
@@ -130,8 +134,8 @@ class TestOvernight(unittest.TestCase):
             self.bot.show_overnight(self.post('/ovn', chat=-300))
         pages = [call.args[1] for call in self.send.send.call_args_list]
         self.assertGreater(len(pages), 1)
-        self.assertTrue(all(p.startswith('Ovn list\n') and len(p.encode('utf-16-le')) <= 7000 for p in pages))
-        lines = [line for page in pages for line in page.splitlines()[1:]]
+        self.assertTrue(all(p.startswith('Ovn list\n') and len(p.encode('utf-16-le')) <= 2 * 4096 for p in pages))
+        lines = [line for page in pages for line in booking._BOARD_FOOTER.sub('', page).splitlines()[1:]]
         self.assertEqual(lines, ['🇲🇾 M01'] + [f'🇹🇭 {code}👉6:30pm' for code in codes])
 
     def test_boundaries_late_starts_and_occupied_states(self):
@@ -215,7 +219,7 @@ class TestOvernight(unittest.TestCase):
                      .replace('M01 🇲🇾 - 🍺', 'M01 🇲🇾 - 🍺\n10 🇳🇿🇮🇪 - 🍺\n2 🇳🇿 🇮🇪 - 🍺\nAC 🇬🇧 - 🟠')
         self.bot.observe_morning(self.post(text))
         self.bot.handle(self.post('/ovn', chat=-500))
-        output=self.send.send.call_args.args[1].splitlines()
+        output=booking._BOARD_FOOTER.sub('', self.send.send.call_args.args[1]).splitlines()
         self.assertEqual(output[:4], ['Ovn list', '🇲🇾 M01','🇬🇧 AC','🇳🇿🇮🇪 2/10'])
         self.assertIn('T02',output[4])
         for code in ('T03','T04','T07','T11'):
@@ -262,6 +266,7 @@ class TestOvernight(unittest.TestCase):
             db = booking.install(host, owner_id=81)
             self.addCleanup(db.close)
             client = telegram.return_value
+            client.send.return_value = 12
             self.assertTrue(host.dispatch('/ovn@TestBot', topic=51))
             self.assertEqual(client.send.call_args.kwargs, {'reply_to':1, 'message_thread_id':51})
             self.assertIn('尚未录入', client.send.call_args.args[1])

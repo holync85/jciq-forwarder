@@ -24,7 +24,7 @@ class TestTimes(unittest.TestCase):
 
     def result(self, command):
         self.assertTrue(self.private(fixture.VIEWER, command))
-        return self.wire.call_args.args[1]['text']
+        return booking._BOARD_FOOTER.sub('', self.wire.call_args.args[1]['text'])
 
     def test_same_service_day_after_midnight_shared_bookings_and_exact_boundaries(self):
         self.post_roster()
@@ -33,7 +33,9 @@ class TestTimes(unittest.TestCase):
         self.db.reserve(fixture.DESK, 2, 'A2', evening - timedelta(minutes=30), 30, '8')
         self.db.reserve(fixture.DESK, 3, 'B1', evening + timedelta(minutes=60), 30, '8')
         self.db.reserve(fixture.DESK, 4, 'A2', self.close.replace(hour=0), 60, '8')
-        changes = self.db._db.total_changes
+        for bid, in self.db._db.execute('SELECT id FROM bookings'):
+            fixture.TestOvernightBook.confirm_checkin(self, bid)
+        bookings = self.db.upcoming('A2', self.open)
         later = '\n🇲🇾🇹🇭 C1👉10pm\n🇲🇾 A1👉10:30pm'
         expected = 'Times 9.30pm\n🇹🇭 A2/B1\n国旗未注明 Z1' + later
         for command in ['/Times 9.30pm', '/times@TestBot 9:30PM', '/TIMES 21:30', '/times 9:30 pm']:
@@ -46,11 +48,11 @@ class TestTimes(unittest.TestCase):
         self.assertIn('🇹🇭 A2/B1', self.result('/times 12pm'))
         self.assertIn('🇲🇾🇹🇭 C1👉10pm', self.result('/times 9pm').splitlines())
         self.assertIn('C1', self.result('/times 11pm'))
-        self.assertEqual(self.db._db.total_changes, changes)
+        self.assertEqual(self.db.upcoming('A2', self.open), bookings)
 
     def test_business_hours_duration_and_missing_roster(self):
         for value in ['03:00', '10:59', '4am']:
-            self.assertIn('11:00 至次日凌晨 03:00 前', self.result('/times '+value))
+            self.assertIn('11:00 至凌晨 03:00 前', self.result('/times '+value))
         for value in ['', 'abc', '25:00', '9:99pm', '13pm', '9', '21:30 who']:
             self.assertIn('/times 9.30pm', self.result('/times '+value))
         self.assertIn('还没录入', self.result('/times 11am'))

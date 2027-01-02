@@ -8,6 +8,11 @@ class MirrorReturnCheckinTest(unittest.TestCase):
     setUp = mirror.MirrorWaitTest.setUp
     post = mirror.MirrorWaitTest.post
 
+    def held_checkins(self):
+        return self.db._db.execute("""SELECT message_id,reason FROM work_order_reviews
+            WHERE group_code='283' AND automatic_outcome='checkin_hold' AND closed=1
+            ORDER BY message_id""").fetchall()
+
     def original(self):
         return self.post('283', 10, mirror.OFFER, at(19, 32))
 
@@ -26,7 +31,7 @@ class MirrorReturnCheckinTest(unittest.TestCase):
         self.assertEqual(self.db.upcoming('283', at(19)), [])
         self.checkin(15, reply_to_message=payment)
         self.assertEqual(self.db.upcoming('283', at(19)), [])
-        reviews = self.db.open_order_reviews(mirror.fixture.DAY)
+        reviews = self.held_checkins()
         self.assertEqual([(r['message_id'],r['reason']) for r in reviews], [(15, 'checkin')])
         for _ in range(2):
             self.checkin(16, reply_to_message=original)
@@ -47,7 +52,7 @@ class MirrorReturnCheckinTest(unittest.TestCase):
         self.decline()  # Redelivery must not revert explicit cancellation.
         self.checkin(13, reply_to_message=original)
         self.assertEqual(self.db.upcoming('283', at(19)), [])
-        self.assertEqual([r['message_id'] for r in self.db.open_order_reviews(mirror.fixture.DAY)], [13])
+        self.assertEqual([r['message_id'] for r in self.held_checkins()], [13])
 
     def test_unquoted_later_checkin_yields_to_known_regular_booking(self):
         self.original()

@@ -21,6 +21,7 @@ class Host:
     def __init__(self):
         self.handlers = []
         self.edits = []
+        self.last_mid = {}
 
     def get_me(self):
         return SimpleNamespace(username="TestBot")
@@ -31,8 +32,11 @@ class Host:
     def edited_message_handler(self, **filters):
         return lambda fn: self.edits.append((filters["func"], fn))
 
-    def dispatch(self, text, chat=-10, topic=None, owner=False, edited=False, mid=1,
+    def dispatch(self, text, chat=-10, topic=None, owner=False, edited=False, mid=None,
                  forum=True, chat_type="supergroup", **kwargs):
+        if mid is None:
+            mid = self.last_mid.get(chat, 0) + 1
+        self.last_mid[chat] = max(mid, self.last_mid.get(chat, 0))
         body = dict(text=text, date=int(datetime.now(booking.MYT).timestamp()), message_id=mid,
                     chat={"id":chat, "type":chat_type, "is_forum":forum}, **kwargs)
         body.setdefault("from", {"id": 81 if owner else 9})

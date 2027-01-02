@@ -41,7 +41,7 @@ class OvernightLayoutTest(unittest.TestCase):
 
         self.post(INCALL, source.GROUP, 10)
         self.post(INCALL, source.GROUP, 10)
-        self.assert_source('Maple Desk', slot='10pm–次日 10am', amount='530')
+        self.assert_source('Maple Desk', slot='10pm-10am', amount='530')
         self.assertEqual(self.db.overnight_codes(work.NOW), [('T72', '🇹🇭')])
         self.assertEqual(self.db.available_codes(work.NOW.replace(hour=20, minute=45), 60), ['T71', 'T72'])
         self.assertEqual(self.db.available_codes(work.NOW.replace(hour=20, minute=46), 60), ['T72'])
@@ -71,7 +71,7 @@ class OvernightLayoutTest(unittest.TestCase):
         self.post('T71 8pm 140', source.GROUP, 11)
         ordinary = self.update('T71 8pm 140', source.GROUP, 11).message.json
         self.post('cc', source.GROUP, 12, reply_to_message=ordinary)
-        self.assert_source('未注明', slot='10pm–次日 10am', amount='530')
+        self.assert_source('未注明', slot='10pm-10am', amount='530')
         original = self.update(INCALL, source.GROUP, 10).message.json
         self.post('cc', source.GROUP, 13, reply_to_message=original)
         self.post(INCALL, source.GROUP, 10)

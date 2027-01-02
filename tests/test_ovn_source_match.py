@@ -18,10 +18,15 @@ COMPACT = 'T71 11pm 8h ic ovn 510'
 OUTCALL = 'T71 12h oc 10pm到\n300+20=320\nSample Hall'
 
 
+from test_pair_overnight import prepared_board
+
+
 class UpdateHost(Host):
     def process_new_updates(self, updates):
+        self.snapshots = {}
         for update in reversed(updates):
             msg = update.message or update.edited_message
+            self.snapshots[msg.json["message_id"]] = prepared_board(msg)
             for predicate, handler in self.handlers if update.message else self.edits:
                 if predicate(msg) and not isinstance(handler(msg), ContinueHandling):
                     break
@@ -64,7 +69,7 @@ class SourceMatchTest(unittest.TestCase):
         self.post('/ovnbook', 81, 100+self.serial)
         return self.wire.call_args.args[1]
 
-    def assert_source(self, source, *, slot='11pm–次日 7am', codes='🇹🇭 T71', amount='510'):
+    def assert_source(self, source, *, slot='11pm-7am', codes='🇹🇭 T71', amount='510'):
         payload = self.book()
         self.assertIn(f"{codes.replace('+',' + ')} · {source}\n{slot}", payload['text'])
         copied = ''.join(b['copy_text']['text'] for row in payload['reply_markup']['inline_keyboard'] for b in row)
@@ -86,9 +91,9 @@ class SourceMatchTest(unittest.TestCase):
         self.post('改到 12am', GROUP, 7, reply_to_message={'chat': {'id': GROUP}, 'message_id': 6})
         self.post(OUTCALL.replace('300+20', '280+40'), SP_B, 89, topic=12)
         self.post(OUTCALL.replace('Sample Hall', 'Second Hall'), SP_B, 90, topic=12)
-        self.assert_source('未注明', slot='次日 12am–12pm', amount='300+20=320')
+        self.assert_source('未注明', slot='12am-12pm', amount='300+20=320')
         self.post(OUTCALL, SP_A, 91, topic=11)
-        self.assert_source('North Desk', slot='次日 12am–12pm', amount='300+20=320')
+        self.assert_source('North Desk', slot='12am-12pm', amount='300+20=320')
         self.post('cc', GROUP, 8, reply_to_message={'chat': {'id': GROUP}, 'message_id': 6})
         self.post(OUTCALL, SP_A, 92, topic=11)
         self.assertEqual(self.db.overnight_orders(DAY), [])
@@ -182,16 +187,17 @@ class SourceMatchTest(unittest.TestCase):
         reports = {p['reply_parameters']['message_id']: p['text']
                    for call in self.wire.call_args_list for p in [call.args[1]]
                    if p['chat_id'] == 81}
-        self.assertIn('🇹🇭 T71 · 未注明', reports[11])
+        self.assertNotIn(11, reports)
+        self.assertIn('🇹🇭 T71 · 未注明', self.host.snapshots[11])
         self.assertIn('🇹🇭 T71 · North Desk', reports[12])
 
     def test_pending_grouped_order_matches_complete_member_set(self):
         text = 'Book T71 T72 ovn 12hrs 11pm'
         self.post(text, GROUP, 6)
         self.post('T71 ovn 12hrs 11pm 510', SP_B, 26, topic=12)
-        self.assert_source('未注明', codes='🇹🇭 T71+🇹🇭 T72', slot='11pm–次日 11am', amount='金额待补')
+        self.assert_source('未注明', codes='🇹🇭 T71+🇹🇭 T72', slot='11pm-11am', amount='金额待补')
         self.post(text, SP_A, 25, topic=11)
-        self.assert_source('North Desk', codes='🇹🇭 T71+🇹🇭 T72', slot='11pm–次日 11am', amount='金额待补')
+        self.assert_source('North Desk', codes='🇹🇭 T71+🇹🇭 T72', slot='11pm-11am', amount='金额待补')
 
     def test_concurrent_observers_from_independent_connections_remain_ambiguous(self):
         self.post(COMPACT, GROUP, 6)

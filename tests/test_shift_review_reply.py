@@ -24,7 +24,7 @@ class ShiftReviewReplyTest(unittest.TestCase):
         self.assertEqual(self.remaining(), [11])
         self.post('263', 14, 'off', at(18, 2), sender=mirror.WORKER, reply_to_message=second)
         self.assertEqual(self.remaining(), [])
-        self.assertIsNone(self.db.claim_review_alert(at(18, 3)))
+        self.assertEqual(self.db.reconcile_intake(at(18, 3)), [])
 
     def test_next_day_and_other_group_do_not_resolve_original_case(self):
         original = self.pending(10)

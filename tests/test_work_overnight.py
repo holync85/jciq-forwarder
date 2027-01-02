@@ -181,11 +181,12 @@ class TestWorkOvernight(unittest.TestCase):
         self.assertEqual(self.count(), 1)
         self.assertEqual(self.report(), [])
 
-    def test_edit_of_confirmed_order_requests_review_without_mutating_amount(self):
+    def test_edit_of_confirmed_order_updates_amount_on_the_same_booking(self):
         self.original()
         self.original(text=CONFIRMATION.replace('400','800'), edited=True)
-        self.assertIn('编辑消息不会改动预约', self.wire.call_args.args[1]['text'])
-        self.assertEqual(self.report()[0].total, 420)
+        self.assertIn('Booking updated:', self.wire.call_args.args[1]['text'])
+        self.assertEqual(self.report()[0].total, 820)
+        self.assertEqual(self.count(), 1)
 
     def test_work_ordinary_default_and_explicit_duration_are_not_overnight_orders(self):
         self.db.set_default(90, 'T71')

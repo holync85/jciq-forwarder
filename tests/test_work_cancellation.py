@@ -56,8 +56,11 @@ class TestWorkCancellation(unittest.TestCase):
             self.cancel(2, 20, **args)
         for text in ['cc #2', '请取消', '取消。', '/cc']:
             self.cancel(2, 20, text)
-        self.original('cc', mid=25)
         self.wire.assert_not_called()
+        self.original('cc', mid=25)
+        self.assertEqual(self.wire.call_count, 1)
+        self.assertEqual(self.wire.call_args.args[1]['chat_id'], 81)
+        self.assertEqual(self.db.get(bid).state, 'sent')
         self.cancel(2, 30, original_chat=-90)
         self.assertIn('No time slot was released', self.wire.call_args.args[1]['text'])
         self.cancel(3, 31)

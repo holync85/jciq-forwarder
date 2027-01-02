@@ -23,6 +23,10 @@ class UnbookedReviewTest(unittest.TestCase):
         telegram.datetime.now.return_value = self.posted
         booking.datetime.now.return_value = self.posted
 
+    def monitor_room(self):
+        self.db.set_duty(fixture.DAY, ['950'])
+        return booking._LiveAvailabilityBoards(self.db, booking.Telegram('offline'), fixture.OWNER, 'testbot')
+
     def reviews(self, uid=fixture.OWNER):
         self.assertTrue(self.private(uid, '/review'))
         response = self.wire.call_args.args[1]
@@ -30,14 +34,17 @@ class UnbookedReviewTest(unittest.TestCase):
         return response['text']
 
     def test_unrecognized_footer_yields_one_private_case_for_the_native_original(self):
+        boards = self.monitor_room()
         for _ in range(2):
             self.host.dispatch(UNPARSED, chat=ROOM, mid=71)
         self.assertEqual(self.db.upcoming('950', self.posted), [])
+        boards.refresh(at(17, 29))
+        boards.refresh(at(17, 30))
         self.assertEqual(len(self.wire.call_args_list), 1)
         method, alert = self.wire.call_args.args
         self.assertEqual(method, 'sendMessage')
-        self.assertEqual(alert['chat_id'], ROOM)
-        self.assertEqual(alert['reply_parameters']['message_id'], 71)
+        self.assertEqual(alert['chat_id'], fixture.OWNER)
+        self.assertIn(LINK + '71', alert['text'])
         self.assertTrue(alert['text'].strip())
         self.assertFalse(self.host.dispatch('/review', chat=ROOM, owner=True))
         self.assertFalse(self.private(9999, '/review'))
@@ -59,23 +66,26 @@ class UnbookedReviewTest(unittest.TestCase):
         self.assertNotIn(LINK + '76', self.reviews())
         self.assertEqual(self.db.upcoming('280', self.posted), [])
 
-    def test_rate_limited_alert_retries_the_original_on_a_later_update(self):
+    def test_rate_limited_alert_retries_the_original_after_the_retry_deadline(self):
+        boards = self.monitor_room()
         self.wire.side_effect = [booking.SendRejected('rate limit', 429, 90),
                                  {'message_id': 102}]
         self.host.dispatch(UNPARSED, chat=ROOM, mid=77)
+        boards.refresh(at(17,29))
         self.assertEqual(self.wire.call_count, 1)
         self.host.dispatch(UNPARSED, chat=ROOM, mid=77)
+        boards.refresh(at(17,29))
         self.assertEqual(self.wire.call_count, 1)
         later = at(17, 34)
         booking.datetime.now.return_value = later
         telegram.datetime.now.return_value = later
-        self.host.dispatch('ok', chat=fixture.DESK, mid=78)
-        self.host.dispatch('ok', chat=fixture.DESK, mid=79)
+        boards.refresh(later)
+        boards.refresh(later)
         self.assertEqual(self.wire.call_count, 2)
         first, retry = (call.args[1] for call in self.wire.call_args_list)
         self.assertEqual(retry, first)
-        self.assertEqual(retry['chat_id'], ROOM)
-        self.assertEqual(retry['reply_parameters']['message_id'], 77)
+        self.assertEqual(retry['chat_id'], fixture.OWNER)
+        self.assertIn(LINK + '77', retry['text'])
 
     def test_recognized_footer_and_a_matched_duplicate_need_no_review(self):
         for mid in (72, 73, 73):

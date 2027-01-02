@@ -134,15 +134,19 @@ class PairTest(unittest.TestCase):
             booking.datetime.now.return_value = self.at23.replace(hour=hour, minute=minute)
             for cmd in ('/times ' + clock + duration, '/now' + duration):
                 with self.subTest(cmd=cmd, clock=clock):
-                    self.original(cmd, chat=work.SOURCE, mid=2)
-                    self.assertEqual(self.wire.call_args.args[1]['text'].splitlines()[1:], [expected])
+                    self.original(cmd, chat=work.SOURCE, mid=None)
+                    body = booking._BOARD_FOOTER.sub('', self.wire.call_args.args[1]['text'])
+                    available_rows, _, booked = body.partition('\n\nOVN Booking\n')
+                    self.assertEqual(available_rows.splitlines()[1:], [expected])
+                    self.assertEqual(booked.splitlines(), ['T71👉11pm', 'T72👉11pm'] if cmd.startswith('/now') else [])
 
     def test_ordinary_booking_allows_a_query_ending_at_its_start(self):
         self.original('T71 11pm 30', mid=1)
         for clock, expected in (('9pm', ['🇹🇭 T71/T72']), ('9.01pm', ['🇹🇭 T72', '🇹🇭 T71👉12am'])):
             with self.subTest(clock=clock):
-                self.original('/times ' + clock + ' 2h', chat=work.SOURCE, mid=2)
-                self.assertEqual(self.wire.call_args.args[1]['text'].splitlines()[1:], expected)
+                self.original('/times ' + clock + ' 2h', chat=work.SOURCE, mid=None)
+                body = booking._BOARD_FOOTER.sub('', self.wire.call_args.args[1]['text'])
+                self.assertEqual(body.splitlines()[1:], expected)
 
     def test_bad_arithmetic_forwards_and_unbound_routes_never_acquire_one_seat(self):
         self.original(BRIEF,mid=1,forward_origin={'type':'user'})
@@ -157,10 +161,18 @@ class PairTest(unittest.TestCase):
         self.assertEqual(self.db._db.execute('SELECT COUNT(*) FROM bookings').fetchone()[0],0)
 
 
+def prepared_board(message):
+    board = message._prepared_booking.board
+    page = board[2][0] if board else None
+    return page[0] if isinstance(page, tuple) else page
+
+
 class ReverseDeliveryHost(Host):
     def process_new_updates(self, updates):
+        self.snapshots = {}
         for update in reversed(updates):
             msg = update.message
+            self.snapshots[msg.json["message_id"]] = prepared_board(msg)
             for predicate, handler in self.handlers:
                 if predicate(msg) and not isinstance(handler(msg), ContinueHandling):
                     break
@@ -189,11 +201,13 @@ class OrderedTest(unittest.TestCase):
         host.process_new_updates(updates)
         by_mid = {p['reply_parameters']['message_id']:p['text'] for call in self.wire.call_args_list
                   for p in [call.args[1]] if 'reply_parameters' in p}
-        self.assertEqual(by_mid[1], 'Ovn list\n🇹🇭 T71/T72')
-        self.assertEqual(by_mid[3], 'Ovn list\n暂无')
-        self.assertIn('amount is still needed',by_mid[4])
+        self.assertNotIn(1, by_mid)
+        self.assertEqual(host.snapshots[1], 'Ovn list\n🇹🇭 T71/T72')
+        self.assertEqual(booking._BOARD_FOOTER.sub('', by_mid[3]), 'Ovn list\n暂无\n\nOVN Booking\nT71👉11pm\nT72👉11pm')
+        self.assertNotIn(4, by_mid)
+        self.assertIn('金额待补', host.snapshots[4])
         self.assertIn('RM278',by_mid[6])
-        self.assertEqual(by_mid[8], 'Times 9pm\n🇹🇭 T72')
+        self.assertEqual(booking._BOARD_FOOTER.sub('', by_mid[8]), 'Times 9pm\n🇹🇭 T72')
         self.assertNotIn(7, by_mid)
         self.assertTrue(all('reply_parameters' in call.args[1] for call in self.wire.call_args_list))
         row = shared.lookup(work.SOURCE, 7)

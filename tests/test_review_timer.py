@@ -2,7 +2,6 @@ import sqlite3
 import threading
 import unittest
 from datetime import timedelta
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import sp_booking_plugin as booking
@@ -20,7 +19,9 @@ class ReviewTimerTest(unittest.TestCase):
         fixture.TestOvernightBook.setUp(self)
         self.room = -1009000263
         self.db.set_route('263', self.room)
-        self.db.flag_unbooked_review(self.room, 71, int(fixture.CLOCK.timestamp()), '263', 'checkin')
+        self.db.set_duty(fixture.DAY, ['263'])
+        self.host.dispatch('263 1am 250\n蓝色袋子放前台', chat=self.room, mid=71)
+        booking.datetime.now.return_value = fixture.CLOCK + timedelta(seconds=6)
         self.db.close()
         self.host = PollingHost()
         self.db = booking.install(self.host, owner_id=fixture.OWNER)
@@ -29,20 +30,16 @@ class ReviewTimerTest(unittest.TestCase):
     def test_persisted_case_retries_in_a_quiet_room_without_processing_another_chat(self):
         self.wire.assert_not_called()
         sent = threading.Event()
-        stopped = threading.Event()
-        delays = []
         calls = []
+        # Advance time only when the real board worker waits between scans.
+        wake = self.db.availability_changed
+        original_wait = wake.wait
 
-        class ClockTicks:
-            set = stopped.set
-            is_set = stopped.is_set
-
-            def wait(self, delay):
-                delays.append(delay)
-                if len(delays) <= 3:
-                    booking.datetime.now.return_value = fixture.CLOCK + timedelta(seconds=sum(delays))
-                    return stopped.is_set()
-                return stopped.wait()
+        def tick(delay):
+            if not sent.is_set():
+                booking.datetime.now.return_value += timedelta(seconds=delay)
+                return False
+            return original_wait(delay)
 
         def send(method, payload):
             calls.append((method, payload))
@@ -59,16 +56,14 @@ class ReviewTimerTest(unittest.TestCase):
 
         self.host.on_poll = poll
         self.wire.side_effect = send
-        with patch.object(booking, 'threading', SimpleNamespace(Event=ClockTicks, Thread=threading.Thread)):
+        with patch.object(wake, 'wait', side_effect=tick):
             self.assertEqual(self.host.infinity_polling(skip_pending=False), 'done')
-        self.assertTrue(stopped.is_set())
-        self.assertEqual(delays[:3], [30, 30, 30])
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[0], calls[1])
-        self.assertEqual(calls[0][1]['chat_id'], self.room)
-        self.assertEqual(calls[0][1]['reply_parameters']['message_id'], 71)
-        self.assertIsNone(self.db.claim_review_alert(booking.datetime.now()))
-        self.assertIsNone(self.db._stop_review_worker)
+        self.assertEqual(calls[0][1]['chat_id'], fixture.OWNER)
+        self.assertIn('https://t.me/c/9000263/71', calls[0][1]['text'])
+        self.assertEqual(self.db.reconcile_intake(booking.datetime.now()), [])
+        self.assertIsNone(self.db._stop_board_worker)
 
     def test_shutdown_joins_inflight_send_before_closing_ledger(self):
         sent = threading.Event()
@@ -91,7 +86,7 @@ class ReviewTimerTest(unittest.TestCase):
             self.host.infinity_polling()
         with self.assertRaises(sqlite3.ProgrammingError):
             self.db.work_codes(self.room)
-        self.assertIsNone(self.db._stop_review_worker)
+        self.assertIsNone(self.db._stop_board_worker)
 
 
 if __name__ == '__main__':

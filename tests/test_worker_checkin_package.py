@@ -42,7 +42,7 @@ class WorkerPackageCheckinTest(unittest.TestCase):
 
     def now(self, when):
         self.post('/now', 100, when, room=fixture.DESK, sender={'id': fixture.OWNER})
-        return self.wire.call_args.args[1]['text']
+        return booking._BOARD_FOOTER.sub('', self.wire.call_args.args[1]['text'])
 
     def test_package_waits_for_checkin_and_checkout_trims_only_the_same_visit(self):
         self.post('222 299 收250', 30, at(18, 20), sender=COORDINATOR)
@@ -103,10 +103,11 @@ class WorkerPackageCheckinTest(unittest.TestCase):
         self.assertEqual((confirmed.id, confirmed.start, confirmed.end),
                          (row.id, at(18, 24), at(19, 24)))
 
-    def test_unlinked_tagged_checkin_is_reviewed_in_its_own_room(self):
+    def test_unlinked_tagged_checkin_holds_time_in_its_own_room(self):
         for _ in range(2):
             self.post('In2/350 #b', 15, at(18, 24))
-        case, = self.db.open_order_reviews(fixture.DAY)
+        case, = self.db._db.execute("SELECT * FROM work_order_reviews WHERE group_code=? AND automatic_outcome='checkin_hold' AND closed=1", ('222',)).fetchall()
+        self.assertEqual(case['hold_ends'], int(at(19, 24).timestamp()))
         self.assertEqual((case['chat'], case['message_id'], case['group_code'], case['reason']),
                          (ROOM, 15, '222', 'checkin'))
         self.assertEqual(self.db.upcoming('299', at(11)), [])

@@ -58,12 +58,12 @@ class WorkRetimeTest(unittest.TestCase):
         self.assertEqual(self.db.available_codes(self.midnight, 60), [])
         self.original('/ovnbook', mid=22, chat=81, chat_type='private', owner=True)
         payload = self.wire.call_args.args[1]
-        self.assertIn('🇹🇭 T71 · Night Desk\n次日 12am–12pm', payload['text'])
+        self.assertIn('🇹🇭 T71 · Night Desk\n12am-12pm', payload['text'])
         self.assertIn('1 单 · 1 个编号 · RM120', payload['text'])
         copied = ''.join(btn['copy_text']['text'] for buttons in payload['reply_markup']['inline_keyboard']
                          for btn in buttons)
         rows = list(csv.reader(io.StringIO(copied), strict=True))
-        self.assertEqual(rows[1], ['次日 12am–12pm', 'Night Desk', '🇹🇭 T71',
+        self.assertEqual(rows[1], ['12am-12pm', 'Night Desk', '🇹🇭 T71',
                                    stored.service, '100+20=120'])
         self.assertEqual(rows[-1], ['合计', '1 单', '1 个编号', '', '120'])
 
@@ -120,8 +120,9 @@ class WorkRetimeTest(unittest.TestCase):
         reports = {payload['reply_parameters']['message_id']: payload['text']
                    for call in self.wire.call_args_list for payload in [call.args[1]]
                    if payload['chat_id'] == 81}
-        self.assertIn('10pm–次日 10am', reports[20])
-        self.assertIn('次日 12am–12pm', reports[22])
+        self.assertNotIn(20, reports)
+        self.assertIn('10pm-10am', host.snapshots[20])
+        self.assertIn('12am-12pm', reports[22])
 
     def test_grouped_order_cannot_be_partly_retimed_if_one_member_is_busy(self):
         other_room = -29

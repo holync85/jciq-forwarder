@@ -2909,11 +2909,11 @@ class Ledger:
             if not rows:
                 if ref and db.execute("SELECT 1 FROM overlap_notices WHERE chat=? AND topic=? AND prompt=?",
                                       (chat,topic,ref)).fetchone():
-                    return "这条撞期提醒已处理，或预约时段已有变化。"
+                    return "This overlap has already been handled or the booking times have changed."
                 return None
             db.execute("INSERT INTO overlap_answers VALUES(?,?)",(chat,mid))
             if len({r["newer"] for r in rows})>1:
-                return "本群有多张新单撞期，请直接回复对应的撞期提醒，写 new 或 cc。"
+                return "Several new bookings overlap. Reply new or cc directly to the relevant alert."
             row=rows[0]
             if choice=="cc":
                 db.execute(f"UPDATE bookings SET state='cancelled' WHERE id=? AND state IN {OCCUPIED}", (row["newer"],))
@@ -2923,8 +2923,8 @@ class Ledger:
                        (choice,row["newer"],chat,row["starts"],row["ends"]))
             start=datetime.fromtimestamp(row["starts"],MYT)
             slot=_slot_range(start,datetime.fromtimestamp(row["ends"],MYT),duty_day(start))
-            action="已确认" if choice=="new" else "已取消"
-            return f"{row['code']} {slot} 新单{action}。"
+            action="confirmed" if choice=="new" else "cancelled"
+            return f"{row['code']} {slot} new booking {action}."
 
     def close(self):
         with self._lock:
@@ -4950,6 +4950,16 @@ class Ledger:
                         quoted_mid = reference
                         amount = order.amount
                         minutes = minutes or duration
+            if not matches and not requests and not reference and visit_text.casefold() == "in":
+                # A second plain IN during a checked-in outcall acknowledges that visit.
+                # Keep its original duration and cancellation anchor.
+                active = db.execute("""SELECT o.booking_id FROM work_outcalls o JOIN bookings b ON b.id=o.booking_id
+                    WHERE o.chat=? AND o.topic=? AND o.code=? AND o.cancelled=0 AND b.state='sent'
+                    AND b.starts<=? AND b.ends>? LIMIT 2""", (chat,topic,code,stamp,stamp)).fetchall()
+                if len(active) == 1:
+                    db.execute("INSERT OR IGNORE INTO work_ovn_receipts(chat,message_id,booking_id) VALUES(?,?,?)",
+                               (chat,mid,active[0][0]))
+                    return True
             if len(matches) > 1 or not (matches or requests or quoted_mid):
                 return False
             if minutes and db.execute("""SELECT 1 FROM outcall_travel WHERE code=? AND starts<? AND ends>?
@@ -6040,7 +6050,7 @@ class Ledger:
                 f"""WITH roster AS (
                         SELECT m.code, o.flags, o.eligible, max(min(o.opens+?,coalesce(a.opens,o.opens+?)),?) AS first,
                                min(o.closes+?,?) AS closing, s.ended_at
-                        FROM duty_members m JOIN routes USING (code) LEFT JOIN duty_overnight o USING (day,code)
+                        FROM duty_members m LEFT JOIN duty_overnight o USING (day,code)
                         LEFT JOIN effective_shift_ends s ON s.day=? AND s.code=m.code
                         LEFT JOIN room_shift_starts a ON a.day=? AND a.code=m.code
                         WHERE m.day=? AND (s.ended_at IS NULL OR s.ended_at>=?)
@@ -7572,7 +7582,7 @@ class BookingBot:
         if minutes != 60:
             heading += f" · {minutes // 60}h" if minutes % 60 == 0 else f" · {minutes}min"
         same_minute = start == queried.replace(second=0, microsecond=0)
-        self.show_available(message, start, minutes, heading, default_duration=not duration,
+        self.show_available(message, start, minutes, heading, default_duration=False,
                             mirror_at=queried if same_minute else start)
 
     def show_available(self, message, start, minutes, heading, *, default_duration=False, mirror_at=None):
@@ -9200,9 +9210,9 @@ class _LiveAvailabilityBoards:
                 begin=datetime.fromtimestamp(start,MYT)
                 return _slot_range(begin,datetime.fromtimestamp(end,MYT),duty_day(begin))
             minutes=(row["seconds"]+59)//60
-            question=(f"⚠️ {row['code']} 撞期 {minutes} 分钟\n原单 {slot(row['old_start'],row['old_end'])}"
-                      f"\n新单 #{row['newer']}  {slot(row['starts'],row['ends'])}"
-                      "\n确定接新单写 new，取消新单写 cc。")
+            question=(f"⚠️ {row['code']} overlaps by {minutes} minutes\nOriginal booking {slot(row['old_start'],row['old_end'])}"
+                      f"\nNew booking #{row['newer']}  {slot(row['starts'],row['ends'])}"
+                      "\nReply new to confirm the new booking or cc to cancel it.")
             try:
                 prompt=self.client.send(row["chat"],question,reply_to=row["original"] or None,
                                         message_thread_id=row["topic"] or None)

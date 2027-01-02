@@ -3,6 +3,7 @@ from datetime import datetime, time, timedelta
 
 import sp_booking_plugin as booking
 import test_ovnbook as fixture
+import test_source_topics as telegram
 
 
 class TestNowLater(unittest.TestCase):
@@ -23,12 +24,14 @@ class TestNowLater(unittest.TestCase):
     def book(self, code, start, minutes, message, overnight=False):
         result = self.db.reserve(fixture.DESK, message, code, start, minutes, '1', overnight=overnight)
         self.assertEqual(result.status, 'new')
+        fixture.TestOvernightBook.confirm_checkin(self, result.booking.id)
         return result.booking.id
 
     def ask(self, command, now):
         booking.datetime.now.return_value = now
+        telegram.datetime.now.return_value = now
         self.assertTrue(self.private(fixture.VIEWER, command))
-        return self.wire.call_args.args[1]['text']
+        return booking._BOARD_FOOTER.sub('', self.wire.call_args.args[1]['text'])
 
     def test_ready_first_then_earliest_start_across_midnight(self):
         self.roster({'222': ('🇹🇭', True), '908': ('🇹🇭', False),
@@ -39,7 +42,7 @@ class TestNowLater(unittest.TestCase):
         expected = 'Now\n🇲🇾 MM\n🇹🇭 222\n🇲🇾 LX👉12:10am\n🇹🇭 908👉1am'
         self.assertEqual(self.ask('/Now@TestBot', now), expected)
         self.assertTrue(self.host.dispatch('/now', chat=-55, topic=77))
-        self.assertEqual(self.wire.call_args.args[1]['text'], expected)
+        self.assertEqual(booking._BOARD_FOOTER.sub('', self.wire.call_args.args[1]['text']), expected)
         self.assertEqual(self.wire.call_args.args[1]['message_thread_id'], 77)
         self.assertEqual(self.ask('/times 11.42pm', now), expected.replace('Now', 'Times 11.42pm', 1))
         self.assertIn('🇹🇭 222/908', self.ask('/now', self.at(25)))
@@ -53,7 +56,7 @@ class TestNowLater(unittest.TestCase):
             self.book(code, self.at(23) if code != 'C1' else self.at(22, 45),
                       480, i * 2 + 2, overnight=(code != 'C1'))
         # A1 has exactly 15 minutes left before OVN. C1 has an adjacent ordinary job.
-        self.assertEqual(self.ask('/now 2h', self.at(20)), 'Now\n🇹🇭 A1👉8:45pm\n🇹🇭 C1👉8:45pm')
+        self.assertEqual(self.ask('/now 2h', self.at(20)), 'Now\n🇹🇭 A1👉8:45pm\n🇹🇭 C1👉8:45pm\n\nOVN Booking\nA1👉11pm\nB1👉11pm')
 
     def test_skip_short_gaps_and_round_up_checkout_seconds(self):
         self.roster({'A1': ('🇹🇭', True)})
@@ -93,7 +96,7 @@ class TestNowLater(unittest.TestCase):
         self.assertEqual(self.ask('/times 12am', self.at(22)), expected)
         self.assertTrue(self.host.dispatch('/times@TestBot 12am', chat=fixture.DESK, topic=7))
         reply = self.wire.call_args.args[1]
-        self.assertEqual((reply['text'], reply['message_thread_id']), (expected, 7))
+        self.assertEqual((booking._BOARD_FOOTER.sub('', reply['text']), reply['message_thread_id']), (expected, 7))
         self.assertEqual(self.ask('/times 1am', now), 'Times 1am\n🇲🇾 MM\n🇹🇭 222/908')
         # An extra short job splits 908's remaining time into gaps shorter than two hours.
         self.book('908', self.at(26), 15, 3)
@@ -109,7 +112,7 @@ class TestNowLater(unittest.TestCase):
         self.assertEqual(self.ask('/Now@TestBot', checked), expected)
         self.assertTrue(self.host.dispatch('/now', chat=fixture.DESK, topic=7))
         reply = self.wire.call_args.args[1]
-        self.assertEqual((reply['text'], reply['message_thread_id']), (expected, 7))
+        self.assertEqual((booking._BOARD_FOOTER.sub('', reply['text']), reply['message_thread_id']), (expected, 7))
         # The delayed start offers only the remaining 20 minutes, and becomes ready at checkout.
         self.assertEqual(self.ask('/now', self.at(26, 40)),
                          'Now\n🇹🇭 222/908/977')

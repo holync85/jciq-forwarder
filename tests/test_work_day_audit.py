@@ -28,7 +28,7 @@ class WorkDayAuditTest(unittest.TestCase):
         booking.datetime.now.return_value = posted
         self.host.dispatch(text, chat=ROOM, mid=mid, **fields)
         return {'text': text, 'message_id': mid, 'date': int(posted.timestamp()),
-                'chat': {'id': ROOM, 'type': 'supergroup'}, 'from': {'id': 9}}
+                'chat': {'id': ROOM, 'type': 'supergroup'}, 'from': fields.get('from', {'id': 9})}
 
     def test_reported_english_and_thai_times(self):
         for text, hour in (
@@ -89,7 +89,7 @@ class WorkDayAuditTest(unittest.TestCase):
         for mid, prompt in enumerate(('What time is the booking?', 'What time will the customer arrive?'), 30):
             original = self.post(prompt, mid, at(10))
             self.post('12pm', mid + 10, at(10, 5), reply_to_message=original)
-        prompt = self.post('What time do you start work?', 50, at(10, 10))
+        prompt = self.post('What time do you start work?', 50, at(10, 10), **{'from': {'id': 81}})
         forwarded_prompt = dict(prompt, forward_origin={'type': 'user'})
         other_room = dict(prompt, chat={'id': -813, 'type': 'supergroup'})
         for mid, original in ((51, forwarded_prompt), (52, other_room)):

@@ -46,7 +46,7 @@ class CompactOvernightTest(unittest.TestCase):
         row, = self.report()
         self.assertEqual((row.service, row.total), ("Incall OVN 8H", 510))
         self.original("T71 11pm 8h ic ovn 590", edited=True, edit_date=int(work.NOW.timestamp())+90)
-        self.assertEqual(self.report()[0].total, 510)
+        self.assertEqual(self.report()[0].total, 590)
 
     def test_wrong_route_ambiguity_and_source_exclusions(self):
         for order in ("T99 11pm 8h ic ovn 510", "T71 11pm 8h ic ovn 510?",

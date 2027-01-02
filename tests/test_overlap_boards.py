@@ -23,7 +23,7 @@ def assert_room_notice(case, now, room, minutes, code):
     notices = [call.args[1] for call in case.wire.call_args_list if call.args[0] == "sendMessage"]
     case.assertTrue(notices)
     case.assertTrue(all(msg["chat_id"] == room for msg in notices))
-    case.assertEqual(sum(f"{code} 撞期 {minutes} 分钟" in msg["text"] for msg in notices), 1)
+    case.assertEqual(sum(f"{code} overlaps by {minutes} minutes" in msg["text"] for msg in notices), 1)
     case.assertTrue(all("new" in msg["text"] and "cc" in msg["text"] for msg in notices))
 
 
@@ -107,7 +107,7 @@ class OverlapBoardsTest(unittest.TestCase):
             with self.subTest(code=code, decision=choice):
                 self.assert_slots(code, now_page, lists[code], "3.25pm")
                 prompt, = [mid for (dest, mid), text in self.pages.items()
-                           if dest == chat and text.startswith(f"⚠️ {code} 撞期 40 分钟")]
+                           if dest == chat and text.startswith(f"⚠️ {code} overlaps by 40 minutes")]
                 before = dict(self.pages)
                 now_states = booking._board_states([[now_page[1], before[now_page]]])
                 self.edited.clear()
@@ -149,7 +149,7 @@ class OverlapBoardsTest(unittest.TestCase):
         before = set(self.pages)
         self.post(chat, "cc")
         self.assertEqual(len(self.db.upcoming(code, self.now)), 3)
-        self.assertTrue(any("多张新单" in self.pages[key] for key in self.pages.keys()-before))
+        self.assertTrue(any("Several new bookings overlap" in self.pages[key] for key in self.pages.keys()-before))
         prompt = next(mid for (dest, mid), text in self.pages.items()
                       if dest == chat and text.startswith("⚠️") and "3.20pm-4.20pm" in text)
         self.post(chat, "cc", prompt)
@@ -170,5 +170,5 @@ class OverlapBoardsTest(unittest.TestCase):
                 notices = [self.pages[key] for key in self.pages.keys()-before]
                 self.assertEqual(len(notices), int(minutes > 30))
                 if notices:
-                    self.assertIn(f"撞期 {minutes} 分钟", notices[0])
+                    self.assertIn(f"overlaps by {minutes} minutes", notices[0])
                 self.assertEqual(len(self.db.upcoming(code, self.now)), (index+1)*2)

@@ -81,8 +81,11 @@ class LongDispatchTest(unittest.TestCase):
         self.post('cc', 53, at(15, 10), reply_to_message={'message_id': 52, 'chat': {'id': ROOM}})
         self.post(TRIP, 52, at(15), edited=True, edit_date=int(at(15, 12).timestamp()))
         self.post(TRIP, 52, at(15))
+        self.assertEqual(self.db.available_codes(at(15, 29), 60), [CODE])
         self.post('In', 54, at(15, 30))
-        self.assertEqual(self.db.available_codes(at(15, 30), 60), [CODE])
+        # A fresh unlinked check-in holds one hour independently of the cancelled dispatch.
+        self.assertEqual(self.db.available_codes(at(15, 30), 60), [])
+        self.assertEqual(self.db.available_codes(at(16, 30), 60), [CODE])
         self.assertEqual(self.db.upcoming(CODE, at(15)), [])
 
     def test_matching_preexisting_travel_keeps_departure_and_extends_old_3am_cutoff(self):

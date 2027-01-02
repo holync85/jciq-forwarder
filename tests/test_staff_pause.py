@@ -23,10 +23,11 @@ class StaffPauseTest(unittest.TestCase):
         booking.datetime.now.return_value = when
         source.datetime.now.return_value = when
         self.assertTrue(self.host.dispatch(command, chat=fixture.DESK))
-        return self.wire.call_args.args[1]['text']
+        return booking._BOARD_FOOTER.sub('', self.wire.call_args.args[1]['text'])
 
     def test_break_after_existing_booking_survives_roster_refresh(self):
         original = self.db.reserve(-299, 10, '299', at(11, 42), 360, '800', work_confirmed=True).booking
+        fixture.TestOvernightBook.confirm_checkin(self, original.id)
         self.db.set_staff_pause('299', at(16, 22), at(20))
         self.db.set_staff_pause('299', at(16, 22), at(20))
         self.assertTrue(self.roster(at(11), 2))
@@ -38,8 +39,8 @@ class StaffPauseTest(unittest.TestCase):
                                  ['🇹🇭 222', '🇹🇭 299👉8pm'])
         schedule = self.query('/list 299', at(17, 18))
         self.assertEqual(schedule.splitlines()[1:], [
-            '5.18pm–5.42pm  booking',
-            '5.42pm–8pm  暂停接单', '8pm–次日 3am  free',
+            '5.18pm-5.42pm  booking',
+            '5.42pm-8pm  暂停接单', '8pm-3am  free',
         ])
         for command in ('/now', '/ovn', '/times 8pm'):
             self.assertEqual(self.query(command, at(20)).splitlines()[1:], ['🇹🇭 222/299'])

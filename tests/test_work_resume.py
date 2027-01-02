@@ -25,14 +25,15 @@ class TestWorkResume(unittest.TestCase):
 
     def test_actual_announcement_updates_every_view_and_keeps_original_booking(self):
         job = self.db.reserve(ROOM, 8, '299', at(11, 42), 360, '800', work_confirmed=True).booking
+        fixture.TestOvernightBook.confirm_checkin(self, job.id)
         self.assertFalse(self.post(ANNOUNCEMENT, 10, at(16, 22, 37)))
         for command in ('/now', '/times 5.16pm', '/ovn'):
             with self.subTest(command=command):
                 self.assertEqual(self.query(command, at(17, 16)).splitlines()[1:],
                                  ['🇹🇭 222', '🇹🇭 299👉8pm'])
         self.assertEqual(self.query('/list 299', at(17, 16)).splitlines()[1:], [
-            '5.16pm–5.42pm  booking',
-            '5.42pm–8pm  暂停接单', '8pm–次日 3am  free',
+            '5.16pm-5.42pm  booking',
+            '5.42pm-8pm  暂停接单', '8pm-3am  free',
         ])
         self.assertEqual(self.query('/now', at(20)), 'Now\n🇹🇭 222/299')
         self.assertEqual(self.db.upcoming('299', at(11)), [job])
@@ -45,7 +46,9 @@ class TestWorkResume(unittest.TestCase):
         self.post(ANNOUNCEMENT, 10, at(16, 22, 37))
         self.post('Can start work 7pm', 11, at(17, 10), **{'from': {'id': 158}})
         self.assertIn('299👉7pm', self.query('/now', at(17, 11)))
+        last_mid = self.host.last_mid.copy()
         self.host = telegram.Host()
+        self.host.last_mid.update(last_mid)
         self.db = booking.install(self.host, fixture.OWNER)
         self.addCleanup(self.db.close)
         self.post('Can start work 9pm', 11, at(17, 10), edited=True,
@@ -108,8 +111,9 @@ class TestWorkResume(unittest.TestCase):
         ])
         replies = {p['reply_parameters']['message_id']: p['text'] for call in self.wire.call_args_list
                    for p in [call.args[1]] if p.get('chat_id') == fixture.DESK}
-        self.assertEqual(replies[1], 'Now\n🇹🇭 222/299')
-        self.assertEqual(replies[3], 'Now\n🇹🇭 222\n🇹🇭 299👉8pm')
+        self.assertNotIn(1, replies)
+        self.assertEqual(host.snapshots[1], 'Now\n🇹🇭 222/299')
+        self.assertEqual(booking._BOARD_FOOTER.sub('', replies[3]), 'Now\n🇹🇭 222\n🇹🇭 299👉8pm')
 
     def test_earlier_start_than_morning_list_does_not_release_other_blocks(self):
         flags = dict.fromkeys(('222', '299'), ('🇹🇭', True))

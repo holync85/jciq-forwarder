@@ -35,8 +35,8 @@ class WorkOutcallTest(unittest.TestCase):
         return self.host.dispatch(text, mid=mid, chat=chat, forum=False, **fields)
 
     def query(self, command, when):
-        self.assertTrue(self.post(command, 95, when, chat=fixture.DESK))
-        return self.wire.call_args.args[1]['text']
+        self.assertTrue(self.post(command, None, when, chat=fixture.DESK))
+        return booking._BOARD_FOOTER.sub('', self.wire.call_args.args[1]['text'])
 
     def detail(self):
         photo = {'message_id': 5, 'date': int(at(17, 30).timestamp()), 'photo': [],
@@ -61,7 +61,8 @@ class WorkOutcallTest(unittest.TestCase):
         ])
         replies = {p['reply_parameters']['message_id']: p['text'] for call in self.wire.call_args_list
                    for p in [call.args[1]] if p.get('chat_id') == fixture.DESK}
-        self.assertEqual(replies[1], 'Now\n🇹🇭 222/977')
+        self.assertNotIn(1, replies)
+        self.assertEqual(host.snapshots[1], 'Now\n🇹🇭 222/977')
         self.assertNotIn('222/977', replies[5])
         self.assertNotIn('977', ledger.available_codes(at(17, 36), 60))
 
@@ -147,7 +148,7 @@ class WorkOutcallTest(unittest.TestCase):
                              ['🇹🇭 222', '🇹🇭 977👉8:12pm'])
         schedule = self.query('/list 977', at(18, 21))
         self.assertNotIn('外出途中', schedule)
-        self.assertIn('6.21pm–8.12pm  booking', schedule)
+        self.assertIn('6.21pm-8.12pm  booking', schedule)
         self.assertEqual(self.query('/now', at(20, 12)), 'Now\n🇹🇭 222/977')
         self.post('取消', 16, at(18, 25), reply_to_message=native(14, 'In1.3', ROOM, at(18, 12, 37)))
         self.assertEqual(self.query('/now', at(18, 25)), 'Now\n🇹🇭 222/977')

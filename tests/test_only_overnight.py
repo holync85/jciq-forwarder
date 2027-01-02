@@ -37,12 +37,12 @@ class OnlyOvernightTest(unittest.TestCase):
         self.db.set_staff_pause('MM', self.at(18), self.at(19))
         self.post('今天只接过夜单', self.at(15, 0, 51))
         self.assertEqual(self.ask('/list MM', self.at(15, 0, 52)).splitlines()[1:], [
-            '3pm–4pm  只接 OVN', '4pm–5pm  booking', '5pm–6pm  只接 OVN',
-            '6pm–7pm  暂停接单', '7pm–9.45pm  只接 OVN',
-            '9.45pm–10pm  Ovn standby', '10pm–次日 6am  booking (OVN)',
+            '3pm-4pm  只接 OVN', '4pm-5pm  booking', '5pm-6pm  只接 OVN',
+            '6pm-7pm  暂停接单', '7pm-9.45pm  只接 OVN',
+            '9.45pm-10pm  Ovn standby', '10pm-6am  booking (OVN)',
         ])
         self.assertNotEqual(self.db.get(ordinary).state, 'cancelled')
-        self.assertNotIn('MM', self.ask('/ovn', self.at(15)))
+        self.assertEqual(self.ask('/ovn', self.at(15)), 'Ovn list\n🇹🇭 908\n\nOVN Booking\nMM👉10pm')
 
     def test_only_native_declarations_in_a_single_bound_worker_group_apply(self):
         self.roster()
