@@ -82,6 +82,35 @@ class LiveNowTest(unittest.TestCase):
             self.assertIn('6.47pm-7.47pm  booking', changed[402])
             self.assertNotIn('working', changed[402])
 
+    def test_eta_reconciler_repairs_unbooked_intake_and_updates_existing_boards(self):
+        from test_source_topics import datetime as telegram_clock
+
+        room = -251
+        self.db.set_route('251', room)
+        sent = at(18, 36)
+        self.db.import_duty(fixture.fixture.DAY, ['251'], int(sent.timestamp()), 2, int(sent.timestamp()))
+        booking.datetime.now.return_value = telegram_clock.now.return_value = sent
+        self.query('/now', 30, 401)
+        self.query('/list 251', 31, 402)
+        msg = dict(chat={'id': room, 'type': 'group'}, message_id=32, date=int(sent.timestamp()),
+                   text='251 1shot rm270 15min', **{'from': fixture.SOURCE})
+        self.db.track_order_input(msg)
+        after = at(18, 42)
+        changed = dict(self.edits(after))
+        self.assertIn('251👉7:51pm', changed[401])
+        self.assertIn('6.51pm-7.51pm  booking', changed[402])
+        self.edits(after)
+        self.assertEqual(len(self.db.upcoming('251', after)), 1)
+
+        unknown = dict(msg, message_id=33, text='251 rm270 1shot timing unclear')
+        self.db.track_order_input(unknown)
+        self.edits(after)
+        notices = [c.args[1]['text'] for c in self.wire.call_args_list if c.args[0]=='sendMessage']
+        self.assertTrue(any(unknown['text'] in text for text in notices))
+        self.edits(after)
+        self.assertFalse(any(c.args[0]=='sendMessage' for c in self.wire.call_args_list))
+        self.assertEqual(len(self.db.upcoming('251', after)), 1)
+
     def test_unquoted_checkout_for_booked_room(self):
         self.check_room_boards('263', 'In', 'Out', with_order=True)
 

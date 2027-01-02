@@ -1,4 +1,5 @@
 import unittest
+from itertools import permutations
 from datetime import datetime, timedelta
 
 import sp_booking_plugin as booking
@@ -54,3 +55,28 @@ class RelativeArrivalTest(unittest.TestCase):
         self.db.track_order_input(dict(original, message_id=51, text="CC"))
         self.db.restore_future_room_slots(self.sent)
         self.assertIsNone(self.db.lookup(self.room, 50))
+
+    def test_eta_fields_in_any_order_and_ambiguous_fields(self):
+        posted = int(self.sent.timestamp())
+        for parts in permutations(('251', '1shot', 'rm270', '15min', '2h')):
+            text = ' '.join(parts) + ' cash'
+            with self.subTest(text=text):
+                order = booking.parse_order(booking._ordinary_work_line(text, posted=posted), self.sent)
+                self.assertEqual((order.code, order.amount, order.minutes), ('251', '270', 120))
+                self.assertEqual(order.start, self.sent.replace(second=0) + timedelta(minutes=15))
+        for tail in ('1shot 15min', '2shot rm270', '15min rm270 rm280', '15min rm270 25min',
+                     '1shot rm270 15min?', '1shot rm270 15min cc', '15min rm270/350',
+                     '15min rm270 2h 3h', '15min 2700abc'):
+            self.assertIsNone(booking._relative_room_line(['251 ' + tail], posted), tail)
+
+    def test_native_short_shot_booking_preserves_later_booking_on_replay(self):
+        self.db.set_route("251", -251)
+        stamp = int(self.sent.timestamp())
+        self.db.import_duty(self.sent.date(), ["251"], stamp, 2, stamp)
+        self.post("251 1am 250", 40, when=self.sent, chat=-251)
+        for _ in range(2):
+            self.post("251 1shot rm270 15min", 42, when=self.sent, chat=-251)
+        first, second = self.db.upcoming("251", self.sent)
+        start = self.sent.replace(second=0) + timedelta(minutes=15)
+        self.assertEqual((first.start, first.end, first.amount), (start, start + timedelta(hours=1), "270"))
+        self.assertEqual((second.start.hour, second.amount), (1, "250"))

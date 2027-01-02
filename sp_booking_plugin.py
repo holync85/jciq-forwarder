@@ -1341,15 +1341,15 @@ _ARRIVAL_LAST = re.compile(
     r"(?P<hour>\d{1,2})[.:](?P<minute>[0-5]\d)\s*(?P<period>am|pm)?\s*到", _FLAGS)
 
 
-_RELATIVE_ROOM_START = re.compile(
-    r"(?P<code>[0-9]{2,4}|MM)\s+(?P<delay>[1-9]\d?)\s*min(?:s|utes?)?\s+"
-    r"(?:rm\s*)?(?P<price>[1-9]\d{1,5})"
-    r"(?:\s+(?P<hours>[1-9]\d?)\s*(?:hr?s?|hours?)(?:\s*[1-9]\d?s)?)?", _FLAGS)
-
-
-_RELATIVE_PACKAGE_LAST = re.compile(
-    r"(?P<code>[0-9]{2,4}|MM)\s+[1-9]\d?\s*s\s+(?P<hours>[1-9]\d?)\s*(?:h|hrs?|hours?)"
-    r"\s+(?:rm\s*)?(?P<price>[1-9]\d{1,5})\s+(?P<delay>[1-9]\d?)\s*min(?:s|utes?)?", _FLAGS)
+# Minute counts in this compact room format are ETAs. Hours are service
+# durations and shots are session counts. The field order is immaterial.
+_ROOM_ETA_FIELD = re.compile(
+    r"(?P<delay>[1-9]\d?)\s*(?:minutes?|mins?|分钟|分鐘)"
+    r"|(?P<hours>[1-9]\d?)\s*(?:hours?|hrs?|h|小时|小時)"
+    r"|(?P<sessions>[1-9]\d?)\s*(?:shots?|sessions?|s|次)"
+    r"|rm\s*(?P<price>[1-9]\d{1,5})(?!\d)"
+    r"|(?P<number>MM|[0-9]{2,6})(?!\w)"
+    rf"|(?P<note>{_WORK_PAYMENT_NOTE}|{_WORK_CLIENT_NOTE})", _FLAGS)
 
 
 _MENU_BOOKING = re.compile(
@@ -1394,15 +1394,44 @@ def _work_order_lines(text):
 
 
 def _relative_room_line(lines, posted):
-    if type(posted) is not int:
+    if type(posted) is not int or not lines:
         return None
-    body = " ".join(lines)
-    match = _RELATIVE_ROOM_START.fullmatch(body) or _RELATIVE_PACKAGE_LAST.fullmatch(body)
-    if match:
-        sent = datetime.fromtimestamp(posted, MYT).replace(second=0, microsecond=0)
-        start = sent + timedelta(minutes=int(match["delay"]))
-        duration = f" {match['hours']}h" if match["hours"] else ""
-        return f"{match['code']} {start:%Y-%m-%d %H:%M} {match['price']}{duration}"
+    body = unicodedata.normalize("NFKC", " ".join(lines))
+    if len(body) > 240:
+        return None
+    fields = {}
+    bare = []
+    offset = 0
+    while offset < len(body):
+        field = _ROOM_ETA_FIELD.match(body, offset)
+        if not field or field.lastgroup in fields:
+            return None
+        kind = field.lastgroup
+        if kind == "number":
+            bare.append((offset, field[kind]))
+        elif kind != "note":
+            fields[kind] = field[kind]
+        offset = field.end()
+        if offset < len(body) and not body[offset].isspace():
+            # Packages like 2h2s are common. Separate all other fields.
+            if kind != "hours" or not re.match(r"[1-9]\d?\s*(?:shots?|sessions?|s|次)(?:\s|$)", body[offset:], _FLAGS):
+                return None
+        while offset < len(body) and body[offset].isspace():
+            offset += 1
+    if "delay" not in fields:
+        return None
+    if "price" not in fields:
+        # Two unlabelled numbers have a clear role only in the code-first form.
+        if len(bare) != 2 or bare[0][0] != 0 or not re.fullmatch(r"[1-9]\d{1,5}", bare[-1][1]):
+            return None
+        fields["price"] = bare.pop()[1]
+    if len(bare) != 1 or not re.fullmatch(r"[0-9]{2,4}|MM", bare[0][1], _FLAGS):
+        return None
+    code = bare[0][1]
+    sent = datetime.fromtimestamp(posted, MYT).replace(second=0, microsecond=0)
+    start = sent + timedelta(minutes=int(fields["delay"]))
+    duration = f" {fields['hours']}h" if "hours" in fields else ""
+    return f"{code} {start:%Y-%m-%d %H:%M} {fields['price']}{duration}"
 
 
 def _ordinary_work_line(text, *, allow_source=True, posted=None):
@@ -3439,7 +3468,13 @@ class Ledger:
         if not text or len(text)>1500 or not _sp_original(message):
             return
         chat, mid, posted = message["chat"]["id"], message["message_id"], message.get("date")
-        control = bool(re.fullmatch(r"(?:cc|取消|cancel|out(?:\s*\d+)?)",text,_FLAGS))
+        control = bool(re.fullmatch(r"(?:(?:cc|cancel)(?:\s+(?:ka|kha))?|取消|out(?:\s*\d+)?)",text,_FLAGS))
+        if message.get("edit_date"):
+            # Even an edit to a question or cancellation invalidates the old intake text.
+            with self._write() as db:
+                db.execute("""UPDATE booking_intake SET body=?,revision=?,status='seen'
+                    WHERE chat=? AND mid=? AND revision<?""",
+                    (text, message["edit_date"], chat, mid, message["edit_date"]))
         if not posted or text.startswith("/") or (not control and _NONBOOKING.search(text)):
             return
         day = duty_day(datetime.fromtimestamp(posted, MYT)).isoformat()
@@ -3448,7 +3483,7 @@ class Ledger:
         signal = _historical_work_signal(text) or _canonical_work_checkin(text)
         dispatch = re.match(r"^(?:(?:[0-9]{3}|MM)\s+)?(?:now send|send now|现在送|现在派车)",text,_FLAGS)
         if not control and not signal and not dispatch and (not candidates or not re.search(
-                r"now|send|book|ovn|incall|outcall|mirror|\d\s*(?:[ap]m|hrs?|hour|min|s\b)|"
+                r"now|send|book|ovn|incall|outcall|mirror|\brm\s*\d|\d\s*(?:[ap]m|hrs?|hour|min|shot|session|分钟|分鐘|次|s\b)|"
                 r"[0-9][.:][0-9]|现在送|包夜|小时|过夜|预约|派车|派車",text,_FLAGS)):
             return
         room = self.work_codes(chat)
@@ -3466,14 +3501,19 @@ class Ledger:
                 body=excluded.body,status='seen' WHERE booking_intake.revision<excluded.revision""",
                 (chat,mid,topic or 0,posted,revision,day,"/".join(codes),"sp" if sp else "room",text,(message.get("reply_to_message") or {}).get("message_id")))
 
-    def restore_future_room_slots(self, now):
-        """Recover still-future native originals missed by the previous parser."""
+    def restore_future_room_slots(self, now, *, recent=False):
+        """Reconcile eligible originals on startup and during routine board refresh."""
+        posted_filter = " AND i.posted BETWEEN ? AND ?" if recent else ""
+        params = (duty_day(now).isoformat(),)
+        if recent:
+            stamp = int(now.timestamp())
+            params += (stamp - 3 * 3600, stamp - 5)
         with self._lock:
             rows = self._db.execute("""SELECT i.*, w.message_id AS rejected_mid
                 FROM booking_intake i LEFT JOIN work_ovn_receipts w ON w.chat=i.chat AND w.message_id=i.mid
                 WHERE i.day=? AND i.source='room' AND i.revision=i.posted AND i.reply_mid IS NULL
                   AND w.booking_id IS NULL AND NOT EXISTS (SELECT 1 FROM bookings b
-                    WHERE b.source_chat=i.chat AND b.source_message=i.mid)""", (duty_day(now).isoformat(),)).fetchall()
+                    WHERE b.source_chat=i.chat AND b.source_message=i.mid)""" + posted_filter, params).fetchall()
         for row in rows:
             if self.work_codes(row["chat"]) != [row["code"]]:
                 continue
@@ -3482,6 +3522,8 @@ class Ledger:
                 menu = _menu_booking(row["body"],row["posted"])
                 order = order or menu
                 relative = _relative_room_line(_work_order_lines(row["body"]), row["posted"])
+                if recent and not relative:
+                    continue
                 if not order and (relative or row["rejected_mid"] is not None or _stacked_room_order(row["body"])):
                     line = relative or _ordinary_work_line(row["body"], posted=row["posted"])
                     order = parse_order(line, datetime.fromtimestamp(row["posted"], MYT)) if line else None
@@ -4448,11 +4490,12 @@ class Ledger:
             # This deployed receipt table also links ordinary worker confirmations and SP mirrors.
             if recover and room_priority and work_confirmed:
                 # Never replay an original over a subsequent cancellation, edit, or new room order.
-                if db.execute("""SELECT 1 FROM booking_intake WHERE chat=? AND mid>?
+                if db.execute("""SELECT 1 FROM booking_intake WHERE chat=? AND mid=? AND revision!=posted
+                        UNION ALL SELECT 1 FROM booking_intake WHERE chat=? AND mid>?
                         UNION ALL SELECT 1 FROM work_cancel_events WHERE chat=? AND message_id>?
                         UNION ALL SELECT 1 FROM work_retime_events WHERE chat=? AND message_id>?
                         UNION ALL SELECT 1 FROM work_order_reviews WHERE chat=? AND message_id=? AND closed=1
-                        LIMIT 1""", event*4).fetchone():
+                        LIMIT 1""", event*5).fetchone():
                     return Result("superseded")
                 db.execute("DELETE FROM work_ovn_receipts WHERE chat=? AND message_id=? AND booking_id IS NULL",event)
             if db.execute("SELECT 1 FROM work_ovn_receipts WHERE chat=? AND message_id=?", event).fetchone():
@@ -9786,6 +9829,7 @@ class _LiveAvailabilityBoards:
         self.remind_booking_overlaps(now)
         self.remind_off_bookings(now)
         self.ask_pending_delays(now)
+        self.db.restore_future_room_slots(now, recent=True)
         self.db.retry_dispatch_intake(now)
         for row in self.db.reconcile_intake(now):
             key=(row["chat"],row["mid"])
@@ -9796,7 +9840,10 @@ class _LiveAvailabilityBoards:
                     continue
             try:
                 link=f"https://t.me/c/{str(key[0])[4:]}/{key[1]}" if str(key[0]).startswith("-100") else ""
-                self.client.send(self.owner,f"{row['code']} 有疑似原单尚未对到账本。请核对原消息。{link}")
+                posted = datetime.fromtimestamp(row["posted"], MYT)
+                detail = " ".join(row["body"].split())[:200]
+                self.client.send(self.owner, f"{row['code']} · {posted:%I:%M%p} · 疑似漏单，尚未对到账本。"
+                                 f"\n原文：{detail}" + (f"\n{link}" if link else ""))
             except SendRejected as exc:
                 with self.db._write() as db:
                     db.execute("UPDATE booking_intake SET notice=0,retry_at=? WHERE chat=? AND mid=?",
