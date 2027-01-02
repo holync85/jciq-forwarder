@@ -48,7 +48,7 @@ class TestWorkExtension(unittest.TestCase):
         self.wire.return_value={"message_id":30}
         boards.ask_pending_delays(at(10,8))
         self.assertIn("3pm",self.wire.call_args.args[1]["text"])
-        self.assertIn("เริ่มงาน",self.wire.call_args.args[1]["text"])
+        self.assertIn("Do you start work at 3pm?",self.wire.call_args.args[1]["text"])
         self.wire.reset_mock()
         boards.ask_pending_delays(at(10,9))
         self.wire.assert_not_called()
@@ -306,6 +306,6 @@ class TestWorkExtension(unittest.TestCase):
                          [(at(11, 42), at(17, 42))])
         notices = [call.args[1]['text'] for call in self.wire.call_args_list
                    if call.args[0] == 'sendMessage' and call.args[1].get('chat_id') == WORK]
-        self.assertTrue(any('冲突' in text for text in notices),
+        self.assertTrue(any('overlaps' in text for text in notices),
                         'the work group needs a warning about the 2pm appointment')
         self.assertIn('222👉5:42pm', self.query('/now', at(12)))

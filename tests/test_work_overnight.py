@@ -116,7 +116,7 @@ class TestWorkOvernight(unittest.TestCase):
         self.assertEqual(self.count(), 0)
         self.wire.assert_not_called()
         self.original(CONFIRMATION.replace('T71', 'T99'))
-        self.assertIn('绑定不符', self.wire.call_args.args[1]['text'])
+        self.assertIn('does not match this work group', self.wire.call_args.args[1]['text'])
         self.assertEqual(self.count(), 0)
 
     def test_time_resolution_uses_original_message_and_duty_day(self):
@@ -148,7 +148,7 @@ class TestWorkOvernight(unittest.TestCase):
     def test_overlapping_ordinary_order_stays_intact_and_conflict_does_not_revive(self):
         self.host.dispatch('/record T71 11pm 7 1h', chat=SOURCE, owner=True, forum=False)
         self.original()
-        self.assertIn('已有预约', self.wire.call_args.args[1]['text'])
+        self.assertIn('already has a booking', self.wire.call_args.args[1]['text'])
         self.assertEqual(self.report(), [])
         self.assertTrue(self.db.cancel(self.db.lookup(SOURCE, 1).id))
         self.wire.reset_mock()
@@ -173,7 +173,7 @@ class TestWorkOvernight(unittest.TestCase):
         self.assertTrue(self.db.has_work_confirmation(GROUP, 3))
         self.assertEqual(self.report()[0].service, service)
         self.original(repost.replace('transport', ''), mid=4)
-        self.assertIn('已有预约', self.wire.call_args.args[1]['text'])
+        self.assertIn('already has a booking', self.wire.call_args.args[1]['text'])
         self.assertEqual(self.count(), 1)
         self.assertTrue(self.db.cancel(bid))
         self.original(repost)
@@ -282,7 +282,7 @@ class TestWorkOvernight(unittest.TestCase):
         self.original('T71 12am 250', mid=15, chat=-42)
         self.wire.assert_not_called()
         self.original('T71 12am 250 2h', mid=13)
-        self.assertIn('已有预约', self.wire.call_args.args[1]['text'])
+        self.assertIn('already has a booking', self.wire.call_args.args[1]['text'])
         self.assertEqual(self.count(), 1)
         self.assertTrue(self.db.cancel(first.id))
         self.original('T71 12am 250', mid=12)

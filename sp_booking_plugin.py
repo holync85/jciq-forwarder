@@ -44,10 +44,15 @@ _BODY = re.compile(
 )
 _ROOM_TIME_ONLY = re.compile(_ORDER_CLOCK + rf"(?:[ \t]+{_DURATION})?", _FLAGS)
 _FORMAT_HINT = "请按「编号 时间 金额」写一笔预约，例如 MM 5pm 680 1h。指定日期时，请在编号和时间之间加上 YYYY-MM-DD。"
+_FORMAT_HINT_EN = "Send the code, start time and amount, e.g. MM 5pm 680 1h. For a specific date, add YYYY-MM-DD between the code and time."
 
 
 class OrderError(ValueError):
     """Booking-like input that requires clarification."""
+
+    def __init__(self, message, english=None):
+        super().__init__(message)
+        self.english = english or message
 
 
 @dataclass(frozen=True)
@@ -69,7 +74,7 @@ def duration_minutes(match) -> int:
     if unit.startswith("h") or unit in {"jam", "小时"}:
         quantity *= 60
     if not 1 <= quantity <= 1440 or quantity != quantity.to_integral_value():
-        raise OrderError("预约时长应为 1 至 1440 的整数分钟，例如 1.5h 或 90min。")
+        raise OrderError("预约时长应为 1 至 1440 的整数分钟，例如 1.5h 或 90min。", "Use a duration of 1 to 1440 whole minutes, e.g. 1.5h or 90min.")
     return int(quantity)
 
 
@@ -94,18 +99,18 @@ def parse_order(text: str, sent_at: datetime, *, allow_past: bool = False, room_
     if not body and different_code:
         body = _ROOM_TIME_ONLY.fullmatch(header["body"])
     if not body:
-        raise OrderError(_FORMAT_HINT)
+        raise OrderError(_FORMAT_HINT, _FORMAT_HINT_EN)
 
     hour = int(body["hour"])
     minute = int(body["minute"] or body["compact_minute"] or 0)
     if minute > 59:
-        raise OrderError("分钟应为 00 至 59。")
+        raise OrderError("分钟应为 00 至 59。", "Use minutes from 00 to 59.")
     if body["ampm"]:
         if not 1 <= hour <= 12:
-            raise OrderError("AM/PM 时间应为 1 至 12 点，例如 12am 或 5:30pm。")
+            raise OrderError("AM/PM 时间应为 1 至 12 点，例如 12am 或 5:30pm。", "With AM or PM, use an hour from 1 to 12, e.g. 12am or 5:30pm.")
         hour = hour % 12 + (12 if body["ampm"].lower() == "pm" else 0)
     elif body["minute"] is None or hour > 23:
-        raise OrderError("请写明 AM/PM，或使用 24 小时制，例如 5pm 或 17:00。")
+        raise OrderError("请写明 AM/PM，或使用 24 小时制，例如 5pm 或 17:00。", "Include AM or PM, or use a 24-hour time, e.g. 5pm or 17:00.")
 
     now = sent_at.astimezone(MYT).replace(second=0, microsecond=0)
     day = now.date()
@@ -113,19 +118,19 @@ def parse_order(text: str, sent_at: datetime, *, allow_past: bool = False, room_
         try:
             day = date.fromisoformat(body["date"])
         except ValueError as exc:
-            raise OrderError("请检查预约日期，格式为 YYYY-MM-DD。") from exc
+            raise OrderError("请检查预约日期，格式为 YYYY-MM-DD。", "Check the booking date and use YYYY-MM-DD.") from exc
     elif hour < 3 <= now.hour:
         day += timedelta(days=1)
     start = datetime.combine(day, time(hour, minute), MYT)
     if start < now and not (allow_past and body["date"]):
-        raise OrderError("这个预约时间已经过去。请核对日期和时间，按「编号 YYYY-MM-DD 时间 金额」重发。")
+        raise OrderError("这个预约时间已经过去。请核对日期和时间，按「编号 YYYY-MM-DD 时间 金额」重发。", "That start time has passed. Check the date and time, then resend the code, date (YYYY-MM-DD), start time and amount.")
 
     minutes = duration_minutes(body) if body["duration"] is not None else None
     # A default duration can be filled in later, up to 24 hours.
     try:
         start + timedelta(minutes=minutes or 1440)
     except OverflowError as exc:
-        raise OrderError("预约结束日期超出范围，请检查时间和时长。") from exc
+        raise OrderError("预约结束日期超出范围，请检查时间和时长。", "The end date is out of range. Please check the start time and duration.") from exc
     fields = body.groupdict()
     overnight = bool(fields.get("ovn_prefix") or fields.get("ovn_suffix"))
     code = header["code"].upper()
@@ -393,27 +398,10 @@ def _answer_clock(text, day):
     return template, bool(bare), h, options, ambiguous
 
 
-def _confirm_shift_text(message, proposed):
-    text = message.get("text","")
-    lang = (message.get("from",{}).get("language_code") or "").lower().split("-")[0]
-    if re.search(r"[\u0e00-\u0e7f]",text): lang="th"
-    elif re.search(r"[\u3400-\u9fff]",text): lang="zh"
-    elif re.search(r"\b(?:pasok|papasok|trabaho|umaga|hapon|alas)\b",text,re.I) or lang in ("fil","tl"): lang="fil"
-    elif re.search(r"\b(?:saya|masuk|pukul|kerja)\b",text,re.I): lang="ms"
-    elif lang not in ("th","zh","vi","ms","id","en") and "🇹🇭" in message.get("chat",{}).get("title",""): lang="th"
-    prompts = {"fil":"Magsisimula ka ba ng trabaho nang {t}? Kung iba, pakisagot ang oras at AM/PM.",
-               "th":"หมายถึงเริ่มงาน {t} ใช่ไหมคะ? ถ้าไม่ใช่ บอกเวลาเริ่มงานพร้อม AM/PM ได้เลย",
-               "zh":"你是说 {t} 开工吗？如果时间不同，请回复开工时间并注明 AM/PM。",
-               "ms":"Maksud awak mula kerja {t}? Jika lain, balas waktu mula dengan AM/PM.",
-               "id":"Maksudnya mulai kerja {t}? Jika berbeda, balas jam mulai dengan AM/PM.",
-               "vi":"Bạn bắt đầu làm lúc {t} đúng không? Nếu khác, hãy trả lời giờ bắt đầu kèm AM/PM."}
+def _confirm_shift_text(proposed):
     if proposed is None:
-        followup = {"fil":"Anong oras ang pasok mo? Pakisama ang AM/PM.",
-                    "th":"เริ่มงานกี่โมงคะ? กรุณาระบุ AM/PM", "zh":"你几点开工？请注明 AM/PM。",
-                    "ms":"Pukul berapa mula kerja? Sila nyatakan AM/PM.", "id":"Jam berapa mulai kerja? Sertakan AM/PM.",
-                    "vi":"Bạn bắt đầu làm lúc mấy giờ? Vui lòng ghi AM/PM."}
-        return followup.get(lang,"What time do you start work? Please include AM/PM.")
-    return prompts.get(lang,"Do you mean you start work at {t}? If different, reply with your start time and AM/PM.").format(t=proposed)
+        return "What time do you start work? Please include AM or PM."
+    return f"Do you start work at {proposed}? If your start time is different, reply with the time and include AM or PM."
 
 
 def _resume_clock(text, day):
@@ -602,14 +590,22 @@ _DELAY_TIME_TAIL = re.compile(r"^(?:[0-9半一二两兩三四五六七八九十]
                               r"(?:for|until|at|another|one|two|half|an?|pukul|satu|setengah|i\x27ll|i will|be back|start work)\b)", re.I)
 
 
-def _delay_question(raw):
-    if re.search(r"[\u0e00-\u0e7f]", raw):
-        return "กลับมาเริ่มงานได้กี่โมง หรือพักนานเท่าไรนับจากข้อความแรก? เช่น 30 นาที หรือ 8pm"
-    if re.search(r"[\u3400-\u9fff]", raw):
-        return "从刚才那条消息算起，要休息多久，或几点可以开工？例如：30分钟、8pm。"
-    if re.search(r"\b(?:saya|aku|makan|rehat|sakit|sihat|urusan|lambat)\b", raw, re.I):
-        return "Berapa lama dari mesej tadi, atau pukul berapa boleh mula kerja? Contoh: 30 minit atau 8pm."
-    return "When can you start work, or how long from your first message? For example, 30 min or 8pm."
+DELAY_QUESTION = "When can you start work? Reply with a time (e.g. 8pm) or how long you need from your first message (e.g. 30 min)."
+
+
+def _dispatch_question(hours, venue, base):
+    if not hours:
+        return "How many hours is this outcall? Please reply with the duration, e.g. 8h."
+    if not venue:
+        return "What is the destination for this outcall?"
+    if base is None:
+        return "What are the booking amount and the car fare? Reply with both amounts, e.g. 780+120."
+    return ""
+
+
+def _early_question(code, start):
+    clock = _slot_time(start, duty_day(start)).replace(".", ":")
+    return f"{code} · Can you start early for the {clock} booking?"
 
 
 _WORK_EXTEND = re.compile(
@@ -795,6 +791,7 @@ _NONBOOKING = re.compile(
     r"[?？]|取消|撤销|改期|改到|改成|询价|问价|报价|多少钱|请问|能否|可否|是否|有空|暂定|待定|待确认|未确认|不确定|如果|假设|示例|不要|不订|没订|不送|吗|"
     r"\b(?:quote|cancel\w*|reschedule\w*|tentative|pending|maybe|if|example|available)\b", _FLAGS)
 _WORK_HINT = "这条工作群过夜单尚未登记。请核对编号、时段、金额和安排，按完整格式重发。"
+_WORK_HINT_EN = "Overnight booking not recorded. Check the code, times, amount and arrangements, then resend the complete booking."
 
 
 @dataclass(frozen=True)
@@ -971,7 +968,7 @@ def parse_compact_overnight(text, posted):
             return None
         base, supplement, total = (int(v.replace(",", "")) for v in price.groups())
         if base + supplement != total:
-            raise OrderError("这条过夜单的金额分项与合计不一致，请核对原单。")
+            raise OrderError("这条过夜单的金额分项与合计不一致，请核对原单。", "The amounts on this overnight booking do not add up to the total. Please check the original message.")
         mode = "Outcall"
     else:
         return None
@@ -983,21 +980,21 @@ def parse_compact_overnight(text, posted):
         try:
             day = date(year, int(m), int(d))
         except ValueError as error:
-            raise OrderError(_WORK_HINT) from error
+            raise OrderError(_WORK_HINT, _WORK_HINT_EN) from error
     try:
         start = _hotel_clock(match["clock"], day)
     except MorningFormatError as error:
-        raise OrderError(_WORK_HINT) from error
+        raise OrderError(_WORK_HINT, _WORK_HINT_EN) from error
     hours = int(match["hours"])
     if 3 <= start.hour < 11 or hours > 24 or not base:
-        raise OrderError(_WORK_HINT)
+        raise OrderError(_WORK_HINT, _WORK_HINT_EN)
     if start.hour < 3:
         start += timedelta(days=1)
     end = start + timedelta(hours=hours)
     if not compact_package and start.date() == end.date() and start.hour >= 3:
         return None  # An unlabelled daytime outcall is not an overnight.
     if end <= posted:
-        raise OrderError("这个过夜时段已结束。请核对营业日与时间。")
+        raise OrderError("这个过夜时段已结束。请核对营业日与时间。", "This overnight booking has already ended. Check the business day and time.")
     service = (mode + " " if mode else "") + f"OVN {hours}H" + ("；" + venue if venue else "")
     return WorkOvernight(match["code"].upper(), "未注明", start, hours * 60, service, base, supplement)
 
@@ -1330,27 +1327,27 @@ def _quoted_work_order(message, original, *, room_code=None):
 
 def parse_work_overnight(lines, sent_at):
     if len(lines) != 5:
-        raise OrderError(_WORK_HINT)
+        raise OrderError(_WORK_HINT, _WORK_HINT_EN)
     agent, code, package, price, movement = lines
     term = _WORK_OVN.fullmatch(package)
     amount = _WORK_PRICE.fullmatch(price)
     slot = _WORK_SLOT.fullmatch(movement)
     if not term or int(term[1]) > 24 or not amount or not slot:
-        raise OrderError(_WORK_HINT)
+        raise OrderError(_WORK_HINT, _WORK_HINT_EN)
     if not re.search(r"(?:点|點|时|:|[ap]m)", movement[:slot.start("service")], _FLAGS):
-        raise OrderError(_WORK_HINT)
+        raise OrderError(_WORK_HINT, _WORK_HINT_EN)
     hour = int(slot["hour"])
     minute = 30 if slot["half"] else int(slot["minute"] or slot["zh_minute"] or 0)
     period = slot["period"]
     ampm = slot["ampm"]
     if hour > 23 or minute > 59 or (period and ampm) or ((period or ampm) and not 1 <= hour <= 12):
-        raise OrderError(_WORK_HINT)
+        raise OrderError(_WORK_HINT, _WORK_HINT_EN)
     if period or ampm:
         pm = period in ("下午", "傍晚", "晚上") or (ampm or "").lower() == "pm"
         if period == "中午" and hour != 12:
-            raise OrderError("「中午」的时段需要核对，请用 24 小时时间重发，例如 13:00。")
+            raise OrderError("「中午」的时段需要核对，请用 24 小时时间重发，例如 13:00。", "Please clarify the midday start time using a 24-hour time, e.g. 13:00.")
         if hour == 12 and period in ("早上", "上午", "下午", "傍晚"):
-            raise OrderError("这条过夜单尚未登记。请用 00:00 或 12:00 明确午夜或中午。")
+            raise OrderError("这条过夜单尚未登记。请用 00:00 或 12:00 明确午夜或中午。", "Overnight booking not recorded. Use 00:00 for midnight or 12:00 for noon.")
         hours = [0 if period == "晚上" and hour == 12 else hour % 12 + 12 * (pm or period == "中午")]
     elif 1 <= hour <= 12 and slot["minute"] is None:
         hours = [hour % 12, hour % 12 + 12]
@@ -1362,11 +1359,11 @@ def parse_work_overnight(lines, sent_at):
                for h in hours if h >= 11 or h < 3]
     starts = [start for start in choices if start >= now]
     if len(starts) != 1:
-        raise OrderError("这条过夜单尚未登记。开始时间不明确或不在剩余营业时段，请核对后用 24 小时时间重发。")
+        raise OrderError("这条过夜单尚未登记。开始时间不明确或不在剩余营业时段，请核对后用 24 小时时间重发。", "Overnight booking not recorded. Please check that the start time is within the remaining business hours and resend it using a 24-hour time.")
     base = int(amount[1].replace(",", ""))
     supplement = int((amount[2] or "0").replace(",", ""))
     if base == 0:
-        raise OrderError(_WORK_HINT)
+        raise OrderError(_WORK_HINT, _WORK_HINT_EN)
     service = f"OVN {term[1]}H" + (f" {term[2]}S" if term[2] else "") + "；" + slot["service"]
     if amount[3]:
         service += "；附加为车费"
@@ -1379,6 +1376,7 @@ _PAIR_BRIEF = re.compile(
 _PAIR_SERVICE = re.compile(r"(Outcall|Incall)\s+(?:overnight|OVN)\s+([1-9]\d?)\s*(?:h|hrs?|hours?)\s*([1-9]\d?)\s*S", _FLAGS)
 _PAIR_MONEY = re.compile(rf"(?:RM\s*)?{_RM}\s*\+\s*(?:RM\s*)?{_RM}\s*\+\s*(?:RM\s*)?{_RM}\s*=\s*(?:RM\s*)?{_RM}", _FLAGS)
 _PAIR_HINT = "这条双编号过夜单尚未登记。请核对两个编号、开始时间、时长及金额明细。"
+_PAIR_HINT_EN = "Overnight booking not recorded. Check both codes, the start time, duration and itemized amounts."
 
 
 @dataclass(frozen=True)
@@ -1403,7 +1401,7 @@ def parse_work_pair(message):
     if not brief and (not head or len(lines) < 2 or not re.search(r"\b(?:OVN|overnight)\b", lines[1], _FLAGS)):
         if any(re.match(rf"Book\s+{_CODE}\s+(?:[&+]\s*)?{_CODE}\s+(?:OVN|overnight)\b", line, _FLAGS)
                for line in lines[:2]):
-            raise OrderError(_PAIR_HINT)
+            raise OrderError(_PAIR_HINT, _PAIR_HINT_EN)
         return None
     amounts = None
     service = ""
@@ -1412,7 +1410,7 @@ def parse_work_pair(message):
         first, second, hours, clock = brief.groups()
         if len(brief_lines) == 2:
             if len(lines[0]) > 64 or lines[0].startswith(("@", "/")):
-                raise OrderError(_PAIR_HINT)
+                raise OrderError(_PAIR_HINT, _PAIR_HINT_EN)
             agent = lines[0]
     else:
         first, second = head.groups()
@@ -1420,31 +1418,31 @@ def parse_work_pair(message):
         movement = re.fullmatch(r"(.+?)\s+send", lines[2], _FLAGS) if len(lines) >= 5 else None
         price = _PAIR_MONEY.fullmatch(lines[4]) if len(lines) >= 5 else None
         if not term or not movement or not price:
-            raise OrderError(_PAIR_HINT)
+            raise OrderError(_PAIR_HINT, _PAIR_HINT_EN)
         if len(lines[3]) > 240:
-            raise OrderError(_PAIR_HINT)
+            raise OrderError(_PAIR_HINT, _PAIR_HINT_EN)
         if len(lines) > 5 and not _pair_mentions_only(message):
-            raise OrderError(_PAIR_HINT)
+            raise OrderError(_PAIR_HINT, _PAIR_HINT_EN)
         mode, hours, sessions = term.groups()
         clock = movement[1]
         amounts = tuple(int(field.replace(",", "")) for field in price.groups())
         if not amounts[0] or not amounts[1] or sum(amounts[:3]) != amounts[3]:
-            raise OrderError("双编号过夜单的分项金额与合计需要核对。原有预约未变动。")
+            raise OrderError("双编号过夜单的分项金额与合计需要核对。原有预约未变动。", "The amounts for the two codes do not add up to the total. Please check them. The existing booking is unchanged.")
         service = f"{mode.capitalize()} OVN {hours}H{sessions}S；送到{lines[3]}"
     codes = (first.upper(), second.upper())
     if codes[0] == codes[1] or int(hours) > 24:
-        raise OrderError(_PAIR_HINT)
+        raise OrderError(_PAIR_HINT, _PAIR_HINT_EN)
     posted = datetime.fromtimestamp(message["date"], MYT)
     try:
         start = _hotel_clock(clock, duty_day(posted))
     except MorningFormatError as error:
-        raise OrderError(_PAIR_HINT) from error
+        raise OrderError(_PAIR_HINT, _PAIR_HINT_EN) from error
     if 3 <= start.hour < 11:
-        raise OrderError("双编号过夜单的开单时间须在 11:00 至 03:00 前。")
+        raise OrderError("双编号过夜单的开单时间须在 11:00 至 03:00 前。", "The booking for both codes must start between 11am and just before 3am.")
     if start.hour < 3:
         start += timedelta(days=1)
     if start + timedelta(hours=int(hours)) <= posted:
-        raise OrderError("这个过夜时段已结束。请核对营业日与时间。")
+        raise OrderError("这个过夜时段已结束。请核对营业日与时间。", "This overnight booking has already ended. Check the business day and time.")
     return WorkPair(codes, agent, start, int(hours) * 60, service, amounts)
 
 
@@ -1758,7 +1756,7 @@ OVERLAPS_BOOKING = f"state IN {OCCUPIED} AND starts < ? AND ends > ?"
 OVERNIGHT_LEAD_SECONDS = 15 * 60
 CHECKIN_GRACE_SECONDS = 15 * 60
 WAIT_REPLY_SECONDS = 15 * 60
-WAIT_QUESTION = "还要继续等吗？如果不要请输入cc"
+WAIT_QUESTION = "Should we keep waiting for the customer? Reply “wait” to keep waiting or “cc” to cancel."
 IS_OVERNIGHT_BOOKING = """(
     EXISTS (SELECT 1 FROM ovn_booking_tags t WHERE t.booking_id=b.id)
     OR EXISTS (SELECT 1 FROM ovn_order_members m WHERE m.booking_id=b.id)
@@ -3286,7 +3284,7 @@ class Ledger:
                 if partial[6] and base+fee!=int(partial[6]):
                     return False
                 original,start=mid,posted
-            question = "这张外出单是几小时？请回复时长，例如 8h。" if not hours else "这张外出单送到哪里？" if not venue else "请回复这单的金额和车费，例如 780+120。" if base is None else ""
+            question = _dispatch_question(hours, venue, base)
             if question:
                 end=int(datetime.combine(duty_day(datetime.fromtimestamp(start,MYT))+timedelta(days=1),time(3),MYT).timestamp())
                 db.execute("""INSERT INTO dispatch_questions(chat,mid,topic,code,posted,expires,venue,hours,base,fee,question,last_mid)
@@ -3485,7 +3483,7 @@ class Ledger:
                     return True
                 if _CONTEXT_NO.fullmatch(text) and pending["until"] is not None:
                     db.execute("""UPDATE shift_clarifications SET until=NULL,question=?,prompt=NULL,retry_at=0
-                                  WHERE chat=? AND mid=?""", (_confirm_shift_text(message,None),chat,pending["mid"]))
+                                  WHERE chat=? AND mid=?""", (_confirm_shift_text(None),chat,pending["mid"]))
                     return True
 
             question = db.execute("""SELECT * FROM shift_questions WHERE chat=? AND topic=? AND code=?
@@ -3549,7 +3547,7 @@ class Ledger:
             (chat,mid,topic,code,sender,day,posted,until,style,hour,question,expires)
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
             (chat,mid,topic,code,sender,day.isoformat(),posted,int(chosen.timestamp()) if chosen else None,style,h,
-             _confirm_shift_text(message,_slot_time(chosen,day) if chosen else None),
+             _confirm_shift_text(_slot_time(chosen,day) if chosen else None),
              min(posted+1800,int(datetime.combine(day+timedelta(days=1),time(3),MYT).timestamp()))))
 
 
@@ -3729,7 +3727,7 @@ class Ledger:
                            (posted//60*60,chat,previous["mid"]))
             db.execute("""INSERT INTO room_delays(chat,mid,topic,sender,code,day,posted,starts,ends,pending,question,last_mid)
                 VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""", (chat,mid,topic,sender,code,day.isoformat(),posted,posted//60*60,
-                min(until,close) if until is not None else close,int(until is None),_delay_question(message.get("text","")),mid))
+                min(until,close) if until is not None else close,int(until is None),DELAY_QUESTION,mid))
             return True
 
     def translated_meal_break(self, message, translate_to_english):
@@ -3944,14 +3942,13 @@ class Ledger:
                 or not report and db.execute("""SELECT 1 FROM room_shift_starts
                     WHERE day=? AND code=? AND opens<=?""",(day,row["code"],row["starts"])).fetchone()):
             return
-        clock = _slot_time(start,duty_day(start)).replace(".",":")
         local = row["source_chat"] == row["target_chat"]
         db.execute("""INSERT OR IGNORE INTO early_bookings
                 (booking_id,day,code,chat,mid,topic,posted,scheduled,expires,question)
                 VALUES(?,?,?,?,?,?,?,?,?,?)""", (bid,day,row["code"],row["target_chat"],
                 row["source_message"] if local else -bid, (topic or 0) if local else 0,
                 posted,row["starts"],row["starts"]+CHECKIN_GRACE_SECONDS,
-                f"{row['code']} · {clock} 预约待确认。请问这单 {clock} 可以提早接吗？"))
+                _early_question(row["code"], start)))
 
     @staticmethod
     def _open_early_shift(db, bid, opens):
@@ -7473,7 +7470,7 @@ class BookingBot:
 
     def explain_work_code(self, message, code, action):
         bound = "/".join(self.db.work_codes(message["chat"]["id"]))
-        self.reply(message, f"原单编号 {code} 与本群绑定不符，本群编号为 {bound}。{action}")
+        self.reply(message, f"The original booking is for {code}. This group is linked to {bound}. {action}")
 
     def cancel_work_order(self, message):
         target = message.get("reply_to_message")
@@ -7487,7 +7484,7 @@ class BookingBot:
         mid = target.get("message_id")
         if not self.db.is_destination(chat):
             return
-        unknown = "没有核实到本群的这条原预约，未释放时段。请直接回复原订单。若刚登记，请稍后重试。"
+        unknown = "I could not match this to a booking in this group. No time slot was released. Reply directly to the original booking. If it was just recorded, try again shortly."
         if (target.get("chat", {}).get("id") != chat or type(mid) is not int or mid <= 0
                 or mid >= message["message_id"] or target.get("is_automatic_forward")
                 or (any(key.startswith("forward_") for key in target)
@@ -7499,24 +7496,24 @@ class BookingBot:
         result = self.db.cancel_work_reply(chat, message["message_id"], mid, quoted_order=order)
         if result.status in {"unbooked", "unbooked_overlap"}:
             slot = _slot_range(order.start, order.start + timedelta(minutes=order.minutes or 60), duty_day(order.start))
-            note = "这个时段另有预约，仍占用。" if result.status == "unbooked_overlap" else ""
-            self.reply(message, f"已记下取消。{order.code} 的这条原单没有占用 {slot}。{note}")
+            note = " Another booking still holds this time slot." if result.status == "unbooked_overlap" else ""
+            self.reply(message, f"Cancellation noted. This booking for {order.code} did not hold {slot}.{note}")
         elif result.status == "wrong_code":
-            self.explain_work_code(message, order.code, "没有按这条原单登记预约，这次 CC 未释放其他预约。")
+            self.explain_work_code(message, order.code, "No booking was recorded from that message. This CC did not release any other booking.")
         elif result.status == "unmatched":
             self.reply(message, unknown)
         elif result.status == "cancelled_outcall":
-            self.reply(message, "已取消这笔外出单，并释放出发占用的时段。")
+            self.reply(message, "Outcall cancelled. The time held for travel has been released.")
         elif result.status == "cancelled_pending":
-            self.reply(message, "已取消这笔尚未开始的续时。")
+            self.reply(message, "The extension was cancelled before it started.")
         elif result.status == "cancelled_room":
-            self.reply(message, "已取消这笔等待签到的预约。")
+            self.reply(message, "The booking awaiting check-in has been cancelled.")
         elif result.status == "inactive":
-            self.reply(message, f"{result.booking.code} 的预约 #{result.booking.id} 已不占用时段。")
+            self.reply(message, f"Booking #{result.booking.id} for {result.booking.code} no longer holds a time slot.")
         elif result.status in ("cancelled", "partial"):
             booking = result.booking
-            note = "同单其他编号仍保留。" if result.status == "partial" else ""
-            self.reply(message, f"已取消 {booking.code} 的预约 #{booking.id}，已释放 {interval(booking)}。{note}")
+            note = " The other codes on this booking are still reserved." if result.status == "partial" else ""
+            self.reply(message, f"Booking #{booking.id} for {booking.code} has been cancelled. Time released: {interval(booking)}.{note}")
 
     def observe_outcall(self, message, text, *, edited=False):
         dispatch_text = text or (message.get("caption") or "").strip()
@@ -7564,13 +7561,13 @@ class BookingBot:
         if result.status == "ambiguous":
             if checkin:
                 self.review_unhandled_work_signal(message)
-            self.reply(message, "本群有多笔待确认订单，请直接回复对应原单。")
+            self.reply(message, "Several bookings are awaiting confirmation in this group. Reply directly to the original booking you mean.")
         elif result.status == "source_conflict":
             if checkin:
                 self.review_unhandled_work_signal(message)
-            self.reply(message, "这条外出原单已有不同的登记，请负责人核对。")
+            self.reply(message, "This outcall already has a different booking on record. Please ask the person in charge to check it.")
         elif result.status == "conflict":
-            self.reply(message, f"{result.booking.code} 已登记，时间与已有预约或 OVN 预留时间冲突，请核对。")
+            self.reply(message, f"Booking recorded for {result.booking.code}. Please check the time: it overlaps an existing booking or an overnight hold.")
         return result.status != "unmatched"
 
     def observe_extension(self, message, text):
@@ -7586,22 +7583,22 @@ class BookingBot:
             try:
                 minutes = duration_minutes(declaration)
             except OrderError as error:
-                self.reply(message, str(error))
+                self.reply(message, error.english)
                 return True
             status = self.db.queue_extension(chat, mid, topic, posted, minutes, declaration["amount"] or "")
             if status == "ambiguous":
-                self.reply(message, "这个群绑定了多个编号。请在该编号的独立工作群登记续时。")
+                self.reply(message, "This group is linked to multiple codes. Record the extension in the work group for that code.")
             return True
         reply = message.get("reply_to_message") or {}
         reply_mid = reply.get("message_id") if reply.get("chat", {}).get("id") == chat else None
         result = self.db.start_extension(chat, mid, topic, posted, reply_mid)
         if result.status == "ambiguous":
             self.review_unhandled_work_signal(message)
-            self.reply(message, "本群有多笔续时等待开始，请直接回复对应的续时原消息发 in。")
+            self.reply(message, "Several extensions are waiting to start. Reply “in” to the original extension message you mean.")
         elif result.status in ("started", "conflict"):
             booking = result.booking
-            note = " 与已有预约或 OVN 预留时间冲突，请核对。" if result.status == "conflict" else ""
-            self.reply(message, f"{booking.code} 续时已登记 · {interval(booking)}。{note}")
+            note = " Please check the time: it overlaps an existing booking or an overnight hold." if result.status == "conflict" else ""
+            self.reply(message, f"Extension recorded for {booking.code} · {interval(booking)}.{note}")
         return result.status != "unmatched"
 
     def observe_joint_outcall(self, message, *, edited=False):
@@ -7861,7 +7858,7 @@ class BookingBot:
             source["reply_to_message"] = anchor
         if not self._apply_work_order(source, edited=False):
             self.review_unhandled_work_signal(source)
-        self.reply(message, f"已记住你在本群的「{phrase}」。本次按原消息时间签到。")
+        self.reply(message, f"I saved “{phrase}” as your check-in phrase in this group and used your original message time for this check-in.")
         return True
 
     def observe_work_order(self, message, *, edited=False):
@@ -7943,17 +7940,17 @@ class BookingBot:
         if result.status == "unmatched":
             return False
         if result.status == "cancelled":
-            self.reply(message,f"已按编辑后的原单取消预约 #{result.booking.id} · {result.booking.code}。")
+            self.reply(message,f"Booking #{result.booking.id} for {result.booking.code} was cancelled based on the edited message.")
         elif result.status == "revised":
             item = result.booking
-            price = f"RM{item.amount}" if item.amount else "金额待定"
-            self.reply(message,f"已更新预约 #{item.id} · {item.code} · {_slot_range(item.start,item.end,duty_day(item.start))} · {price}")
+            price = f"RM{item.amount}" if item.amount else "amount pending"
+            self.reply(message,f"Booking updated: #{item.id} · {item.code} · {_slot_range(item.start,item.end,duty_day(item.start))} · {price}")
         elif result.status == "unclear":
-            self.reply(message,"未能从这次修改核实完整预约，请核对原消息中的编号、时间、时长和金额。原时段已保留。")
+            self.reply(message,"I could not verify the edited booking. Please check the code, start time, duration and amount in the original message. The original time is still reserved.")
         elif result.status == "conflict":
-            self.reply(message,"新时段与已有占位冲突，原预约已保留。请核对新时间。")
+            self.reply(message,"The new time overlaps an existing reservation. The original time is still reserved. Please check the new time.")
         elif result.status == "inactive":
-            self.reply(message,"请核对这笔预约的签到、结束或取消状态和新时间，原记录已保留。")
+            self.reply(message,"Please check whether this booking has started, ended or been cancelled, and confirm the new time. The original booking is still on record.")
         return True
 
     def _apply_work_order(self, message, *, edited):
@@ -8030,7 +8027,7 @@ class BookingBot:
                 try:
                     local_order = _shared_room_slot(body, codes[0], message["date"])
                 except OrderError as error:
-                    self.reply(message, str(error))
+                    self.reply(message, error.english)
                     return True
         local_order = local_order or self.db.different_room_order(message)
         if local_order:
@@ -8040,7 +8037,7 @@ class BookingBot:
             if result.status == "room_overlap":
                 self.reply(message, self.room_overlap_notice(local_order, result.booking))
             elif result.status == "conflict":
-                self.reply(message, f"{local_order.code} 的这个时段已有预约，请核对原单。")
+                self.reply(message, f"{local_order.code} already has a booking at this time. Please check the original message.")
             return True
         if not edited and not message.get("edit_date") and self.review_wrong_room_order(message, text):
             return False  # Review owns the mismatch notice; allow normal translation.
@@ -8057,11 +8054,11 @@ class BookingBot:
                 if result.status == "rescheduled":
                     booking = result.booking
                     slot = _slot_range(booking.start, booking.end, duty_day(booking.start))
-                    self.reply(message, f"已改时 · {booking.code} · {slot}")
+                    self.reply(message, f"Time updated · {booking.code} · {slot}")
                 elif result.status == "conflict":
-                    self.reply(message, "改时后与预约、OVN 预留或工作群已登记的占用时段冲突，原预约时间保留。")
+                    self.reply(message, "The new time overlaps a booking, an overnight hold or a time already held by the work group. The original time is still reserved.")
                 elif result.status in {"past", "inactive", "unmatched_group"}:
-                    self.reply(message, "这笔预约无法移到该时段，请核对原预约状态和新时间。")
+                    self.reply(message, "This booking could not be moved. Please check its current status and the new time.")
                 if result.status != "unmatched":
                     return True
         if _direct_worker_author(message) and message.get("date"):
@@ -8091,7 +8088,7 @@ class BookingBot:
             try:
                 compact = parse_compact_overnight(body, datetime.fromtimestamp(message["date"], MYT))
             except OrderError as error:
-                self.reply(message, str(error))
+                self.reply(message, error.english)
                 return True
             if compact:
                 self.record_work_overnight(message, compact)
@@ -8124,16 +8121,16 @@ class BookingBot:
                     result = self.db.record_work_pair(chat, mid, pair)
                     codes = " + ".join(pair.codes)
                     if result == "conflict":
-                        self.reply(message, f"{codes} 的原预约或详情不一致，未新增或改动时段。请核对原单。")
+                        self.reply(message, f"The details for {codes} do not match the original booking. No time slots were added or changed. Please check the original message.")
                     elif result == "inactive":
-                        self.reply(message, f"{codes} 原双人预约已释放，本条详单未重新占位。如需重订请发新的 Book 确认。")
+                        self.reply(message, f"The original booking for {codes} was released. These details did not reserve it again. Send a new Book confirmation to rebook.")
                     elif result == "wrong_group":
-                        self.reply(message, "这条双编号单未登记。请核对两个编号都已绑定，并在其中一人的工作群确认。")
+                        self.reply(message, "This booking was not recorded. Check that both codes are linked, then confirm in either person's work group.")
                     elif result == "pending":
-                        self.reply(message, f"{codes} 两人的时段已登记，金额待补。")
+                        self.reply(message, f"Time reserved for both codes ({codes}). The amount is still needed.")
                     return True
             except OrderError as error:
-                self.reply(message, str(error))
+                self.reply(message, error.english)
                 return True
         order_line = _ordinary_work_line(text, posted=message.get("date"))
         body = text or ((message.get("caption") or "").strip() if message.get("photo") else "")
@@ -8164,7 +8161,7 @@ class BookingBot:
             if ((target is not None or header["code"].isdigit()) and _direct_worker_author(message)
                     and self.db.is_destination(chat) and not self.db.is_source(chat, source_topic(message))
                     and not _NONBOOKING.search(text) and _BODY.fullmatch(header["body"])):
-                self.explain_work_code(message, header["code"].upper(), "这条预约未登记，请核对编号。")
+                self.explain_work_code(message, header["code"].upper(), "Booking not recorded. Please check the code.")
             return False
         if not _direct_worker_author(message) or _NONBOOKING.search(text):
             return True
@@ -8172,7 +8169,7 @@ class BookingBot:
             order = parse_order(order_line, datetime.fromtimestamp(message["date"], MYT))
         except OrderError as error:
             if not self.review_unbooked_work_order(message, review_text, "unparsed"):
-                self.reply(message, str(error))
+                self.reply(message, error.english)
             return True
         if order is not None and not order.overnight:
             result = self.db.reserve(chat, mid, order.code, order.start, order.minutes, order.amount, work_confirmed=True,
@@ -8182,7 +8179,7 @@ class BookingBot:
             if result.status == "room_overlap":
                 self.reply(message, self.room_overlap_notice(order, result.booking))
             elif result.status == "conflict" and not self.review_unbooked_work_order(message, review_text, "conflict"):
-                self.reply(message, f"{order.code} 的这个时段已有预约，本条未新增。请负责人核对原单。")
+                self.reply(message, f"{order.code} already has a booking at this time. No new booking was added. Please ask the person in charge to check the original message.")
         return True
 
     @staticmethod
@@ -8190,7 +8187,7 @@ class BookingBot:
         day = duty_day(order.start)
         current = _slot_range(order.start, order.start + timedelta(minutes=order.minutes or 60), day)
         previous = _slot_range(other.start, other.end, day)
-        return f"{order.code} 已按编号群原单登记 {current}。与已有预约 {previous} 撞期，请核对。"
+        return f"{order.code} is booked for {current} as requested in the work group. This overlaps the existing booking at {previous}. Please check both bookings."
 
     def observe_work_overnight(self, message):
         chat = message["chat"]["id"]
@@ -8199,21 +8196,21 @@ class BookingBot:
             return
         if self.db.get_route(lines[1]) != chat:
             if self.db.is_destination(chat):
-                self.reply(message, "这条过夜单的编号与本工作群绑定不符，未登记。请核对编号或工作群。")
+                self.reply(message, "Overnight booking not recorded. The code does not match this work group. Please check the code and group.")
             return
         try:
             order = parse_work_overnight(lines, datetime.fromtimestamp(message["date"], MYT))
         except OrderError as error:
-            self.reply(message, str(error))
+            self.reply(message, error.english)
             return
         self.record_work_overnight(message, order)
 
     def record_work_overnight(self, message, order):
         result = self.db.record_work_overnight(message["chat"]["id"], message["message_id"], order)
         if result == "wrong_group":
-            self.reply(message, "这条过夜单的编号与本工作群绑定不符，未登记。请核对编号或工作群。")
+            self.reply(message, "Overnight booking not recorded. The code does not match this work group. Please check the code and group.")
         if result == "conflict":
-            self.reply(message, f"{order.code} 的这个时段已有预约，本条未新增。请负责人核对原单。")
+            self.reply(message, f"{order.code} already has a booking at this time. No new booking was added. Please ask the person in charge to check the original message.")
 
     def observe_morning(self, message):
         text = message.get("text") or message.get("caption")
@@ -8270,14 +8267,14 @@ class BookingBot:
         except OrderError as error:
             if not manual and _passive_sp_order(message, text):
                 return
-            self.reply(message, str(error))
+            self.reply(message, str(error) if manual else error.english)
             return
         if order is None:
             if manual:
                 self.reply(message, "补登记格式：/record MM 5pm 680 1h")
             return
         if not manual and order.start < self.now().replace(second=0, microsecond=0):
-            self.reply(message, f"{order.code} 的开始时间已过，请核对日期和时间后重新下单。")
+            self.reply(message, f"The start time for {order.code} has passed. Please check the date and time and resend the booking.")
             return
         result = self.db.reserve(source, mid, order.code, order.start, order.minutes, order.amount,
                                  topic=source_topic(message), overnight=order.overnight, record_only=True, posted=message["date"],
@@ -8286,13 +8283,17 @@ class BookingBot:
         if manual and result.status == "matched":
             self.reply(message, f"这笔预约已登记 #{booking.id} · {booking.code} · {interval(booking)}。")
         elif result.status == "conflict":
-            self.reply(message, f"⛔ {order.code} 撞期。已有预约 #{booking.id}，{interval(booking)}。这笔未登记，请换时间。")
+            self.reply(message, f"⛔ {order.code} 撞期。已有预约 #{booking.id}，{interval(booking)}。这笔未登记，请换时间。" if manual else
+                       f"⛔ {order.code} is already booked for {interval(booking)} (#{booking.id}). Please choose another time.")
         elif result.status == "travelling":
-            self.reply(message, f"{order.code} 已出发外出，这个时段暂不可接单。")
+            self.reply(message, f"{order.code} 已出发外出，这个时段暂不可接单。" if manual else
+                       f"{order.code} has already left for an outcall and is unavailable at this time.")
         elif result.status == "no_route":
-            self.reply(message, f"编号 {order.code} 还没绑定工作群，请负责人先到对应群发 /bind {order.code}，再重新下单。")
+            self.reply(message, f"编号 {order.code} 还没绑定工作群，请负责人先到对应群发 /bind {order.code}，再重新下单。" if manual else
+                       f"{order.code} is not linked to a work group. Ask the person in charge to send /bind {order.code} in that group, then resend the booking.")
         elif result.status == "need_duration":
-            self.reply(message, f"{order.code} 这单要留多久？请编辑原订单，在金额后加 1h 或 90min 等实际时长，再安排。")
+            self.reply(message, f"{order.code} 这单要留多久？请编辑原订单，在金额后加 1h 或 90min 等实际时长，再安排。" if manual else
+                       f"How long should we reserve for {order.code}? Edit the original booking and add the duration after the amount, e.g. 1h or 90min.")
         elif manual and result.status == "new":
             self.reply(message, f"已补登记 #{booking.id} · {booking.code} · {interval(booking)}。")
 
@@ -8529,7 +8530,16 @@ class _LiveAvailabilityBoards:
                         AND {condition} AND prompt IS NULL AND retry_at<=?{current_question}""", (stamp+120,*key,stamp,*version)).rowcount:
                     continue
             try:
-                mid = self.client.send(row["chat"], row["question"], reply_to=row["mid"] if row["mid"]>0 else None,
+                if table == "early_bookings":
+                    question = _early_question(row["code"], datetime.fromtimestamp(row["scheduled"], MYT))
+                elif table == "shift_clarifications":
+                    proposed = datetime.fromtimestamp(row["until"], MYT) if row["until"] is not None else None
+                    question = _confirm_shift_text(_slot_time(proposed, date.fromisoformat(row["day"])) if proposed else None)
+                elif table == "room_delays":
+                    question = DELAY_QUESTION
+                else:
+                    question = _dispatch_question(row["hours"], row["venue"], row["base"])
+                mid = self.client.send(row["chat"], question, reply_to=row["mid"] if row["mid"]>0 else None,
                                        message_thread_id=row["topic"] or None, require_reply=True)
             except SendRejected as error:
                 retry = stamp + max(60,error.retry_after or 0) if error.code == 429 else row[expiry]
@@ -8933,7 +8943,8 @@ def install(bot, owner_id=None):
                 except Exception:
                     log.exception("按消息顺序处理预约失败。")
                     if data.get("text") and group(data) and db.is_destination(data["chat"]["id"]):
-                        prepared.send(data["chat"]["id"], "这条消息未能核实，请负责人检查预约记录。",
+                        prepared.send(data["chat"]["id"], "这条消息未能核实，请负责人检查预约记录。" if data["text"].startswith("/") else
+                                      "I could not verify this message. Please ask the person in charge to check the booking record.",
                                       reply_to=data["message_id"])
                 message._prepared_booking = prepared
             result = process_updates(updates)

@@ -19,7 +19,7 @@ class EarlyBookingTest(unittest.TestCase):
         board.ask_pending_delays(at(13, 1))
         question = self.wire.call_args.args[1]
         self.assertEqual(question["chat_id"], fixture.ROOMS["222"])
-        self.assertIn("1:15pm 预约待确认", question["text"])
+        self.assertEqual(question["text"], "222 · Can you start early for the 1:15pm booking?")
         self.wire.reset_mock()
         board.ask_pending_delays(at(13, 2))
         self.wire.assert_not_called()
@@ -27,6 +27,12 @@ class EarlyBookingTest(unittest.TestCase):
 
     def free(self, hour, minute=0):
         return "222" in self.db.available_codes(at(hour, minute), 1)
+
+    def test_queued_question_from_an_older_release_is_sent_in_english(self):
+        self.book()
+        with self.db._write() as db:
+            db.execute("UPDATE early_bookings SET question = '请问可以提早接吗？'")
+        self.ask()
 
     def test_timeout_updates_availability_and_list(self):
         self.book()
