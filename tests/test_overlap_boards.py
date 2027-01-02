@@ -172,3 +172,17 @@ class OverlapBoardsTest(unittest.TestCase):
                 if notices:
                     self.assertIn(f"overlaps by {minutes} minutes", notices[0])
                 self.assertEqual(len(self.db.upcoming(code, self.now)), (index+1)*2)
+
+    def test_notice_identifies_original_and_links_only_to_its_room_message(self):
+        code, room = "268", -1001234567890
+        self.db.set_route(code, room)
+        old_mid = self.post(room, "268 10pm 300 1h").message.json["message_id"]
+        new_mid = self.post(room, "268 940pm 330 1h").message.json["message_id"]
+        old = self.db.lookup(room, old_mid)
+        new = self.db.lookup(room, new_mid)
+        self.boards.remind_booking_overlaps(self.now)
+        notice, = [text for (dest, _), text in self.pages.items() if dest == room and text.startswith("⚠️")]
+        self.assertIn(f"Original booking #{old.id} · 10pm-11pm · RM300", notice)
+        self.assertIn(f"https://t.me/c/1234567890/{old_mid}", notice)
+        self.assertIn(f"New booking #{new.id} · 9.40pm-10.40pm · RM330", notice)
+        self.assertIn("Overlap: 10pm-10.40pm", notice)
