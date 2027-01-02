@@ -116,7 +116,7 @@ class TestWorkOvernight(unittest.TestCase):
         self.assertEqual(self.count(), 0)
         self.wire.assert_not_called()
         self.original(CONFIRMATION.replace('T71', 'T99'))
-        self.assertIn('绑定不符', self.wire.call_args.args[1]['text'])
+        self.assertIn('does not match this work group', self.wire.call_args.args[1]['text'])
         self.assertEqual(self.count(), 0)
 
     def test_time_resolution_uses_original_message_and_duty_day(self):
@@ -148,7 +148,7 @@ class TestWorkOvernight(unittest.TestCase):
     def test_overlapping_ordinary_order_stays_intact_and_conflict_does_not_revive(self):
         self.host.dispatch('/record T71 11pm 7 1h', chat=SOURCE, owner=True, forum=False)
         self.original()
-        self.assertIn('已有预约', self.wire.call_args.args[1]['text'])
+        self.assertIn('already has a booking', self.wire.call_args.args[1]['text'])
         self.assertEqual(self.report(), [])
         self.assertTrue(self.db.cancel(self.db.lookup(SOURCE, 1).id))
         self.wire.reset_mock()
@@ -173,7 +173,7 @@ class TestWorkOvernight(unittest.TestCase):
         self.assertTrue(self.db.has_work_confirmation(GROUP, 3))
         self.assertEqual(self.report()[0].service, service)
         self.original(repost.replace('transport', ''), mid=4)
-        self.assertIn('已有预约', self.wire.call_args.args[1]['text'])
+        self.assertIn('already has a booking', self.wire.call_args.args[1]['text'])
         self.assertEqual(self.count(), 1)
         self.assertTrue(self.db.cancel(bid))
         self.original(repost)
@@ -207,7 +207,7 @@ class TestWorkOvernight(unittest.TestCase):
         self.assertEqual(self.db.overnight_starts(NOW), [('T71', '🇹🇭', int(first.end.timestamp()))])
         self.assertEqual(self.report(), [])
 
-    def test_work_ordinary_filters_messages_and_preserves_sp_topic_in_dual_role(self):
+    def test_work_ordinary_filters_messages_and_uses_room_in_dual_role(self):
         self.db.set_route('T72', -18)
         for extra in ({'sender_chat':{'id':GROUP}}, {'from':{'id':3,'is_bot':True}},
                       {'sender_business_bot':{'id':7}}, {'via_bot':{'id':7}},
@@ -218,16 +218,14 @@ class TestWorkOvernight(unittest.TestCase):
         self.original('T71 12am 250', chat=-44)
         self.assertEqual(self.count(), 0)
         self.wire.assert_not_called()
-        self.original('T72 12am 250')
-        self.assertIn('绑定不符', self.wire.call_args.args[1]['text'])
-        self.wire.reset_mock()
+        self.original('T72 12am 250', mid=5)
+        self.assertEqual(self.db.lookup(GROUP, 5).amount, '')
         self.db.add_source(GROUP, topic=4)
-        self.original('T71 12am 250', mid=6, topic=4)
+        self.original('T71 1am 250', mid=6, topic=4)
         self.assertEqual(self.db.lookup(GROUP, 6).target_chat, GROUP)
-        self.assertEqual(self.translated[-1], 'T71 12am 250')
-        self.wire.assert_not_called()
-        self.original('T72 12am 250', mid=7, topic=4)
-        self.assertEqual(self.db.lookup(GROUP, 7).target_chat, -18)
+        self.original('T72 2am 250', mid=7, topic=4)
+        later = self.db.lookup(GROUP, 7)
+        self.assertEqual((later.target_chat, later.code, later.amount), (GROUP, 'T71', ''))
         self.wire.assert_not_called()
 
     def test_sp_order_is_silent_and_blocks_one_hour_in_both_groups(self):
@@ -284,7 +282,7 @@ class TestWorkOvernight(unittest.TestCase):
         self.original('T71 12am 250', mid=15, chat=-42)
         self.wire.assert_not_called()
         self.original('T71 12am 250 2h', mid=13)
-        self.assertIn('已有预约', self.wire.call_args.args[1]['text'])
+        self.assertIn('already has a booking', self.wire.call_args.args[1]['text'])
         self.assertEqual(self.count(), 1)
         self.assertTrue(self.db.cancel(first.id))
         self.original('T71 12am 250', mid=12)

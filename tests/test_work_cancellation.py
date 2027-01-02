@@ -19,7 +19,7 @@ class TestWorkCancellation(unittest.TestCase):
         self.original('T71 1am 250', mid=3)
         bid = self.db.lookup(work.GROUP, 2).id
         self.cancel(2, 10, ' Cc ', quote={'text': '12am'})
-        self.assertIn('已取消 T71', self.wire.call_args.args[1]['text'])
+        self.assertIn('for T71 has been cancelled', self.wire.call_args.args[1]['text'])
         self.assertEqual(self.translated[-1], ' Cc ')
         self.assertEqual(self.db.get(bid).state, 'cancelled')
         self.assertEqual(self.db.lookup(work.GROUP, 3).state, 'sent')
@@ -29,9 +29,9 @@ class TestWorkCancellation(unittest.TestCase):
         self.cancel(2, 10, ' Cc ')
         self.wire.assert_not_called()
         self.cancel(2, 13, '取消')
-        self.assertIn('已不占用时段', self.wire.call_args.args[1]['text'])
+        self.assertIn('no longer holds a time slot', self.wire.call_args.args[1]['text'])
         self.cancel(10, 14, '取消')  # replying to the cancellation itself
-        self.assertIn('未释放', self.wire.call_args.args[1]['text'])
+        self.assertIn('No time slot was released', self.wire.call_args.args[1]['text'])
         self.assertEqual(self.db.get(replacement.id).state, 'sent')
 
     def test_release_overnight_by_source_restores_availability_and_detail(self):
@@ -62,16 +62,16 @@ class TestWorkCancellation(unittest.TestCase):
         self.assertEqual(self.wire.call_args.args[1]['chat_id'], 81)
         self.assertEqual(self.db.get(bid).state, 'sent')
         self.cancel(2, 30, original_chat=-90)
-        self.assertIn('未释放', self.wire.call_args.args[1]['text'])
+        self.assertIn('No time slot was released', self.wire.call_args.args[1]['text'])
         self.cancel(3, 31)
-        self.assertIn('未释放', self.wire.call_args.args[1]['text'])
+        self.assertIn('No time slot was released', self.wire.call_args.args[1]['text'])
         self.original('取消', mid=32, reply_to_message={'chat':{'id':work.GROUP},'message_id':19,
                       'text':f'预约 #{bid} · T71', 'from':{'is_bot':True}})
         self.assertEqual(self.db.get(bid).state, 'sent')
         self.db.set_route('T72', work.GROUP)
         self.db.set_route('T71', -29)
         self.cancel(2, 33)
-        self.assertIn('未释放', self.wire.call_args.args[1]['text'])
+        self.assertIn('No time slot was released', self.wire.call_args.args[1]['text'])
         self.assertEqual(self.db.get(bid).state, 'sent')
 
     def test_quoted_dispatch_with_no_booking_never_proposes_another_slot(self):
@@ -97,6 +97,14 @@ class TestWorkCancellation(unittest.TestCase):
         self.assertIn('已变', self.db.resolve_cc_trial(case, proposed, later))
         self.assertEqual(self.db.get(proposed).state, 'sent')
 
+    def test_unmatched_native_cc_with_shared_order_mirror_and_room_reply(self):
+        for mid, quoted_text in enumerate(('T71 T72 3p 550 1h 10pm', 'T71 mirror rm260', 'R'), 20):
+            target = {'chat': {'id': work.GROUP}, 'message_id': mid, 'text': quoted_text}
+            for _ in range(2):
+                self.original('Cc', mid=mid + 30, reply_to_message=target)
+        rows = self.db._db.execute('SELECT decision, proposed FROM cc_trials ORDER BY mid')
+        self.assertEqual([tuple(row) for row in rows], [('review', None)] * 3)
+
     def test_historic_sp_delivery_anchor_and_worker_receipt_both_remain_valid(self):
         self.original('T71 12am 250', mid=2, chat=work.SOURCE)
         row = self.db.lookup(work.SOURCE, 2)
@@ -106,7 +114,7 @@ class TestWorkCancellation(unittest.TestCase):
         self.cancel(321, 700, 'cc')
         self.assertEqual(self.db.get(row.id).state, 'cancelled')
         self.cancel(10, 701, '取消')
-        self.assertIn('已不占用时段', self.wire.call_args.args[1]['text'])
+        self.assertIn('no longer holds a time slot', self.wire.call_args.args[1]['text'])
         self.assertTrue(self.db.has_work_confirmation(work.GROUP, 10))
 
     def test_redelivery_of_legacy_sp_orders_never_sends_or_releases_them(self):
@@ -135,21 +143,21 @@ class TestWorkCancellation(unittest.TestCase):
                                  (-mid,code,start,start+28800,price,dest,mid)).lastrowid
                 cn.execute('INSERT INTO ovn_order_members VALUES(?,?)', (bid,'fixture'))
         self.cancel(10, 15)
-        self.assertIn('同单其他编号仍保留', self.wire.call_args.args[1]['text'])
+        self.assertIn('The other codes on this booking are still reserved', self.wire.call_args.args[1]['text'])
         remaining, = self.report()
         self.assertEqual((remaining.codes,remaining.total,remaining.status), (('T72',),120,'部分取消'))
         self.original('T71 11pm 120', mid=20)
         with self.db._write() as cn:  # deliberately inconsistent legacy anchors must never select one
             cn.execute('UPDATE bookings SET target_message=10 WHERE source_chat=? AND source_message=20',(work.GROUP,))
         self.cancel(10, 21)
-        self.assertIn('未释放', self.wire.call_args.args[1]['text'])
+        self.assertIn('No time slot was released', self.wire.call_args.args[1]['text'])
         self.assertEqual(self.db.lookup(work.GROUP,20).state,'sent')
 
     def test_unknown_reply_during_send_is_final_for_that_command_and_requires_new_reply(self):
         row = self.db.reserve(work.SOURCE,3,'T71',work.NOW,60,'10').booking
         self.assertTrue(self.db.claim(row.id))
         self.cancel(121, 200)
-        self.assertIn('稍后重试', self.wire.call_args.args[1]['text'])
+        self.assertIn('try again shortly', self.wire.call_args.args[1]['text'])
         self.assertTrue(self.db.mark_sent(row.id,121))
         self.cancel(121, 200)
         self.assertEqual(self.db.get(row.id).state, 'sent')
@@ -167,4 +175,4 @@ class TestWorkCancellation(unittest.TestCase):
         self.assertFalse(self.db.mark_uncertain(row.id))
         self.assertEqual(self.db.get(row.id).state, 'cancelled')
         self.cancel(50, 62)
-        self.assertIn('已不占用时段', self.wire.call_args.args[1]['text'])
+        self.assertIn('no longer holds a time slot', self.wire.call_args.args[1]['text'])

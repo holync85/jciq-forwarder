@@ -4,7 +4,7 @@ import os
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -145,6 +145,115 @@ class TestOvernightBook(unittest.TestCase):
         self.db.observe_overnight_reference(row)
         self.assertEqual(len(self.db.overnight_reference_slots('280', now.date()+timedelta(days=1))),1)
 
+    def test_midnight_time_before_code_blocks_only_the_named_business_day(self):
+        posted = datetime(2027, 1, 1, 22, 24, tzinfo=booking.MYT)
+        day = date(2027, 1, 2)
+        start = datetime(2027, 1, 3, 0, tzinfo=booking.MYT)
+        self.db.set_route('251', ROOM)
+        self.db.bind_overnight_reference_group(-501)
+        original = dict(chat={'id': -501}, date=int(posted.timestamp()), message_id=20,
+                        text='明天 2/1\n12am 251 1020+80 12h 4s')
+        self.db.observe_overnight_reference(dict(chat=original['chat'], pinned_message=original))
+        self.db.observe_overnight_reference(original)
+        self.assertEqual([tuple(r) for r in self.db.overnight_reference_slots('251', day)],
+                         [(int(start.timestamp()), 720)])
+        self.assertFalse(self.db.overnight_reference_slots('251', start.date()))
+        for text in ('2/1 12am 251 1020+80 12h 4s?', '2/1 12am 251 1020+80 12h 4s wait',
+                     '2/1 12am 251 1020+80', '2/1 12am 251 1020+80 12h 4s cc'):
+            self.assertFalse(booking._dated_reference_rows(text, posted))
+        self.db.observe_overnight_reference(dict(original, message_id=21, text='cc', reply_to_message=original))
+        self.assertFalse(self.db.overnight_reference_slots('251', day))
+
+    def test_confirmed_overnights_fill_original_slots_independently(self):
+        stamp = datetime(2027, 1, 2, 11, tzinfo=booking.MYT)
+        booking.datetime.now.return_value = stamp
+        for code in ('251', '900'):
+            self.db.set_route(code, ROOM)
+        self.db.bind_overnight_reference_group(-501)
+        def post(mid, text, **fields):
+            msg = dict(chat={'id': -501}, date=int(stamp.timestamp()) + mid,
+                       message_id=mid, text=text, **fields)
+            self.db.observe_overnight_reference(msg)
+            return msg
+        def report():
+            self.private(OWNER, '/ovndates 4/1')
+            free, booked = self.wire.call_args.args[1]['text'].split('OVN Booking')
+            self.assertNotIn('251', free)
+            self.assertNotIn('900', free)
+            return booked.strip().splitlines()
+        group = post(10, '4/1 的 251 和 900 都确认包夜，时间待补')
+        self.assertEqual(report(), ['251👉时间待补', '900👉时间待补'])
+        post(11, '10pm', reply_to_message=group)
+        self.assertEqual(report(), ['251👉时间待补', '900👉时间待补'])
+        update = post(12, '251 11pm 8h', reply_to_message=group)
+        self.assertEqual(report(), ['251👉11pm', '900👉时间待补'])
+        post(13, '4/1 900 9pm')
+        post(14, '改到 凌晨12点', reply_to_message=update)
+        post(15, '900 4/1 9pm OVN')
+        self.db.observe_overnight_reference(update)
+        self.db.observe_overnight_reference(dict(chat=group['chat'], pinned_message=group))
+        rows = self.db._db.execute('SELECT mid,code,starts,minutes FROM ovn_reference_slots ORDER BY code').fetchall()
+        self.assertEqual([tuple(r) for r in rows], [
+            (10, '251', int(datetime(2027, 1, 5, 0, tzinfo=booking.MYT).timestamp()), 480),
+            (10, '900', int(datetime(2027, 1, 4, 21, tzinfo=booking.MYT).timestamp()), None)])
+        self.assertEqual(len(report()), 2)
+
+    def test_confirm_reply_to_inquiry_then_fill_time(self):
+        stamp = datetime(2027, 1, 2, 12, tzinfo=booking.MYT)
+        self.db.set_route('251', ROOM)
+        self.db.set_route('900', ROOM)
+        self.db.bind_overnight_reference_group(-501)
+        def post(mid, text, reply=None):
+            message = dict(chat={'id': -501}, message_id=mid, date=int(stamp.timestamp())+mid,
+                           text=text, reply_to_message=reply)
+            self.db.observe_overnight_reference(message)
+            return message
+        inquiry = post(1, '251 4/1 ovn ada sis?')
+        post(2, '11pm', inquiry)
+        post(3, '+多一个900', inquiry)
+        post(4, '251 4/1 OVN not confirmed')
+        self.assertFalse(self.db._db.execute('SELECT 1 FROM ovn_reference_slots').fetchone())
+        confirm = post(5, 'confirmed', inquiry)
+        post(6, '+多一个900', confirm)
+        post(7, '11pm', inquiry)
+        post(8, '改到 10pm', confirm)
+        rows = self.db._db.execute('SELECT mid,code,starts FROM ovn_reference_slots ORDER BY code').fetchall()
+        self.assertEqual([tuple(r) for r in rows], [(1, '251', int(stamp.replace(day=4,hour=22).timestamp())),
+                                                    (6, '900', None)])
+
+    def test_standalone_time_requires_a_unique_pending_overnight(self):
+        date_sent = int(datetime(2027, 1, 2, 12, tzinfo=booking.MYT).timestamp())
+        self.db.bind_overnight_reference_group(-501)
+        self.db.set_route('251', ROOM)
+        def post(mid, text, **fields):
+            self.db.observe_overnight_reference(dict(chat={'id': -501}, date=date_sent+mid,
+                message_id=mid, text=text, **fields))
+        post(11, '4/1 confirmed ovn 251 time pending')
+        post(12, '251 9pm')
+        post(13, '251 5/1 确认包夜 时间还没定')
+        post(14, '251 11pm')
+        rows = self.db._db.execute('SELECT mid,starts FROM ovn_reference_slots ORDER BY mid').fetchall()
+        self.assertEqual([tuple(r) for r in rows], [(11, int(datetime(2027,1,4,21,tzinfo=booking.MYT).timestamp())),
+                                                   (13, None)])
+        post(13, '251 5/1 确认包夜 晚上11点半', edit_date=date_sent+15)
+        self.assertEqual([tuple(r) for r in self.db.overnight_reference_slots('251', date(2027,1,5))],
+                         [(int(datetime(2027,1,5,23,30,tzinfo=booking.MYT).timestamp()), None)])
+
+    def test_dated_sections_without_roster_and_duplicate_source(self):
+        stamp = datetime(2027, 1, 2, 11, tzinfo=booking.MYT)
+        booking.datetime.now.return_value = stamp
+        self.db.set_route('251', ROOM)
+        self.db.bind_overnight_reference_group(-501)
+        message = dict(chat={'id':-501}, date=int(stamp.timestamp()), message_id=100,
+                       text='2/1 251 OVN')
+        self.db.observe_overnight_reference(message)
+        self.db.observe_overnight_reference(dict(message, message_id=101, text='2/1 251 11pm OVN 8h'))
+        self.private(OWNER, '/ovndates 2/1')
+        available, booked = self.wire.call_args.args[1]['text'].split('OVN Booking')
+        self.assertIn('名单待确认', available)
+        self.assertNotIn('251', available)
+        self.assertEqual(booked.strip(), '251👉11pm')
+
     def test_worker_overnight_calendar_across_new_year_departure_and_return(self):
         now = datetime(2027, 1, 1, 1, tzinfo=booking.MYT)
         booking.datetime.now.return_value = now
@@ -187,7 +296,7 @@ class TestOvernightBook(unittest.TestCase):
         self.db.observe_overnight_reference(dict(original,message_id=13,text='Out 1'))
         self.assertTrue(self.private(OWNER, '/Ovndates 4/1'))
         result = self.wire.call_args.args[1]['text']
-        self.assertEqual(result.splitlines(), ['04/01/2027 · OVN（预计）', '🇲🇾 MM', '🇹🇭 265/908'])
+        self.assertEqual(result.splitlines(), ['04/01/2027 · OVN Available（预计）', '🇲🇾 MM', '🇹🇭 265/908', '', 'OVN Booking', '暂无'])
         self.assertFalse(self.db.overnight_reference_slots('251', day+timedelta(days=4)))
         self.private(OWNER, '/ovn 251 4/1')
         self.assertEqual(self.wire.call_args.args[1]['text'].splitlines()[1:], ['已 OUT。'])
@@ -198,10 +307,14 @@ class TestOvernightBook(unittest.TestCase):
         self.assertIn('🇲🇾🇹🇭 251', result)
         self.db.observe_overnight_reference(dict(original,message_id=15,text='251 4/1 11pm 8h ic ovn 750'))
         self.private(OWNER, '/Ovndates 4/1')
-        self.assertNotIn('251', self.wire.call_args.args[1]['text'])
+        available, booked = self.wire.call_args.args[1]['text'].split('OVN Booking')
+        self.assertNotIn('251', available)
+        self.assertIn('🇲🇾🇹🇭 251👉11pm', booked)
         self.db.observe_overnight_reference(dict(original,message_id=16,text='251 4/1 OUT'))
         self.private(OWNER, '/Ovndates 4/1')
-        self.assertNotIn('251', self.wire.call_args.args[1]['text'])
+        available, booked = self.wire.call_args.args[1]['text'].split('OVN Booking')
+        self.assertNotIn('251', available)
+        self.assertIn('🇲🇾🇹🇭 251👉11pm', booked)
         self.assertTrue(self.host.dispatch('/OVNDATES@testbot 31/2', chat=-501))
         self.assertIn('请发 /Ovndates', self.wire.call_args.args[1]['text'])
 
