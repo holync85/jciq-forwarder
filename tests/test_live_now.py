@@ -58,6 +58,30 @@ class LiveNowTest(unittest.TestCase):
         self.assertRegex(free[402], r'1\.02(?:\.40)?pm-4pm  free')
         self.assertIn('4pm-5pm  booking', free[402])
 
+    def test_relative_room_booking_refreshes_existing_boards_without_checkin(self):
+        from test_source_topics import datetime as telegram_clock
+
+        room = -1009000900
+        with patch.dict(fixture.ROOMS, {'900': room}):
+            self.db.set_route('900', room)
+            sent = at(18, 32)
+            self.db.import_duty(fixture.fixture.DAY, ['900'], int(sent.timestamp()), 2, int(sent.timestamp()))
+            booking.datetime.now.return_value = telegram_clock.now.return_value = sent
+            self.query('/now', 30, 401)
+            self.query('/list 900', 31, 402)
+            self.db.availability_changed.clear()
+            order = '900 15min 250\n华人生客\ncash'
+            msg = self.post('900', 32, order, sent)
+            self.assertTrue(self.db.availability_changed.is_set())
+            self.post('900', 33, 'Ok', sent, sender=fixture.WORKER, reply_to_message=msg)
+            self.post('900', 32, order, sent)
+            row, = self.db.upcoming('900', at(18, 34))
+            self.assertEqual((row.start, row.end, row.amount), (at(18, 47), at(19, 47), '250'))
+            changed = dict(self.edits(at(18, 34)))
+            self.assertIn('900👉7:47pm', changed[401])
+            self.assertIn('6.47pm-7.47pm  booking', changed[402])
+            self.assertNotIn('working', changed[402])
+
     def test_unquoted_checkout_for_booked_room(self):
         self.check_room_boards('263', 'In', 'Out', with_order=True)
 

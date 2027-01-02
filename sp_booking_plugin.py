@@ -1310,7 +1310,7 @@ _WORK_PAYMENT_NOTE = (
     r"credit card|debit card|刷卡|e-?wallet|电子钱包|電子錢包"
 )
 _WORK_CLIENT_NOTE = (
-    r"(?:(?:中国人|中國人|华人|華人)[ \t]*)?(?:熟客|老客人?|回头客|回頭客)|"
+    r"(?:(?:中国人|中國人|华人|華人)[ \t]*)?(?:生客|新客|熟客|老客人?|回头客|回頭客)|"
     r"(?:regular|returning|repeat) customer"
 )
 _WORK_ORDER_NOTE = re.compile(rf"{_WORK_PAYMENT_NOTE}|{_WORK_CLIENT_NOTE}", _FLAGS)
@@ -1339,6 +1339,12 @@ def _is_work_order_note(line):
 _ARRIVAL_LAST = re.compile(
     rf"(?P<code>{_CODE})\s+(?:rm\s*)?(?P<price>[1-9]\d{{1,5}})\s+"
     r"(?P<hour>\d{1,2})[.:](?P<minute>[0-5]\d)\s*(?P<period>am|pm)?\s*到", _FLAGS)
+
+
+_RELATIVE_ROOM_START = re.compile(
+    r"(?P<code>[0-9]{2,4}|MM)\s+(?P<delay>[1-9]\d?)\s*min(?:s|utes?)?\s+"
+    r"(?:rm\s*)?(?P<price>[1-9]\d{1,5})"
+    r"(?:\s+(?P<hours>[1-9]\d?)\s*(?:hr?s?|hours?)(?:\s*[1-9]\d?s)?)?", _FLAGS)
 
 
 _RELATIVE_PACKAGE_LAST = re.compile(
@@ -1380,27 +1386,35 @@ def _stacked_room_order(text):
     return f"{code} {clock} {price}"
 
 
-def _ordinary_work_line(text, *, allow_source=True, posted=None):
-    """Normalize an ordinary native work order for the shared booking parser."""
+def _work_order_lines(text):
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     while len(lines) > 1 and _is_work_order_note(lines[-1]):
         lines.pop()
+    return lines
+
+
+def _relative_room_line(lines, posted):
+    if type(posted) is not int:
+        return None
+    body = " ".join(lines)
+    match = _RELATIVE_ROOM_START.fullmatch(body) or _RELATIVE_PACKAGE_LAST.fullmatch(body)
+    if match:
+        sent = datetime.fromtimestamp(posted, MYT).replace(second=0, microsecond=0)
+        start = sent + timedelta(minutes=int(match["delay"]))
+        duration = f" {match['hours']}h" if match["hours"] else ""
+        return f"{match['code']} {start:%Y-%m-%d %H:%M} {match['price']}{duration}"
+
+
+def _ordinary_work_line(text, *, allow_source=True, posted=None):
+    """Normalize an ordinary native work order for the shared booking parser."""
+    lines = _work_order_lines(text)
     if allow_source and len(lines) == 5:
         stacked = _stacked_room_order("\n".join(lines))
         if stacked:
             return stacked
-    relative = re.fullmatch(
-        r"([0-9]{2,4}|MM)\s+([1-9]\d?)\s*min(?:utes?)?\s+(?:rm\s*)?([1-9]\d{1,5})"
-        r"\s+([1-9]\d?)\s*(?:hr?s?|hours?)\s*[1-9]\d?s(?:\s*\n(?:华人生客|華人生客))?",
-        "\n".join(lines), _FLAGS)
-    trailing = _RELATIVE_PACKAGE_LAST.fullmatch(" ".join(lines))
-    if trailing and type(posted) is int:
-        sent = datetime.fromtimestamp(posted, MYT).replace(second=0, microsecond=0)
-        start = sent + timedelta(minutes=int(trailing["delay"]))
-        return f"{trailing['code']} {start:%Y-%m-%d %H:%M} {trailing['price']} {trailing['hours']}h"
-    if relative and type(posted) is int:
-        start = datetime.fromtimestamp(posted, MYT).replace(second=0, microsecond=0) + timedelta(minutes=int(relative[2]))
-        return f"{relative[1]} {start:%Y-%m-%d %H:%M} {relative[3]} {relative[4]}h"
+    relative = _relative_room_line(lines, posted)
+    if relative:
+        return relative
     package = _WORK_CODE_CLOCK_PACKAGE.fullmatch("\n".join(lines))
     if package:
         return f"{package['code']} {package['clock']} {package['price']} {package['duration']}{package['unit']}"
@@ -3467,14 +3481,14 @@ class Ledger:
                 order = _shared_room_slot(row["body"], row["code"], row["posted"])
                 menu = _menu_booking(row["body"],row["posted"])
                 order = order or menu
-                trailing = _RELATIVE_PACKAGE_LAST.fullmatch(" ".join(row["body"].split()))
-                if not order and (trailing or row["rejected_mid"] is not None or _stacked_room_order(row["body"])):
-                    line = _ordinary_work_line(row["body"], posted=row["posted"])
+                relative = _relative_room_line(_work_order_lines(row["body"]), row["posted"])
+                if not order and (relative or row["rejected_mid"] is not None or _stacked_room_order(row["body"])):
+                    line = relative or _ordinary_work_line(row["body"], posted=row["posted"])
                     order = parse_order(line, datetime.fromtimestamp(row["posted"], MYT)) if line else None
             except OrderError:
                 continue
             if order and order.code == row["code"] and not order.overnight and (
-                    order.start > now or ((trailing or menu) and now < order.start + timedelta(seconds=CHECKIN_GRACE_SECONDS))):
+                    order.start > now or ((relative or menu) and now < order.start + timedelta(seconds=CHECKIN_GRACE_SECONDS))):
                 self.reserve(row["chat"], row["mid"], order.code, order.start, order.minutes, order.amount,
                              work_confirmed=True, room_priority=True, recover=True, posted=row["posted"], topic=row["topic"])
 

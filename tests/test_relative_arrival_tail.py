@@ -37,3 +37,20 @@ class RelativeArrivalTest(unittest.TestCase):
         self.db.restore_future_room_slots(self.sent + timedelta(minutes=21))
         self.db.restore_future_room_slots(self.sent + timedelta(minutes=22))
         self.check_slot()
+
+    def test_short_eta_recovery_uses_original_time_and_obeys_later_cancellation(self):
+        self.prepare_room()
+        stamp = int(self.sent.timestamp())
+        original = {"chat": {"id": self.room, "type": "supergroup"}, "message_id": 42,
+                    "date": stamp, "from": {"id": 9}, "text": "268 15min 250\n华人生客\ncash"}
+        self.db.track_order_input(original)
+        self.db.restore_future_room_slots(self.sent + timedelta(minutes=16))
+        self.db.restore_future_room_slots(self.sent + timedelta(minutes=17))
+        row, = self.db.upcoming("268", self.sent)
+        start = self.sent.replace(second=0) + timedelta(minutes=15)
+        self.assertEqual((row.start, row.end, row.amount), (start, start + timedelta(hours=1), "250"))
+
+        self.db.track_order_input(dict(original, message_id=50))
+        self.db.track_order_input(dict(original, message_id=51, text="CC"))
+        self.db.restore_future_room_slots(self.sent)
+        self.assertIsNone(self.db.lookup(self.room, 50))
