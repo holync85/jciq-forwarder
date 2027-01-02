@@ -209,10 +209,38 @@ def _local_opening_clock(text, day):
     return _resume_clock(f"{hour}:{report['m'] or '00'}{meridiem}", day)
 
 
+# Remove only a greeting or sign-off around the report. Keep every substantive
+# clause, including negations, tomorrow's date and references to another worker.
+_ROOM_ADDRESS = re.compile(
+    r"^(?:boss|老板|老闆|เจ้านาย|bos|sir|ma['’]?am)(?:\s*[,，:：]\s*|\s+)", re.I)
+_ROOM_SIGNOFF = re.compile(
+    r"(?:\s*[,，。.!！]\s*|\s+)(?:thanks?(?: you)?|thank you|谢谢|謝謝|salamat(?: po)?|terima kasih)"
+    r"[.!。！🙏\s]*$", re.I)
+
+
+def _room_report_body(text):
+    return _ROOM_SIGNOFF.sub("", _ROOM_ADDRESS.sub("", text.strip())).strip()
+
+
+def _reply_to_opening_question(message):
+    question = message.get("reply_to_message")
+    if not question:
+        return False
+    asks, target = _shift_question(question)
+    sender = message["from"]["id"]
+    return (asks and target in (0,sender) and _direct_worker_author(question)
+            and question["from"]["id"] != sender and question.get("chat",{}).get("id")==message["chat"]["id"]
+            and source_topic(question)==source_topic(message)
+            and 0 < question.get("message_id",0) < message["message_id"]
+            and 0 <= message["date"]-question.get("date",0) <= 1800
+            and duty_day(datetime.fromtimestamp(question["date"],MYT))==duty_day(datetime.fromtimestamp(message["date"],MYT)))
+
+
 def _room_shift_report(text, posted):
-    value = " ".join(text.strip().rstrip(".!。！").split())
-    if "\n" in text or len(text) > 100:
+    value = _room_report_body(text).rstrip(".!。！")
+    if "\n" in value or len(text) > 160:
         return None
+    value = " ".join(value.split())
     local = datetime.fromtimestamp(posted, MYT)
     day = duty_day(local)
     if _ROOM_DAY_OFF.fullmatch(value):
@@ -292,6 +320,11 @@ _SHIFT_TRANSLATION_HINT = re.compile(r"trễ|bận|đến muộn|quay lại|reta
                                     r"\b(?:pasok|papasok|magsisimula|trabaho|alas|kerja|syif|pukul)\b|到岗|到崗|返工|上工|มาช้า|มาสาย|กลับมา|赶不及|趕不及|晚点到|晚點到|晚一点到|晚一點到", re.I)
 _SHIFT_INTENT = re.compile(r"开工|開工|上班|才[来來到]|เริ่มงาน|เข้างาน|มาทำงาน|mula kerja|masuk kerja|"
                            r"bắt đầu làm|đi làm|\b(?:my shift|start work|come in|clock in)\b", re.I)
+# An explicit original opening statement and a clock warrant clarification
+# even if the translation paraphrases away the work verb.
+_WRITTEN_OPENING = re.compile(
+    r"(?:开工|開工|上班|到岗|到崗|返工|เริ่ม\s*(?:ทำ\s*)?งาน|เข้างาน)|"
+    r"\b(?:pasok ko|papasok ako|(?:mula|masuk)\s+kerja|my shift (?:starts?|begins?))\b", re.I)
 _NON_SHIFT_TIME = re.compile(r"[?？/@=#\n]|\b(?:customer|booking|cash|rm|shot|mirror|cancel|if|maybe|not|tomorrow)\b|"
                              r"\b(?:client|guest|appointment|paid|payment|yesterday|bukas|kahapon|baka|kung|hindi|mungkin|kalau|semalam|bukan|tidak)\b|客[人户戶]|预[约訂]|預約|如果|可能|不是|明天|她|他|你|ลูกค้า|พรุ่งนี้|pelanggan|esok", re.I)
 
@@ -466,6 +499,7 @@ def _meal_end(text, posted):
 
 
 def parse_work_resume(text, posted):
+    text = _room_report_body(text)
     if "\n" in text or len(text) > 100:
         return None
     text = " ".join(text.strip().rstrip(".!。！").split())
@@ -3416,6 +3450,9 @@ class Ledger:
                 self._record_work_resume(db,chat,mid,posted,posted,int(chosen.timestamp()))
                 db.execute("DELETE FROM shift_questions WHERE chat=? AND topic=? AND code=? AND mid<?", (*key,mid))
                 return True
+            if (anchored and self.shift_translator and not bare and not ambiguous
+                    and not learned_phrase and _reply_to_opening_question(message)):
+                return False  # Translate the actual answer before asking the same question again.
             self._queue_shift_confirmation(db,message,code,clock,chosen)
             return True
 
@@ -3440,9 +3477,10 @@ class Ledger:
 
     def enqueue_shift_translation(self,message):
         """Retain a candidate until its translation and resulting shift decision have been handled."""
-        raw = (message.get("text") or "").strip()
+        raw = _room_report_body(message.get("text") or "")
         if (not group(message) or not message.get("date") or not _direct_worker_author(message)
-                or not raw or len(raw)>120 or _NON_SHIFT_TIME.search(raw) or message.get("reply_to_message")):
+                or not raw or len(raw)>120 or _NON_SHIFT_TIME.search(raw)
+                or (message.get("reply_to_message") and not _reply_to_opening_question(message))):
             return
         native = parse_work_resume(raw,message["date"])
         if native or _room_shift_report(raw, message["date"]) or _canonical_work_checkin(raw) or _delay_notice(raw)[0]:
@@ -3459,6 +3497,7 @@ class Ledger:
         mid,posted = message["message_id"],message["date"]
         version = message.get("edit_date") or posted
         data = {k:message[k] for k in ("text","message_id","date","edit_date","is_topic_message","message_thread_id") if k in message}
+        data["answers_opening_question"] = _reply_to_opening_question(message)
         data["from"] = {k:message["from"][k] for k in ("id","language_code") if k in message["from"]}
         data["chat"] = {k:message["chat"][k] for k in ("id","type","title","is_forum") if k in message["chat"]}
         with self._write() as db:
@@ -3481,13 +3520,13 @@ class Ledger:
                             AND version=? AND retry_at<=?""",(stamp+60,*key,stamp)).rowcount:
                     continue
             message = json.loads(job["payload"])
-            raw = message["text"]
+            raw = _room_report_body(message["text"])
             english = translate(raw)
             if not english:
                 continue
             original = message["date"]
             day = duty_day(datetime.fromtimestamp(original,MYT))
-            english = re.sub(r"\b([ap])\.\s*m\.", r"\1m", english.strip(), flags=re.I)
+            english = re.sub(r"\b([ap])\.\s*m\.", r"\1m", _room_report_body(english), flags=re.I)
             interpreted = parse_work_resume(english,original)
             if not interpreted:
                 statement = _TRANSLATED_SHIFT.fullmatch(english)
@@ -3516,9 +3555,11 @@ class Ledger:
                         self._queue_shift_confirmation(db,message,job["code"],clock,chosen)
                     db.execute("DELETE FROM shift_translation_jobs WHERE chat=? AND mid=? AND version=?",key)
                     continue
-                if ((_TRANSLATED_SHIFT_INTENT.search(english) or
-                     (clock and _SHIFT_INTENT.search(raw) and _SHIFT_INTENT.search(english)))
-                        and not _NON_SHIFT_TIME.search(english)):
+                if (((clock and message.get("answers_opening_question")) or _TRANSLATED_SHIFT_INTENT.search(english) or
+                     (clock and (_WRITTEN_OPENING.search(raw) or
+                                 (_SHIFT_INTENT.search(raw) and _SHIFT_INTENT.search(english)))))
+                        and not _NON_SHIFT_TIME.search(english)
+                        and not re.search(r"\b(?:she|he|they|you|your|her|his|their|finish(?:ed)?|end(?:ed)?|off duty)\b", english, re.I)):
                     style = clock or ("spoken:"+raw.casefold(),False,-1,[],True)
                     self._queue_shift_confirmation(db,message,job["code"],style,clock[3][0] if clock else None)
                     db.execute("DELETE FROM shift_translation_jobs WHERE chat=? AND mid=? AND version=?",key)
