@@ -131,3 +131,33 @@ class ContextDispatchTest(unittest.TestCase):
         self.assertEqual(self.db.mirror_copy(self.room,40,0)['amount'], '240')
         row, = self.db.upcoming('712',at(16))
         self.assertEqual(row.amount,'270')
+
+    def test_room_answer_on_same_booking_and_replayed_edit(self):
+        root=self.post(40,'712 8pm 550',at(19,50))
+        self.post(41,'Whose room?',at(19,57),reply_to_message=root)
+        answer=self.post(42,'212',at(19,57))
+        self.bot.handle(answer)
+        self.bot.on_edit(dict(answer,text='0213',edit_date=int(at(19,58).timestamp())))
+        order,=self.db.upcoming('712',at(19,57))
+        note,=self.db._db.execute('SELECT order_mid,booking_id,room FROM room_number_answers')
+        self.assertEqual(tuple(note),(40,order.id,'0213'))
+        self.assertEqual(order.amount,'550')
+        self.assertFalse(self.db.untimed_room_dispatches(at(19,58)))
+        self.assertNotIn(42,[r['mid'] for r in self.db.reconcile_intake(at(20))])
+
+    def test_room_answer_after_plain_question_with_unique_booking(self):
+        self.post(38,'712 11pm 230',at(17))
+        self.post(40,'712 8pm 550',at(19,54))
+        self.post(41,'Whose room?',at(19,57))
+        self.post(42,'212',at(19,57))
+        self.assertEqual(tuple(self.db._db.execute('SELECT question_mid,order_mid,room FROM room_number_answers').fetchone()),(41,40,'212'))
+        self.assertEqual(len(self.db.upcoming('712',at(19,57))),2)
+        self.assertFalse(self.db.untimed_room_dispatches(at(19,58)))
+
+    def test_explicit_room_answer_when_order_unknown_never_schedules(self):
+        question=self.post(30,'房号多少？',at(16))
+        self.post(32,'0212',at(16,15),reply_to_message=question)
+        self.assertFalse(self.db.untimed_room_dispatches(at(16,15)))
+        self.assertEqual(tuple(self.db._db.execute('SELECT order_mid,booking_id,room FROM room_number_answers').fetchone()),(None,None,'0212'))
+        self.post(33,'270',at(16,16))
+        self.assertTrue(self.db.untimed_room_dispatches(at(16,16)))

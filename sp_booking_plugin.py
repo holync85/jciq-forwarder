@@ -1535,6 +1535,14 @@ def _dispatch_card_fields(text, code, *, linked=False):
     return fields
 
 
+_ROOM_NUMBER_QUESTION = re.compile(
+    r"(?:(?:whose|which|what(?:'s| is)?(?: the)?)\s+room(?:\s+(?:no\.?|number))?|"
+    r"room\s*(?:no\.?|number|#|[?？])|(?:房间号|房間號|房号|房號)(?:是?多少|是?[几幾][号號]|呢)?|房[间間](?:是?多少|[几幾][号號]|[?？])|"
+    r"(?:哪(?:一)?[间間]|[几幾]号|[几幾]號)房(?:[间間])?|(?:哪位|谁|誰)的房(?:[间間])?|"
+    r"bilik (?:berapa|mana)|(?:nombor|no\.?) bilik|ห้อง(?:ไหน|อะไร|เบอร์อะไร))"
+    r"(?:\s*(?:please|pls|ka|kha|ครับ|คะ|ค่ะ))?[?？!！.。\s]*", _FLAGS)
+
+
 def _room_dispatch_patch(text, code, posted, *, linked=False):
     if re.fullmatch(r"[1-9]\d{0,5}", text.strip()):
         return {"price": text.strip()}
@@ -2562,6 +2570,17 @@ class Ledger:
                 chat INTEGER NOT NULL, mid INTEGER NOT NULL, root INTEGER NOT NULL, revision INTEGER NOT NULL, seq INTEGER NOT NULL,
                 fields TEXT NOT NULL, PRIMARY KEY(chat,mid)
             );
+            CREATE TABLE IF NOT EXISTS room_number_questions (
+                chat INTEGER NOT NULL, mid INTEGER NOT NULL, topic INTEGER NOT NULL, posted INTEGER NOT NULL,
+                order_mid INTEGER, booking_id INTEGER, PRIMARY KEY(chat,mid)
+            );
+            CREATE INDEX IF NOT EXISTS room_number_recent ON room_number_questions(chat,topic,posted);
+            CREATE TABLE IF NOT EXISTS room_number_answers (
+                chat INTEGER NOT NULL, mid INTEGER NOT NULL, topic INTEGER NOT NULL, question_mid INTEGER,
+                order_mid INTEGER, booking_id INTEGER, room TEXT NOT NULL, revision INTEGER NOT NULL,
+                PRIMARY KEY(chat,mid)
+            );
+            CREATE INDEX IF NOT EXISTS room_number_by_question ON room_number_answers(chat,question_mid);
             CREATE INDEX IF NOT EXISTS room_dispatch_pending ON room_dispatches(chat,topic,closed,expires);
             CREATE TABLE IF NOT EXISTS dispatch_questions (
                 chat INTEGER NOT NULL, mid INTEGER NOT NULL, topic INTEGER NOT NULL, code TEXT NOT NULL,
@@ -3654,6 +3673,88 @@ class Ledger:
                 VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(chat,mid) DO UPDATE SET revision=excluded.revision,
                 body=excluded.body,status='seen' WHERE booking_intake.revision<excluded.revision""",
                 (chat,mid,topic or 0,posted,revision,day,"/".join(codes),"sp" if sp else "room",text,(message.get("reply_to_message") or {}).get("message_id")))
+
+    def _room_number_anchor(self, db, chat, topic, mid, posted, target):
+        if target:
+            ref = target["message_id"]
+            booked = self._routed_work_reply(self._work_reply_candidates(db,chat,ref,include_retimes=True),chat)
+            if booked:
+                return ref, booked["id"]
+            part = db.execute("""SELECT d.mid,d.booking_id FROM room_dispatch_parts p JOIN room_dispatches d
+                ON d.chat=p.chat AND d.mid=p.root WHERE p.chat=? AND p.mid=? AND d.topic=?""",
+                (chat,ref,topic)).fetchone()
+            if part:
+                return tuple(part)
+            # Keep the explicit original as the anchor even if intake has not scheduled it yet.
+            return ref, None
+        # In ordinary conversation link only a unique nearby order in this room and topic.
+        candidates = db.execute("""SELECT b.target_message,b.id FROM bookings b
+            WHERE b.target_chat=:chat AND b.state='sent' AND b.target_message<:mid AND b.ends>:posted AND
+            (b.starts BETWEEN :posted-900 AND :posted+900 OR EXISTS (
+                SELECT 1 FROM booking_intake i WHERE i.chat=:chat AND i.mid=b.target_message
+                AND i.posted BETWEEN :posted-900 AND :posted)) AND
+            coalesce((SELECT topic FROM booking_intake i WHERE i.chat=:chat AND i.mid=b.target_message),0)=:topic
+            UNION SELECT d.mid,d.booking_id FROM room_dispatches d WHERE d.chat=:chat AND d.topic=:topic
+            AND d.mid<:mid AND d.booking_id IS NULL AND d.closed=0 AND d.posted BETWEEN :posted-900 AND :posted
+            AND d.expires>:posted LIMIT 2""",dict(chat=chat,topic=topic,mid=mid,posted=posted)).fetchall()
+        return tuple(candidates[0]) if len(candidates)==1 else (None,None)
+
+    def room_number_exchange(self, message):
+        text = (message.get("text") or "").strip()
+        question = _ROOM_NUMBER_QUESTION.fullmatch(text)
+        number = re.fullmatch(r"[0-9]{1,8}",text)
+        if not question and not number:
+            return False
+        chat, mid = message["chat"]["id"], message["message_id"]
+        posted = message.get("date")
+        topic = source_topic(message) or 0
+        if (not posted or not _direct_worker_author(message,allow_quote=True) or len(self.work_codes(chat))!=1
+                or self.is_roster_feed(chat) or self.is_ovn_source(chat,topic or None)):
+            return False
+        target = message.get("reply_to_message") or {}
+        if target and (target.get("chat",{}).get("id")!=chat or (source_topic(target) or 0)!=topic
+                       or not 0<target.get("message_id",0)<mid):
+            return False
+        with self._write() as db:
+            if question:
+                order, bid = self._room_number_anchor(db,chat,topic,mid,posted,target)
+                db.execute("""INSERT OR IGNORE INTO room_number_questions VALUES(?,?,?,?,?,?)""",
+                           (chat,mid,topic,posted,order,bid))
+                return True
+            revision = message.get("edit_date") or posted
+            previous = db.execute("SELECT revision FROM room_number_answers WHERE chat=? AND mid=?",(chat,mid)).fetchone()
+            if previous:
+                if revision>previous[0]:
+                    db.execute("UPDATE room_number_answers SET room=?,revision=? WHERE chat=? AND mid=?",
+                               (text,revision,chat,mid))
+                return True
+            if target:
+                ref = target["message_id"]
+                asked = db.execute("SELECT * FROM room_number_questions WHERE chat=? AND mid=? AND topic=?",
+                                   (chat,ref,topic)).fetchone()
+                if not asked:
+                    if not _ROOM_NUMBER_QUESTION.fullmatch((target.get("text") or "").strip()):
+                        return False
+                    order,bid = self._room_number_anchor(db,chat,topic,ref,target.get("date") or posted,
+                                                         target.get("reply_to_message"))
+                    db.execute("INSERT OR IGNORE INTO room_number_questions VALUES(?,?,?,?,?,?)",
+                               (chat,ref,topic,target.get("date") or posted,order,bid))
+                else:
+                    order,bid = asked["order_mid"],asked["booking_id"]
+            else:
+                asks = db.execute("""SELECT q.* FROM room_number_questions q WHERE q.chat=? AND q.topic=?
+                    AND q.mid<? AND q.posted BETWEEN ? AND ? AND NOT EXISTS (
+                        SELECT 1 FROM room_number_answers a WHERE a.chat=q.chat AND a.question_mid=q.mid)
+                    AND NOT EXISTS (SELECT 1 FROM booking_intake i WHERE i.chat=q.chat AND i.topic=q.topic
+                        AND i.mid>q.mid AND i.mid<? AND (EXISTS (SELECT 1 FROM bookings b WHERE b.target_chat=i.chat
+                        AND b.target_message=i.mid) OR EXISTS (SELECT 1 FROM room_dispatches d WHERE d.chat=i.chat
+                        AND d.mid=i.mid))) ORDER BY q.mid DESC LIMIT 2""",(chat,topic,mid,posted-300,posted,mid)).fetchall()
+                if not asks:
+                    return False
+                ref,order,bid = (asks[0]["mid"],asks[0]["order_mid"],asks[0]["booking_id"]) if len(asks)==1 else (None,None,None)
+            db.execute("INSERT INTO room_number_answers VALUES(?,?,?,?,?,?,?,?)",
+                       (chat,mid,topic,ref,order,bid,text,revision))
+            return True
 
     def untimed_room_dispatches(self, instant):
         stamp=_timestamp(instant)
@@ -9464,6 +9565,8 @@ class BookingBot:
     def observe_work_order(self, message, *, edited=False):
         if not self.owner or not group(message):
             return False
+        if self.db.room_number_exchange(message):
+            return True
         self.db.track_order_input(message)
         decision = self.db.observe_overnight_reference(message, edited=edited, username=self.username)
         if decision:
