@@ -837,6 +837,45 @@ _ARRIVAL_PACKAGE = re.compile(
     r"[ \t]+(?P<count>[1-9]\d?)[ \t]*(?:shots?|s)\b", _FLAGS)
 
 
+_RECEIPT_ARRIVAL = re.compile(rf"{_COMPACT_TIME}[ \t]+(?:reach|arrive)[ \t]*(?:\n|$)", _FLAGS)
+_RECEIPT_AMOUNT = r"(?:rm[ \t]*)?(\d{1,7})"
+_RECEIPT_FIELDS = re.compile(
+    rf"(\d{{2,4}}|MM)\n(6|8|10|12)[ \t]*(?:hours?|hrs?|h)[ \t]*{_RECEIPT_AMOUNT}\n"
+    rf"(?:fee|driver fee)[ \t]*{_RECEIPT_AMOUNT}\n(?:ttl|total)[ \t]*{_RECEIPT_AMOUNT}"
+    rf"(?:\n(?:depo|deposit)[ \t]*{_RECEIPT_AMOUNT}\n{_RECEIPT_AMOUNT}[ \t]*-[ \t]*{_RECEIPT_AMOUNT}"
+    rf"[ \t]*=[ \t]*(?:blc|balance)[ \t]*{_RECEIPT_AMOUNT})?", _FLAGS)
+
+
+def _receipt_overnight(lines, posted):
+    header = _RECEIPT_ARRIVAL.fullmatch(lines[0])
+    if not header:
+        return None
+    if re.fullmatch(r"[^@\d\n]{0,64}@[A-Za-z0-9_]{3,32}", lines[-1]):
+        lines = lines[:-1]
+    if len(lines) < 6:
+        return None
+    fields = _RECEIPT_FIELDS.fullmatch("\n".join(lines[1:-1]))
+    venue = lines[-1]
+    if not fields or not 2 <= len(venue) <= 180 or not any(char.isalpha() for char in venue):
+        return None
+    if (re.search(r"[@=?？]|\b(?:cc|hold|test|tomorrow|tbc|cancel|pending)\b|明天|取消|待定", venue, _FLAGS)
+            or _FIELD_CLOCK.search(venue)):
+        return None
+    code, hours, base, fee, total, deposit, charged, paid, balance = fields.groups()
+    hours, base, fee, total = map(int, (hours, base, fee, total))
+    if not base or base + fee != total:
+        return None
+    service = f"Outcall OVN {hours}H；{venue}"
+    if deposit is not None:
+        if int(charged) != total or int(paid) != int(deposit) or total - int(paid) != int(balance):
+            return None
+        service += f"；Deposit RM{int(deposit)} / Balance RM{int(balance)}"
+    start = _resume_clock(header["clock"], duty_day(posted))
+    if not start or start < posted.replace(second=0, microsecond=0) or not _crosses_duty_close(start, hours):
+        return None
+    return WorkOvernight(code.upper(), "未注明", start, hours * 60, service, base, fee)
+
+
 def _arrival_package_overnight(lines, posted):
     if len(lines) != 5:
         return None
@@ -947,6 +986,8 @@ def parse_compact_overnight(text, posted):
         return None
     if (split := _CLOCK_PRICE_OVN.fullmatch(lines[0])):
         return _clock_price_overnight(lines, posted, split)
+    if _RECEIPT_ARRIVAL.fullmatch(lines[0]):
+        return _receipt_overnight(lines, posted)
     if _ARRIVAL_PACKAGE.match(lines[0]):
         return _arrival_package_overnight(lines, posted)
     if _ROOM_PACKAGE.search(text):
@@ -8136,7 +8177,8 @@ class BookingBot:
         text = (message.get("text") or message.get("caption") or "").strip()
         edited = edited or bool(message.get("edit_date"))
         cancelled = not edited and text.lower() in ("cc", "取消") and bool(message.get("reply_to_message"))
-        if not edited and not cancelled and not (_OVN_MARKER.search(text) or _LONG_TERM_LINE.search(text) or _ROOM_PACKAGE.search(text)):
+        if not edited and not cancelled and not (_OVN_MARKER.search(text) or _LONG_TERM_LINE.search(text) or _ROOM_PACKAGE.search(text)
+                                                 or _RECEIPT_ARRIVAL.match(text)):
             return
         chat = message["chat"]
         topic = source_topic(message)
@@ -8585,7 +8627,7 @@ class BookingBot:
         body = text or (message.get("caption") or "").strip()
         if (_direct_worker_author(message) and self.db.is_destination(chat)
                 and (_OVN_MARKER.search(body) or _LONG_TERM_LINE.search(body) or _ROOM_PACKAGE.search(body)
-                     or _ARRIVAL_PACKAGE.match(body) or _CLOCK_PRICE_OVN.match(body))):
+                     or _ARRIVAL_PACKAGE.match(body) or _CLOCK_PRICE_OVN.match(body) or _RECEIPT_ARRIVAL.match(body))):
             try:
                 compact = parse_compact_overnight(body, datetime.fromtimestamp(message["date"], MYT))
             except OrderError as error:
