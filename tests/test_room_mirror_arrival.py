@@ -71,3 +71,73 @@ class RoomMirrorArrivalTest(unittest.TestCase):
         for mid, text in enumerate(("客人到mirror 240 room?", "clean the room", "268 10pm 230"), 10):
             self.room(mid, text, at(16,56))
         self.assertFalse(self.db.mirror_waiting_codes(at(17)))
+
+    def test_all_requested_arrival_words_open_mirror_without_starting_work(self):
+        for i, cue in enumerate(("r", "sampai", "Reach", "到了", "Room", "Room lai", "dah sampai", "客人到了")):
+            with self.subTest(cue=cue):
+                self.room(20 + 2*i, cue, at(17,i))
+                self.assertEqual(self.db.mirror_waiting_codes(at(17,i)), {"268"})
+                self.assertFalse(self.db.upcoming("268", at(16)))
+                self.room(21 + 2*i, "cc", at(17,i,30))
+                self.assertFalse(self.db.mirror_waiting_codes(at(17,i,30)))
+
+    def test_900_tag_and_room_card_share_one_wait(self):
+        chat = {"id": -1009000900, "type": "supergroup", "title": "🇹🇭900-FAY❤️R207"}
+        self.db.set_route("900",chat["id"])
+        self.db.import_duty(fixture.DAY, ["900"], 201, 1, 201, windows={"900":(at(11),at(27))},
+                            overnight={"900":("🇹🇭",True)})
+        def post(mid,text,when,**extra):
+            return self.post("900",mid,text,when,chat=chat,**extra)
+        post(10,"R Thanvarat",at(16,17),entities=[
+            {"type":"text_mention","offset":2,"length":9,"user":{"id":99}}])
+        self.assertEqual(self.lists(at(16,17))[1], {"900"})
+        card = post(11,"XX\n900\nRm250\n1s\n\nRoom lai",at(16,17,34))
+        self.bot.handle(card)
+        post(12,"🇬🇧 English ➡ Thai:\nRoom lai",at(16,23),sender={"id":3,"is_bot":True})
+        self.post(None,1000,"/list 900",at(16,24),sender={"id":fixture.OWNER})
+        self.assertIn("4.32.34pm-3am  free",self.wire.call_args.args[1]["text"])
+        self.assertFalse(self.db.upcoming("900",at(16)))
+        self.assertEqual(self.db._db.execute("SELECT count(*) FROM mirror_offers").fetchone()[0],1)
+        post(13,"In1/250",at(16,26),sender=WORKER)
+        self.assertFalse(self.db.mirror_waiting_codes(at(16,26)))
+        row, = self.db.upcoming("900",at(16))
+        self.assertEqual((row.start,row.end,row.amount),(at(16,26),at(17,26),"250"))
+
+    def test_active_booking_known_reply_and_current_work_take_precedence(self):
+        current = self.room(10,"268 5pm 230",at(16))
+        self.room(11,"Reach",at(16,20),reply_to_message=current)
+        self.assertFalse(self.db.mirror_waiting_codes(at(16,20)))
+        self.room(12,"sampai",at(16,58))
+        self.room(13,"room",at(17,1))
+        self.assertFalse(self.db.mirror_waiting_codes(at(17,1)))
+        self.room(14,"In1/230",at(17,2),WORKER)
+        self.room(15,"到了",at(17,4))
+        self.assertFalse(self.db.mirror_waiting_codes(at(17,4)))
+
+    def test_future_booking_does_not_block_an_unrelated_arrival(self):
+        self.room(10,"268 10pm 230",at(16))
+        self.room(11,"Room",at(17))
+        self.assertEqual(self.lists(at(17))[1], {"268"})
+        self.assertIn("10pm-11pm  booking",self.schedule(at(17)))
+        self.assertFalse(self.db.mirror_waiting_codes(at(17,15)))
+
+    def test_chatter_wrong_room_and_bot_do_not_establish_arrival(self):
+        for mid,body in enumerate(("Room number?", "clean the room", "belum sampai", "还没到了",
+                                   "Reach?", "XX\n900\nRm250\n1s\nRoom lai"),10):
+            self.room(mid,body,at(17))
+        self.room(21,"到了",at(17),sender={"id":3,"is_bot":True})
+        self.assertFalse(self.db.mirror_waiting_codes(at(17)))
+
+    def test_checkin_amount_is_taken_from_confirmed_visit(self):
+        self.room(10,"XX\n268\nRm250\n1s\nRoom lai",at(16))
+        self.room(11,"In1/260",at(16,5),WORKER)
+        self.assertFalse(self.db.mirror_waiting_codes(at(16,5)))
+        row, = self.db.upcoming("268",at(16))
+        self.assertEqual(row.amount,"260")
+
+    def test_quoted_card_cancels_the_same_wait_and_replay_does_not_reopen(self):
+        self.room(10,"R",at(16))
+        card = self.room(11,"XX\n268\nRm250\n1s\nRoom lai",at(16,1))
+        self.room(12,"cc",at(16,3),reply_to_message=card)
+        self.bot.handle(card)
+        self.assertFalse(self.db.mirror_waiting_codes(at(16,4)))

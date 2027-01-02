@@ -622,6 +622,35 @@ _MIRROR_HEADER = re.compile(
 _MIRROR_ARRIVAL = re.compile(
     r"(?:客人|顾客|顧客)\s*(?:已(?:经|經)?\s*)?到(?:了)?\s*(?:mirror|照镜|照鏡)"
     r"(?:[ \t]+(?:rm[ \t]*)?[1-9]\d{1,4})?(?:[ \t]+room)?[.!。！]?", _FLAGS)
+_ARRIVAL_CUE = re.compile(
+    r"(?:(?:customer|ctm|guest)[ \t]+)?(?:r|reach(?:ed)?|arrived|(?:dah[ \t]+|sudah[ \t]+)?sampai|room(?:[ \t]+lai)?)"
+    r"|(?:客人|顾客|顧客)?(?:已经|已經|已)?到(?:了|啦)", _FLAGS)
+_ROOM_ARRIVAL_CARD = re.compile(
+    r"(?:(?:[A-Z][A-Z0-9_-]{0,25})\s+)?(?P<code>[1-9]\d{2}|MM)\s+rm\s*(?P<price>[1-9]\d{1,4})"
+    r"\s+[1-9]\d?\s*(?:s|shots?)\s+(?P<cue>[^\n]+)", _FLAGS)
+
+
+def _room_arrival_cue(message):
+    """Read the whole arrival phrase, excluding Telegram's addressed recipient."""
+    body = message.get("text") or message.get("caption") or ""
+    if not body or len(body) > 350:
+        return None
+    entities = message.get("entities" if message.get("text") else "caption_entities") or []
+    raw = body.encode("utf-16-le")
+    for entity in sorted(entities, key=itemgetter("offset"), reverse=True):
+        if entity.get("type") in ("mention", "text_mention"):
+            start = 2 * entity["offset"]
+            raw = raw[:start] + raw[start + 2 * entity["length"]:]
+    body = raw.decode("utf-16-le").strip().rstrip(".!。！").strip()
+    card = _ROOM_ARRIVAL_CARD.fullmatch(body)
+    cue = card["cue"] if card else body
+    # Some clients send plain @handles without Telegram entities.
+    cue = re.sub(r"[ \t]+@[a-zA-Z0-9_]+$", "", cue).strip()
+    if _ARRIVAL_CUE.fullmatch(cue):
+        return (card["code"].upper(), card["price"]) if card else (None, "")
+    return None
+
+
 _MIRROR_ARRIVAL_WAIT = re.compile(
     r"(?:wait(?:ing)?|still waiting|(?:客人|顾客|顧客)?(?:还在等|還在等|继续等|繼續等|等一下))[.!。！]?", _FLAGS)
 _MIRROR_SHORT = re.compile(r"(?:(rm)[ \t]*)?([1-9]\d{1,5})[ \t]+[1-9]\d?[ \t]*s[ \t]+mirror(?:[ \t]+r)?", _FLAGS)
@@ -4552,6 +4581,47 @@ class Ledger:
             return {r[0] for r in self._db.execute("""SELECT DISTINCT code FROM mirror_wait_intervals
                     WHERE day=? AND starts<=? AND ends>?""", (duty_day(at_datetime).isoformat(),stamp,stamp))}
 
+    def note_unbooked_room_arrival(self, message, cue):
+        chat, mid, posted = message["chat"]["id"], message["message_id"], message["date"]
+        topic = source_topic(message) or 0
+        named_code, amount = cue
+        reply = message.get("reply_to_message") or {}
+        if reply and (reply.get("chat", {}).get("id") != chat or (source_topic(reply) or 0) != topic):
+            return False
+        with self._write() as db:
+            codes = self.work_codes(chat)
+            if (len(codes) != 1 or (named_code and named_code != codes[0])
+                    or self.is_roster_feed(chat) or self.is_ovn_source(chat, source_topic(message))):
+                return False
+            code = codes[0]
+            if self.mirror_copy(chat, mid, topic):
+                return True
+            if reply and self._work_reply_candidates(db,chat,reply.get("message_id"),include_retimes=True):
+                return False
+            if db.execute(f"""SELECT 1 FROM bookings WHERE code=:code AND state IN {OCCUPIED}
+                    AND starts<=:soon AND ends>:now
+                    UNION ALL SELECT 1 FROM availability_blocks WHERE code=:code AND starts<=:now AND ends>:now
+                    UNION ALL SELECT 1 FROM room_requests WHERE chat=:chat AND topic=:topic AND code=:code
+                        AND closed=0 AND posted BETWEEN :oldest AND :now LIMIT 1""",
+                    dict(code=code,chat=chat,topic=topic,now=posted,soon=posted+CHECKIN_GRACE_SECONDS,
+                         oldest=posted-3600)).fetchone():
+                return False
+            candidates = db.execute("""SELECT * FROM mirror_candidate_status WHERE chat=? AND code=? AND topic=?
+                    AND posted<=? AND deadline>? AND closed IS NULL AND peer_checkin IS NULL LIMIT 2""",
+                    (chat,code,topic,posted,posted)).fetchall()
+            if candidates:
+                if len(candidates) == 1:
+                    offer = candidates[0]
+                    if offer["arrival_activity"] is not None and offer["mid"] < mid:
+                        db.execute("""INSERT OR IGNORE INTO mirror_copies VALUES(?,?,?)""",(chat,mid,offer["mid"]))
+                        db.execute("""UPDATE mirror_offers SET arrival_activity=max(arrival_activity,?),
+                            amount=CASE WHEN amount='' THEN ? ELSE amount END WHERE chat=? AND mid=?""",
+                            (posted,amount,chat,offer["mid"]))
+                        db.execute("""UPDATE mirror_short_context SET last_mid=max(last_mid,?)
+                            WHERE chat=? AND topic=? AND original=?""",(mid,chat,topic,offer["mid"]))
+                return True
+            return self._register_mirror_offer(db,message,(None,60,amount,f"room-arrival:{chat}:{mid}",True))
+
     def register_mirror_offer(self, message, offer):
         with self._write() as db:
             return self._register_mirror_offer(db, message, offer)
@@ -4796,7 +4866,7 @@ class Ledger:
                 offers = db.execute("""SELECT o.* FROM mirror_candidate_status o LEFT JOIN mirror_return_signals s
                          ON s.chat=o.chat AND s.original=o.mid WHERE o.chat=? AND o.topic=? AND o.code=? AND o.day=?
                          AND o.peer_checkin IS NULL
-                         AND o.mid<? AND o.posted<=? AND (? IS NULL OR o.amount='' OR o.amount=?) AND ((o.closed IS NULL AND o.deadline>?) OR
+                         AND o.mid<? AND o.posted<=? AND (? IS NULL OR o.amount='' OR o.amount=? OR o.arrival_activity IS NOT NULL) AND ((o.closed IS NULL AND o.deadline>?) OR
                              (? AND ? IS NOT NULL AND o.close_reason='declined' AND o.booking_id IS NULL
                               AND s.sender=? AND s.mid<? AND s.posted<=?)) LIMIT 2""",
                          (chat,topic,code,day,evidence_mid,evidence_time,amount,amount,posted,
@@ -4835,7 +4905,7 @@ class Ledger:
                         return "released"
                     if offer["close_reason"] != "declined":
                         return "review"
-                if amount and offer["amount"] and amount != offer["amount"]:
+                if amount and offer["amount"] and amount != offer["amount"] and offer["arrival_activity"] is None:
                     return "review"
             if decline or cancel:
                 db.execute("UPDATE mirror_offers SET closed=?,close_mid=?,close_reason=?,closed_by=? WHERE chat=? AND mid=?",
@@ -9001,6 +9071,10 @@ class BookingBot:
             code = None if self_off else shift_end["code"]
             return self.db.end_work_shift(chat, message["date"], code,
                                           review_reference=_shift_review_reference(message, self.owner)) is not None
+        if not message.get("edit_date") and message.get("date") and _direct_worker_author(message):
+            cue = _room_arrival_cue(message)
+            if cue and self.db.note_unbooked_room_arrival(message, cue):
+                return True
         return self._record_room_booking(message)
 
     def _record_room_booking(self, message):
@@ -9660,8 +9734,9 @@ class _LiveAvailabilityBoards:
             with self.db._lock:
                 due = self.db._db.execute("""SELECT min(at) FROM (
                     SELECT coalesce(w.answer_by,max(w.retry_at,w.follow_up)) AS at FROM booking_waits w
-                    JOIN bookings b ON b.id=w.booking_id JOIN routes r ON r.code=b.code AND r.target=w.chat)
-                    WHERE at>?""",(now,)).fetchone()[0]
+                    JOIN bookings b ON b.id=w.booking_id JOIN routes r ON r.code=b.code AND r.target=w.chat
+                    UNION ALL SELECT ends FROM mirror_wait_intervals WHERE day=? AND ends>?)
+                    WHERE at>?""",(duty_day(datetime.fromtimestamp(now, MYT)).isoformat(),now,now)).fetchone()[0]
             if due is not None:
                 deadlines.append(due-now)
             with self.lock:
