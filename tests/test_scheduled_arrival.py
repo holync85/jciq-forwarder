@@ -68,3 +68,35 @@ class ScheduledArrivalTest(unittest.TestCase):
         self.post(None, 23,"reach bro",at(18,14),reply_to_message=sp,**fields)
         row, = self.db._db.execute("SELECT * FROM booking_waits")
         self.assertEqual((row["arrived"],row["chat"],row["mid"]),(1, mirror.ROOMS["283"],101))
+
+    def test_delayed_booking_reconciles_only_its_provisional_arrival(self):
+        order = dict(chat={'id':mirror.ROOMS['299'],'type':'supergroup'},message_id=20,
+                     date=int(at(18,36).timestamp()),text='299 1shot rm270 15min',**{'from':mirror.SOURCE})
+        self.db.track_order_input(order)
+        self.post('299',21,'R',at(18,44),reply_to_message=order)
+        self.assertEqual(self.db.mirror_waiting_codes(at(18,45)), {'299'})
+        self.boards.refresh(at(18,47))
+        self.boards.refresh(at(18,48))
+        row, = self.db._db.execute("SELECT arrived,follow_up FROM booking_waits")
+        self.assertEqual(tuple(row),(1,int(at(19,6).timestamp())))
+        self.assertFalse(self.db.mirror_waiting_codes(at(18,48)))
+        self.post('299',22,'In1/270',at(18,50),sender=mirror.WORKER)
+        item, = self.db.upcoming('299',at(18,50))
+        self.assertEqual((item.start,item.end),(at(18,50),at(19,50)))
+
+    def test_legacy_arrival_requires_adjacent_order_and_explicit_mirror_stays_separate(self):
+        def native(code, mid):
+            msg = dict(chat={'id':mirror.ROOMS[code],'type':'supergroup'},message_id=mid,
+                       date=int(at(18,36).timestamp()),text=f'{code} 1shot rm270 15min',**{'from':mirror.SOURCE})
+            self.db.track_order_input(msg)
+            return msg
+        for code, mid in [('263',20),('299',22)]:
+            order = native(code,mid)
+            self.post(code,23,'R',at(18,44),reply_to_message=order)
+            with self.db._write() as db:
+                db.execute('UPDATE mirror_offers SET arrival_ref=NULL WHERE chat=?',(mirror.ROOMS[code],))
+        native('283',20)
+        self.post('283',21,'客人到mirror 240 room',at(18,44))
+        self.boards.refresh(at(18,47))
+        self.assertEqual(self.db.mirror_waiting_codes(at(18,47)), {'263','283'})
+        self.assertEqual(self.db._db.execute('SELECT chat FROM booking_waits').fetchone()[0],mirror.ROOMS['299'])

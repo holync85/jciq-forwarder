@@ -2924,6 +2924,8 @@ class Ledger:
             db.execute("CREATE INDEX IF NOT EXISTS mirror_by_origin ON mirror_offers(origin,forwarded)")
             # A check-in settles the shared offer even after checkout. Keep its original
             # second for historical queries. Identical native posts alone cannot link rooms.
+            if "arrival_ref" not in columns:
+                db.execute("ALTER TABLE mirror_offers ADD COLUMN arrival_ref INTEGER")
             if "acknowledged" not in columns:
                 db.execute("ALTER TABLE mirror_offers ADD COLUMN acknowledged INTEGER")
             if "arrival_activity" not in columns:
@@ -4762,7 +4764,60 @@ class Ledger:
                         db.execute("""UPDATE mirror_short_context SET last_mid=max(last_mid,?)
                             WHERE chat=? AND topic=? AND original=?""",(mid,chat,topic,offer["mid"]))
                 return True
-            return self._register_mirror_offer(db,message,(None,60,amount,f"room-arrival:{chat}:{mid}",True))
+            added = self._register_mirror_offer(db,message,(None,60,amount,f"room-arrival:{chat}:{mid}",True))
+            if added:
+                db.execute("UPDATE mirror_offers SET arrival_ref=? WHERE chat=? AND mid=?",
+                           (reply.get("message_id", 0), chat, mid))
+            return added
+
+    def reconcile_room_arrivals(self, now):
+        """Associate a provisional arrival with a subsequently recovered native order."""
+        stamp = _timestamp(now)
+        with self._write() as db:
+            arrivals = db.execute("""SELECT o.* FROM mirror_offers o JOIN routes r
+                ON r.target=o.chat AND r.code=o.code WHERE o.closed IS NULL AND o.booking_id IS NULL
+                AND o.origin=('room-arrival:'||o.chat||':'||o.mid) AND o.forwarded=0
+                AND o.posted BETWEEN ? AND ? AND o.arrival_activity=o.posted AND o.amount=''
+                AND o.acknowledged IS NULL AND coalesce(o.arrival_ref,-1)!=0
+                AND NOT EXISTS(SELECT 1 FROM mirror_copies c WHERE c.chat=o.chat
+                               AND c.original=o.mid AND c.mid!=o.mid)""",
+                (stamp-CHECKIN_GRACE_SECONDS, stamp)).fetchall()
+            for arrival in arrivals:
+                matches = db.execute(f"""SELECT b.*,i.body,i.posted AS order_posted FROM bookings b
+                    JOIN booking_intake i ON i.chat=b.source_chat AND i.mid=b.source_message
+                    WHERE b.state='sent' AND b.source_chat=b.target_chat AND b.target_chat=:chat
+                    AND b.code=:code AND i.topic=:topic AND i.source='room' AND i.revision=i.posted
+                    AND b.source_message<:mid AND i.posted<=:posted
+                    AND b.starts BETWEEN :posted-900 AND :posted+900
+                    AND NOT {IS_OVERNIGHT_BOOKING} LIMIT 2""",dict(arrival)).fetchall()
+                if len(matches)!=1:
+                    continue
+                order = matches[0]
+                if arrival["arrival_ref"] is not None and arrival["arrival_ref"] != order["source_message"]:
+                    continue
+                # Older provisional rows lack the reply ID. Require a unique, unchanged
+                # ETA original and no intervening order or competing room signal.
+                line = _relative_room_line(_work_order_lines(order["body"]), order["order_posted"])
+                if not line or (arrival["arrival_ref"] is None and order["source_message"] + 1 != arrival["mid"]):
+                    continue
+                try:
+                    original = parse_order(line, datetime.fromtimestamp(order["order_posted"], MYT))
+                except OrderError:
+                    continue
+                if not original or original.code != order["code"] or _timestamp(original.start) != order["starts"]:
+                    continue
+                if db.execute("""SELECT 1 FROM booking_intake WHERE chat=? AND mid>? AND mid<?
+                        UNION ALL SELECT 1 FROM ordinary_visits WHERE booking_id=?
+                        UNION ALL SELECT 1 FROM booking_attendance WHERE booking_id=?
+                        UNION ALL SELECT 1 FROM booking_waits WHERE booking_id=? LIMIT 1""",
+                        (arrival["chat"],order["source_message"],arrival["mid"],order["id"],order["id"],order["id"])).fetchone():
+                    continue
+                db.execute("""INSERT INTO booking_waits(booking_id,chat,topic,mid,posted,follow_up,arrived)
+                    VALUES(?,?,?,?,?,?,1)""", (order["id"],arrival["chat"],arrival["topic"],arrival["mid"],
+                    arrival["posted"],order["starts"]+CHECKIN_GRACE_SECONDS))
+                db.execute("""UPDATE mirror_offers SET closed=posted,close_reason='scheduled_arrival'
+                    WHERE chat=? AND mid=?""", (arrival["chat"],arrival["mid"]))
+
 
     def register_mirror_offer(self, message, offer):
         with self._write() as db:
@@ -9830,6 +9885,7 @@ class _LiveAvailabilityBoards:
         self.remind_off_bookings(now)
         self.ask_pending_delays(now)
         self.db.restore_future_room_slots(now, recent=True)
+        self.db.reconcile_room_arrivals(now)
         self.db.retry_dispatch_intake(now)
         for row in self.db.reconcile_intake(now):
             key=(row["chat"],row["mid"])
