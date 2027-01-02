@@ -1555,6 +1555,7 @@ _RETIME_ARRIVAL = re.compile(rf"{_RETIME_DAY}{_RESUME_CLOCK}\s*{_RETIME_REACH}",
 _REVISION_PACKAGE = re.compile(
     rf"(?P<code>{_CODE})\s+{_DURATION}(?:\s*/?\s*(?P<sessions>[1-9]\d?)s)?\s+{_COMPACT_TIME}\s+{_WORK_PRICE_FIELD}", _FLAGS)
 _CHANGE_PREFIX = re.compile(rf"^(?:{_RETIME_ACTION}|(?:换|換)(?:到|成)?\s*)", _FLAGS)
+_CHANGE_DURATION_PRICE = re.compile(rf"{_DURATION}[ \t]*{_WORK_PRICE_FIELD}", _FLAGS)
 _CHANGE_TIME_CODE_PRICE = re.compile(rf"{_COMPACT_TIME}\s+(?P<code>{_CODE})\s+{_WORK_PRICE_FIELD}", _FLAGS)
 
 
@@ -1572,6 +1573,13 @@ def _booking_revision_fields(message, anchor, reply):
                 return detailed
             return None
         text = text[prefix.end():]
+        package = _CHANGE_DURATION_PRICE.fullmatch(text)
+        if package:
+            amount = re.sub(r"^rm\s*|,", "", package["price"], flags=_FLAGS)
+            if Decimal(amount) <= 0:
+                return None
+            start = datetime.fromtimestamp(anchor["starts"], MYT)
+            return Order(anchor["code"], start, amount, duration_minutes(package), bool(anchor["overnight"]))
     if _NONBOOKING.search(text):
         return None
     if not reply:
