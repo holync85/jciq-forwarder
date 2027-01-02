@@ -1553,7 +1553,35 @@ _ROOM_NUMBER_QUESTION = re.compile(
     r"(?:\s*(?:please|pls|ka|kha|ครับ|คะ|ค่ะ))?[?？!！.。\s]*", _FLAGS)
 
 
+def _dispatch_service(fields):
+    service = " ".join(filter(None,(fields.get("mode"), f"OVN {fields.get('hours',1)}H"
+                              + (f"{fields['sessions']}S" if fields.get("sessions") else ""))))
+    if fields.get("venue"):
+        service += "；"+fields["venue"]
+    if "collection" in fields:
+        service += f"；已付 RM{fields['deposit']}；司机收 RM{fields['collection']}+{fields['fee']}"
+    return service
+
+
+_PAID_OVN_WAIT = "包夜已订，时间待补"
+
+
+_DRIVER_COLLECTION = re.compile(
+    r"(?P<code>[0-9]{3}|MM)\s+(?P<hours>6|8|10|12|24)\s*h\s*(?P<sessions>[1-9]\d?)\s*s\s+"
+    r"(?:总数|總數|总额|總額)\s*[:：]?\s*(?:RM\s*)?(?P<total>\d{1,6})\s+"
+    r"已付\s*[:：]?\s*(?:RM\s*)?(?P<deposit>\d{1,6})\s+"
+    r"(?:司机收|司機收)\s*[:：]?\s*(?:RM\s*)?(?P<balance>\d{1,6})\s*[+＋]\s*(?:RM\s*)?(?P<fee>\d{1,5})",
+    _FLAGS)
+
+
 def _room_dispatch_patch(text, code, posted, *, linked=False):
+    split = _DRIVER_COLLECTION.fullmatch(text.strip())
+    if split:
+        total, deposit, balance, fee = (int(split[key]) for key in ("total", "deposit", "balance", "fee"))
+        if split["code"].upper() != code or total != deposit + balance + fee or deposit + balance <= 0:
+            return None
+        return {"mode":"Outcall", "overnight":True, "hours":split["hours"], "sessions":split["sessions"],
+                "price":str(deposit+balance), "fee":fee, "deposit":deposit, "collection":balance}
     if re.fullmatch(r"[1-9]\d{0,5}", text.strip()):
         return {"price": text.strip()}
     fields = _dispatch_card_fields(text, code, linked=linked)
@@ -3771,14 +3799,15 @@ class Ledger:
                        (chat,mid,topic,ref,order,bid,text,revision))
             return True
 
-    def untimed_room_dispatches(self, instant):
+    def untimed_room_dispatches(self, instant, *, paid_only=False):
         stamp=_timestamp(instant)
         with self._lock:
             return self._db.execute("""SELECT DISTINCT d.code,o.flags FROM room_dispatches d
                 JOIN routes r ON r.code=d.code AND r.target=d.chat
                 LEFT JOIN duty_overnight o ON o.code=d.code AND o.day=d.day WHERE d.day=?
-                AND d.closed=0 AND d.booking_id IS NULL AND d.posted<=? AND d.expires>?""",
-                (duty_day(instant).isoformat(),stamp,stamp)).fetchall()
+                AND d.closed=0 AND d.booking_id IS NULL AND d.posted<=? AND d.expires>?
+                AND (NOT ? OR json_extract(d.fields,'$.collection') IS NOT NULL)""",
+                (duty_day(instant).isoformat(),stamp,stamp,paid_only)).fetchall()
 
     def context_dispatch(self, message, *, create=False, recover=False):
         """Resolve updates against a room, topic and native message identity before scheduling."""
@@ -3862,6 +3891,8 @@ class Ledger:
                 if cancel and not row["booking_id"]:
                     db.execute("UPDATE room_dispatches SET closed=1 WHERE chat=? AND mid=?", (chat,root))
                     return True
+                if arrived and "collection" in json.loads(row["fields"]):
+                    return False  # Arrival does not start a prepaid overnight stay.
                 if (checkin or arrived) and not row["booking_id"]:
                     patch={"starts": posted//60*60}
                 if patch is None:
@@ -3880,9 +3911,14 @@ class Ledger:
                 if recover and text.isdecimal():
                     # Legacy intake did not retain authors or numeric-message context.
                     return False
-                if recover and "starts" not in patch and db.execute(
+                if recover and "starts" not in patch and "collection" not in patch and db.execute(
                         "SELECT 1 FROM booking_intake WHERE chat=? AND mid>? LIMIT 1",(chat,mid)).fetchone():
                     return False
+                if recover and "collection" in patch:
+                    later = db.execute("SELECT body FROM booking_intake WHERE chat=? AND topic=? AND mid>? AND day=?",
+                                       (chat,topic,mid,day.isoformat()))
+                    if any(_canonical_work_checkin(item[0]) or _historical_work_signal(item[0]) for item in later):
+                        return False
                 if recover and db.execute("""SELECT 1 FROM work_cancel_events WHERE chat=? AND message_id>?
                         UNION ALL SELECT 1 FROM booking_intake WHERE chat=? AND mid>? AND
                         (reply_mid=? OR lower(trim(body)) IN ('cc','cancel','取消')) LIMIT 1""",(chat,mid,chat,mid,mid)).fetchone():
@@ -3917,9 +3953,7 @@ class Ledger:
         if not bid:
             if is_ovn and price:
                 agent=fields.get("agent","未注明")
-                service=" ".join(filter(None,(fields.get("mode"),f"OVN {hours}H"+(fields["sessions"]+"S" if "sessions" in fields else ""))))
-                if fields.get("venue"):
-                    service+="；"+fields["venue"]
+                service=_dispatch_service(fields)
                 result=self.record_work_overnight(chat,root,WorkOvernight(code,agent,start,hours*60,service,int(price),fee))
                 receipt=db.execute("SELECT booking_id FROM work_ovn_receipts WHERE chat=? AND message_id=?",(chat,root)).fetchone()
                 if receipt and receipt[0]:
@@ -3954,9 +3988,7 @@ class Ledger:
             db.execute("INSERT OR IGNORE INTO pending_ovn_pair_members VALUES(?,?,?,?)",
                        (bid,key,duty_day(start).isoformat(),agent))
             return
-        service=" ".join(filter(None,(fields.get("mode"),f"OVN {hours}H"+(fields["sessions"]+"S" if "sessions" in fields else ""))))
-        if fields.get("venue"):
-            service+="；"+fields["venue"]
+        service=_dispatch_service(fields)
         order=WorkOvernight(code,agent,start,hours*60,service,int(price),fee)
         db.execute("DELETE FROM pending_ovn_pair_members WHERE booking_id=? AND order_key=?",(bid,key))
         db.execute("""INSERT INTO ovn_orders VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(order_key) DO UPDATE SET
@@ -3988,11 +4020,14 @@ class Ledger:
             if patch is not None:
                 start_stamp=patch.get("starts")
                 still_open=(start_stamp is not None and start_stamp>_timestamp(now)) or (
-                    start_stamp is None and _timestamp(now)-900<row["posted"]<=_timestamp(now)-5)
+                    start_stamp is None and row["posted"]<=_timestamp(now)-5 and
+                    ("collection" in patch or row["posted"]>_timestamp(now)-900))
                 if still_open and self.context_dispatch({
                         "chat":{"id":row["chat"],"type":"supergroup"},"message_id":row["mid"],
                         "date":row["posted"],"text":row["body"],"from":{"id":0},
                         "is_topic_message":bool(row["topic"]),"message_thread_id":row["topic"]},create=True,recover=True):
+                    if "collection" in patch:
+                        print(f"Recovered native OVN dispatch code={row['code']} mid={row['mid']}", flush=True)
                     continue
             try:
                 order = _shared_room_slot(row["body"], row["code"], row["posted"])
@@ -6708,6 +6743,18 @@ class Ledger:
             order = OvernightOrder(stamp,stamp,first["source"] or "预订群","",codes,service,base,fee,total,"预订群⚠️ · 编号群未出单",
                                    code_flags=tuple(r["flags"] for r in members),slot_label=slot_label)
             ordered.append((stamp,first["mid"],order))
+        with self._lock:
+            pending = self._db.execute("""SELECT d.*,o.flags FROM room_dispatches d JOIN routes r
+                ON r.code=d.code AND r.target=d.chat LEFT JOIN duty_overnight o ON o.day=d.day AND o.code=d.code
+                WHERE d.day=? AND d.closed=0 AND d.booking_id IS NULL
+                AND json_extract(d.fields,'$.collection') IS NOT NULL""", (day.isoformat(),)).fetchall()
+        for row in pending:
+            fields = json.loads(row["fields"])
+            base, fee = Decimal(fields["price"]), Decimal(fields["fee"])
+            order = OvernightOrder(row["posted"], row["posted"], fields.get("agent","编号群"), "",
+                (row["code"],), _dispatch_service(fields), base, fee, base+fee, "待签到",
+                code_flags=(row["flags"],), slot_label=_PAID_OVN_WAIT)
+            ordered.append((row["posted"],row["mid"],order))
         return [order for _, _, order in sorted(ordered, key=itemgetter(0, 1))]
 
     def settle_overnight_holds(self, now):
@@ -8597,7 +8644,8 @@ class BookingBot:
 
         untimed = any(row[0] == code for row in self.db.untimed_room_dispatches(posted))
         if untimed:
-            page += "\n已出单，时间待补"
+            paid = any(row[0] == code for row in self.db.untimed_room_dispatches(posted,paid_only=True))
+            page += "\n" + (_PAID_OVN_WAIT if paid else "已出单，时间待补")
         waiting = any(row[0] == code for row in self.db.waiting_room_arrivals(posted))
         if waiting:
             page += "\n有单，待签到"
@@ -8650,7 +8698,7 @@ class BookingBot:
                 end_label = _slot_time(datetime.fromtimestamp(schedule.ended_at, MYT), day)
                 status = f"{end_label}  {status}"
             lines.append((schedule.ended_at, status))
-        if not lines and schedule.status == "ok":
+        if not lines and schedule.status == "ok" and not untimed:
             page += "\n本营业日没有可排时段。"
         for _, line in sorted(lines, key=itemgetter(0)):
             if len(page) + len(line) + 1 > 3900:
@@ -8689,6 +8737,8 @@ class BookingBot:
             waiting=[]
             for row in pending:
                 details=json.loads(row["fields"])
+                if "collection" in details:
+                    continue  # Already itemized in the overnight ledger.
                 if details.get("overnight") or (details.get("mode") and int(details.get("hours",0))>=6):
                     waiting.append(f"{row['code']} · "+("时长待补" if "starts" in details else "时间待补"))
             if waiting:
@@ -9049,8 +9099,12 @@ class BookingBot:
             rows = self.db.overnight_starts(now, references=True)
             booked = {r[0] for r in self.db._db.execute("SELECT DISTINCT code FROM pending_ovn_references WHERE day=?",
                                                         (duty_day(now).isoformat(),))}
+            paid = self.db.untimed_room_dispatches(queried,paid_only=True)
+            paid_codes = {r[0] for r in paid}
+            booking_lines = [line for line in booking_lines if line.partition("👉")[0] not in paid_codes]
+            booking_lines.extend(f"{code}👉{_PAID_OVN_WAIT}" for code,_ in paid)
             if rows is not None:
-                rows = [r for r in rows if r[0] not in booked]
+                rows = [r for r in rows if r[0] not in booked | paid_codes]
             waiting = self.db.mirror_waiting_codes(queried)
         if rows is None:
             reports = self.room_report_lines(duty_day(now))
@@ -9107,12 +9161,16 @@ class BookingBot:
         held_codes={r[0] for r in untimed}
         ready=[r for r in ready if r[0] not in held_codes]
         later=[r for r in later if r[0] not in held_codes]
-        self.reply_grouped_codes(message, heading, ready, later=later, mirror=mirror, clarifying=clarifying, untimed=untimed,
+        paid = self.db.untimed_room_dispatches(self.now(), paid_only=True) if untimed else []
+        paid_codes = {r[0] for r in paid}
+        untimed = [r for r in untimed if r[0] not in paid_codes]
+        mirror = [r for r in mirror if r[0].partition("👉")[0] not in paid_codes]
+        self.reply_grouped_codes(message, heading, ready, later=later, mirror=mirror, clarifying=clarifying, untimed=untimed, paid=paid,
                                 pending=pending, early=early, holds=holds, booking_lines=booking_lines)
 
-    def reply_grouped_codes(self, message, heading, rows, *, untimed=(), later=(), mirror=(), clarifying=(), pending=(), early=(), holds=(),
+    def reply_grouped_codes(self, message, heading, rows, *, untimed=(), paid=(), later=(), mirror=(), clarifying=(), pending=(), early=(), holds=(),
                             booking_lines=None, empty="暂无"):
-        has_entries = any((rows, later, mirror, clarifying, pending, early, holds, untimed))
+        has_entries = any((rows, later, mirror, clarifying, pending, early, holds, untimed, paid))
         if not has_entries and booking_lines is None:
             self.reply(message, heading + "\n" + empty)
             return
@@ -9157,6 +9215,10 @@ class BookingBot:
             section = "\n\n已出单，时间待补"
             append(section, section)
             append_groups(untimed, section)
+        if paid:
+            section = "\n\n"+_PAID_OVN_WAIT
+            append(section, section)
+            append_groups(paid, section)
         if pending:
             section = "\n\n有单，待签到"
             append(section, section)
@@ -9651,6 +9713,11 @@ class BookingBot:
                     and 0 < original.get("message_id", 0) < message["message_id"]
                     and self.db.is_destination(message["chat"]["id"])):
                 self.db.track_order_input(original)
+                body = (original.get("text") or original.get("caption") or "").strip()
+                if _DRIVER_COLLECTION.fullmatch(body) and _direct_worker_author(original):
+                    accepted = self.db.context_dispatch(original,create=True)
+                    print(f"Native overnight order replay mid={original['message_id']} accepted={accepted}", flush=True)
+                    return True
                 matched = self.db.record_group_checkin(original, original.get("text") or original.get("caption") or "")
                 print(f"OVN native payment replay matched={bool(matched)}", flush=True)
             return True
@@ -10194,7 +10261,7 @@ def _board_states(pages):
         for line in _BOARD_FOOTER.sub("",page).splitlines()[1:]:
             if line in ("OVN Booking", "Ovn Booking wait confirm"):
                 break
-            if line in ("已出单，时间待补","Mirror 等待","外出待确认","顾客未到，继续等","提前预约待确认","有单，待签到","顾客已到，等待签到"):
+            if line in (_PAID_OVN_WAIT,"已出单，时间待补","Mirror 等待","外出待确认","顾客未到，继续等","提前预约待确认","有单，待签到","顾客已到，等待签到"):
                 waiting_section = line
                 continue
             prefix, _, members = line.partition(" ")
