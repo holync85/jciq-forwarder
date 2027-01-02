@@ -621,7 +621,7 @@ _MIRROR_HEADER = re.compile(
     r"([1-9]\d?)[ \t]*(?:h|hr|hrs|hour|hours)(?:[ \t]*[1-9]\d?[ \t]*s)?", _FLAGS)
 _MIRROR_ARRIVAL = re.compile(
     r"(?:客人|顾客|顧客)\s*(?:已(?:经|經)?\s*)?到(?:了)?\s*(?:mirror|照镜|照鏡)"
-    r"(?:[ \t]+(?:rm[ \t]*)?[1-9]\d{1,4})?(?:[ \t]+room)?[.!。！]?", _FLAGS)
+    r"(?:[ \t]*(?:rm[ \t]*)?(?P<price>[1-9]\d{0,5}))?(?:[ \t]*room)?[.!。！]?", _FLAGS)
 _ARRIVAL_CUE = re.compile(
     r"(?:(?:customer|ctm|guest)[ \t]+)?(?:r|reach(?:ed)?|arrived|(?:dah[ \t]+|sudah[ \t]+)?sampai|room(?:[ \t]+lai)?)"
     r"(?:[ \t]+(?:bro|boss))?|(?:客人|顾客|顧客)?(?:已经|已經|已)?到(?:了|啦)", _FLAGS)
@@ -695,7 +695,7 @@ def _mirror_offer(message, text):
     listed = _MIRROR_CODE_LIST.fullmatch(" ".join(lines))
     arrival = len(lines) == 1 and _MIRROR_ARRIVAL.fullmatch(lines[0])
     if pair or arrival:
-        codes, minutes, amount = None, 60, ""
+        codes, minutes, amount = None, 60, (arrival["price"] or "") if arrival else ""
     elif package:
         if int(package[2]) > 24:
             return None
@@ -705,9 +705,7 @@ def _mirror_offer(message, text):
     elif local_prices:
         codes, minutes, amount = [local_prices["code"].upper()], 60, ""
     elif compact:
-        # The leading number can also be a worker number. The room determines
-        # the candidate. Only RM or the actual check-in establishes the amount.
-        codes, minutes, amount = None, 60, compact[2] if compact[1] else ""
+        codes, minutes, amount = None, 60, compact[2]
     else:
         header = _MIRROR_HEADER.fullmatch(lines[0])
         codes = [line.upper() for line in lines[1:]]
@@ -738,7 +736,9 @@ def _mirror_offer(message, text):
         return None
     short = package or compact or local_prices or pair or arrival
     label = "short:" + " ".join(text.lower().split()) if short else "/".join(sorted(codes))
-    key = f"{sender['id']}:{sent}:{minutes}:{amount}:" + label
+    # Keep the identity used by older workers for forwards and duplicate updates.
+    identity_price = "" if arrival or (compact and not compact[1]) else amount
+    key = f"{sender['id']}:{sent}:{minutes}:{identity_price}:" + label
     if short and not origin and not any(k.startswith("forward_") for k in message):
         key += f":{message['chat']['id']}:{message['message_id']}"
     return codes, minutes, amount, key, bool(arrival)
@@ -1536,6 +1536,8 @@ def _dispatch_card_fields(text, code, *, linked=False):
 
 
 def _room_dispatch_patch(text, code, posted, *, linked=False):
+    if re.fullmatch(r"[1-9]\d{0,5}", text.strip()):
+        return {"price": text.strip()}
     fields = _dispatch_card_fields(text, code, linked=linked)
     if fields is None:
         fields = _partial_room_fields(text, code, linked=linked)
@@ -3053,6 +3055,7 @@ class Ledger:
                     if len(parts) == 3 and parts[1].isdigit() and int(parts[1]) < row["posted"]:
                         db.execute("UPDATE mirror_offers SET forwarded=1 WHERE chat=? AND mid=?",
                                    (row["chat"], row["mid"]))
+            self._restore_mirror_prices(db)
             db.execute("CREATE INDEX IF NOT EXISTS mirror_by_origin ON mirror_offers(origin,forwarded)")
             # A check-in settles the shared offer even after checkout. Keep its original
             # second for historical queries. Identical native posts alone cannot link rooms.
@@ -3682,6 +3685,8 @@ class Ledger:
         ref = target.get("message_id")
         with self._write() as db:
             part = db.execute("SELECT * FROM room_dispatch_parts WHERE chat=? AND mid=?", (chat,mid)).fetchone()
+            if not part and text.isdecimal() and self.mirror_copy(chat,mid,topic):
+                return True
             seq = message.get("_update_id",0)
             if part and (part["revision"],part["seq"])>=(rev,seq):
                 return True
@@ -3732,7 +3737,7 @@ class Ledger:
                                             (code,posted+900,posted)).fetchone()
                             if not busy:
                                 row=candidate
-                        elif follow and (not patch or (candidate["booking_id"] is None and not _DISPATCH_LANGUAGE.match(text)
+                        elif follow and (not patch or (text.isdecimal() and "price" not in previous) or (candidate["booking_id"] is None and not _DISPATCH_LANGUAGE.match(text)
                                 and not re.search(rf"(?<!\w){re.escape(code)}(?!\w)",text,_FLAGS))) and any(k not in previous for k in follow) and all(
                                 k not in previous or previous[k]==v for k,v in follow.items()):
                             row,patch=candidate,follow
@@ -3755,6 +3760,9 @@ class Ledger:
                 root=mid
                 if self.lookup(chat,mid) or db.execute("SELECT 1 FROM work_ovn_receipts WHERE chat=? AND message_id=?",
                                                        (chat,mid)).fetchone():
+                    return False
+                if recover and text.isdecimal():
+                    # Legacy intake did not retain authors or numeric-message context.
                     return False
                 if recover and "starts" not in patch and db.execute(
                         "SELECT 1 FROM booking_intake WHERE chat=? AND mid>? LIMIT 1",(chat,mid)).fetchone():
@@ -5171,9 +5179,75 @@ class Ledger:
                     WHERE chat=? AND mid=?""", (arrival["chat"],arrival["mid"]))
 
 
+    @staticmethod
+    def _restore_mirror_prices(db):
+        # Original short offers retain the normalized message in the stable deduplication key.
+        rows = db.execute("""SELECT chat,mid,origin,booking_id FROM mirror_offers
+            WHERE amount='' AND origin LIKE '%:short:%'""").fetchall()
+        for chat, mid, origin, booking_id in rows:
+            body = origin.partition(":short:")[2].removesuffix(f":{chat}:{mid}")
+            arrival = _MIRROR_ARRIVAL.fullmatch(body)
+            compact = _MIRROR_SHORT.fullmatch(body)
+            price = arrival["price"] if arrival else compact[2] if compact else None
+            if price:
+                db.execute("UPDATE mirror_offers SET amount=? WHERE chat=? AND mid=?", (price,chat,mid))
+                db.execute("UPDATE bookings SET amount=? WHERE id=? AND amount=''", (price,booking_id))
+
     def register_mirror_offer(self, message, offer):
         with self._write() as db:
-            return self._register_mirror_offer(db, message, offer)
+            added = self._register_mirror_offer(db, message, offer)
+            if added and offer[4] and _direct_worker_author(message):
+                self._join_pending_mirror_price(db, message)
+            return added
+
+    def _join_pending_mirror_price(self, db, message):
+        chat, mid, posted = message["chat"]["id"], message["message_id"], message["date"]
+        topic = source_topic(message) or 0
+        offer = self.mirror_copy(chat, mid, topic)
+        if not offer or offer["closed"] is not None or offer["peer_checkin"] is not None:
+            return
+        target = message.get("reply_to_message") or {}
+        if target and (target.get("chat", {}).get("id") != chat or (source_topic(target) or 0) != topic):
+            return
+        ref = target.get("message_id")
+        candidates = db.execute("""SELECT d.mid,d.fields FROM room_dispatches d
+            WHERE chat=? AND topic=? AND code=? AND closed=0 AND booking_id IS NULL AND mid<? AND expires>?
+            AND ((? IS NOT NULL AND mid=?) OR (? IS NULL AND sender=? AND posted BETWEEN ? AND ?))
+            ORDER BY mid DESC LIMIT 2""", (chat,topic,offer["code"],mid,posted,ref,ref,ref,
+                message["from"]["id"],posted-900,posted)).fetchall()
+        if len(candidates) != 1:
+            return
+        root, fields = candidates[0]
+        fields = json.loads(fields)
+        if set(fields) != {"price"} or (offer["amount"] and offer["amount"] != fields["price"]):
+            return
+        db.execute("UPDATE mirror_offers SET amount=? WHERE chat=? AND mid=?", (fields["price"],chat,offer["mid"]))
+        db.execute("INSERT OR IGNORE INTO mirror_copies VALUES(?,?,?)",(chat,root,offer["mid"]))
+        db.execute("UPDATE room_dispatches SET closed=1 WHERE chat=? AND mid=?", (chat,root))
+
+    def note_mirror_price(self, message, price):
+        chat, mid, posted = message["chat"]["id"], message["message_id"], message["date"]
+        topic = source_topic(message) or 0
+        reply = message.get("reply_to_message") or {}
+        if reply and (reply.get("chat", {}).get("id") != chat or (source_topic(reply) or 0) != topic):
+            return False
+        with self._write() as db:
+            if self.mirror_copy(chat,mid,topic):
+                return True
+            ref = reply.get("message_id")
+            rows = db.execute("""SELECT o.mid,o.code FROM mirror_candidate_status o WHERE chat=? AND topic=?
+                AND mid<? AND posted<=? AND closed IS NULL AND peer_checkin IS NULL AND deadline>?
+                AND ((? IS NULL AND arrival_activity IS NOT NULL) OR EXISTS
+                (SELECT 1 FROM mirror_copies c WHERE c.chat=o.chat AND c.mid=? AND c.original=o.mid))
+                LIMIT 2""", (chat,topic,mid,posted,posted,ref,ref)).fetchall()
+            if len(rows) != 1 or self.work_codes(chat) != [rows[0]["code"]]:
+                return False
+            root = rows[0]["mid"]
+            db.execute("UPDATE mirror_offers SET amount=? WHERE chat=? AND mid=?", (price,chat,root))
+            db.execute("INSERT INTO mirror_copies VALUES(?,?,?)", (chat,mid,root))
+            db.execute("UPDATE mirror_short_context SET last_mid=max(last_mid,?) WHERE chat=? AND topic=? AND original=?",
+                       (mid,chat,topic,root))
+            return True
 
     def _register_mirror_offer(self, db, message, offer):
         codes, minutes, amount, origin, arrival = offer
@@ -7079,6 +7153,8 @@ class Ledger:
                 db.execute("""UPDATE arrival_prices SET price_mid=?,price_at=?,amount=?
                     WHERE chat=? AND mid=? AND (price_mid IS NULL OR price_mid<?)""",
                     (mid,posted,amount,chat,rows[0]["mid"],mid))
+                return True
+            return False
 
     def revise_booking(self, message, reference, *, reply=False):
         """Replace one identified reservation, its occupied slot and its commercial details together."""
@@ -9502,6 +9578,10 @@ class BookingBot:
                 if reference and self.db.mirror_copy(message["chat"]["id"],reference,source_topic(message)):
                     if self.observe_mirror(message,body):
                         return True
+        if (not edited and not message.get("edit_date") and message.get("date") and body.isdecimal()
+                and re.fullmatch(r"[1-9]\d{0,5}",body) and _direct_worker_author(message)
+                and self.db.note_mirror_price(message,body)):
+            return True
         if self.db.context_dispatch(message):
             return True
         if self.db.room_wait_update(message,body):
@@ -9572,7 +9652,8 @@ class BookingBot:
         if (not edited and not message.get("edit_date") and not message.get("reply_to_message")
                 and re.fullmatch(r"[1-9]\d{1,5}", text) and _direct_worker_author(message)
                 and self.db.is_destination(chat)):
-            self.db.note_arrival_price(message, text)
+            if self.db.note_arrival_price(message, text):
+                return True
         local_order = None
         body = (text or message.get("caption") or "").strip()
         menu = _menu_booking(body,message.get("date"))

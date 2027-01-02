@@ -86,3 +86,48 @@ class ContextDispatchTest(unittest.TestCase):
         self.post(22,'15min',at(18,2),reply_to_message=original)
         row,=self.db.upcoming('712',at(18))
         self.assertEqual((row.start,row.source_message),(at(18,17),20))
+
+    def test_room_number_is_independent_of_price(self):
+        price = self.post(40, '712', at(16))
+        self.post(41, '15min', at(16,1), reply_to_message=price)
+        row, = self.db.upcoming('712', at(16))
+        self.assertEqual((row.amount, row.source_message, row.start), ('712', 40, at(16,16)))
+
+    def test_mirror_arrival_with_price(self):
+        message = self.post(40, '客人到 mirror 240 room', at(16))
+        self.bot.handle(message)
+        self.assertEqual(self.db.mirror_copy(self.room,40,0)['amount'], '240')
+        self.assertEqual(self.db.mirror_waiting_codes(at(16)), {'712'})
+        self.post(41, 'In', at(16,2))
+        row, = self.db.upcoming('712',at(16))
+        self.assertEqual((row.amount, row.start), ('240', at(16,2)))
+
+    def test_mirror_arrival_then_price(self):
+        self.post(40, '客人到 mirror room', at(16))
+        message = self.post(41, '240', at(16,1))
+        self.bot.handle(message)
+        self.post(42, 'In', at(16,2))
+        row, = self.db.upcoming('712',at(16))
+        self.assertEqual((row.amount, row.source_message), ('240', 40))
+        self.assertFalse(self.db.untimed_room_dispatches(at(16,3)))
+
+    def test_price_then_mirror_arrival(self):
+        price = self.post(40, '240', at(16))
+        self.assertTrue(self.db.untimed_room_dispatches(at(16)))
+        self.post(41, '客人到 mirror room', at(16,1))
+        self.bot.handle(price)
+        self.assertFalse(self.db.untimed_room_dispatches(at(16,1)))
+        self.assertEqual(self.db.mirror_waiting_codes(at(16,1)), {'712'})
+        self.post(42, 'In', at(16,2))
+        row, = self.db.upcoming('712',at(16))
+        self.assertEqual(row.amount, '240')
+
+    def test_restore_known_price_without_overwriting_confirmed_amount(self):
+        self.post(40, '客人到 mirror 240 room', at(16))
+        self.post(41, 'In1/270', at(16,2))
+        with self.db._write() as db:
+            db.execute("UPDATE mirror_offers SET amount='' WHERE chat=?", (self.room,))
+            self.db._restore_mirror_prices(db)
+        self.assertEqual(self.db.mirror_copy(self.room,40,0)['amount'], '240')
+        row, = self.db.upcoming('712',at(16))
+        self.assertEqual(row.amount,'270')
