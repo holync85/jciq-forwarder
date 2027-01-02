@@ -118,3 +118,15 @@ class EarlyBookingTest(unittest.TestCase):
         self.db.restore_early_bookings(at(13,4))
         self.assertEqual(self.db.release_no_shows(at(13,30)), 1)
         self.assertTrue(self.free(13,30))
+
+    def test_customer_not_here_keep_waiting_then_check_in_at_140(self):
+        self.book()
+        self.ask()
+        self.post("222", 35, "顾客还没到，继续等", at(13,25), sender=fixture.WORKER)
+        self.post(None, 1001, "/now", at(13,30), sender={"id": fixture.fixture.OWNER})
+        self.assertEqual(self.db.lookup(fixture.ROOMS["222"], 15).state, "sent")
+        self.assertFalse(self.free(13,30))
+        self.post("222", 38, "in1/250", at(13,40), sender=fixture.WORKER)
+        self.post(None, 1002, "/now", at(13,40), sender={"id": fixture.fixture.OWNER})
+        self.assertIn("222👉2:40pm", self.wire.call_args.args[1]["text"])
+        self.assertEqual(self.db.lookup(fixture.ROOMS["222"], 15).end, at(14,40))

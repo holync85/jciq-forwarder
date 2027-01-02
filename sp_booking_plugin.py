@@ -3951,7 +3951,10 @@ class Ledger:
             return False
         yes = _CONTEXT_YES.fullmatch(text) or re.fullmatch(r"(?:这单|這單)?(?:可以(?:提早)?接?|能接|boleh|can)",text,_FLAGS)
         no = _CONTEXT_NO.fullmatch(text) or re.fullmatch(r"(?:这单|這單)?(?:不可以|不能接|接不了|tak boleh|cannot)",text,_FLAGS)
-        waiting = re.fullmatch(r"继续等(?:待)?|繼續等(?:待)?|还在等|還在等|没人来|沒人來|still waiting|keep waiting",text,_FLAGS)
+        waiting = re.fullmatch(
+            r"(?:(?:(?:顾客|顧客|客人)(?:还|還)?(?:没|沒)(?:到|来|來)[，,。.!！\s]*)?"
+            r"(?:继续等(?:待)?|繼續等(?:待)?|还在等|還在等)|没人来|沒人來|still waiting|keep waiting)[。.!！]*",
+            text, _FLAGS)
         if not (yes or no or waiting):
             return False
         reply = message.get("reply_to_message") or {}
