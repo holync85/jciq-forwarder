@@ -2664,6 +2664,19 @@ class Ledger:
                 SELECT s.* FROM ovn_reference_slots s JOIN ovn_reference_groups USING(chat)
                 WHERE NOT EXISTS (SELECT 1 FROM ovn_reference_revisions v
                     WHERE (v.chat,v.mid,v.code,v.day)=(s.chat,s.mid,s.code,s.day));
+            CREATE TABLE IF NOT EXISTS ovn_reference_topics (
+                chat INTEGER, mid INTEGER, topic INTEGER NOT NULL, PRIMARY KEY(chat,mid)
+            );
+            CREATE TABLE IF NOT EXISTS ovn_hold_policy (
+                singleton INTEGER PRIMARY KEY CHECK(singleton=1), first_day TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS ovn_hold_resolutions (
+                chat INTEGER, mid INTEGER, code TEXT, day TEXT, booking_id INTEGER,
+                resolved_at INTEGER NOT NULL, PRIMARY KEY(chat,mid,code,day)
+            );
+            CREATE VIEW IF NOT EXISTS pending_ovn_references AS
+                SELECT s.* FROM active_ovn_references s WHERE NOT EXISTS (
+                    SELECT 1 FROM ovn_hold_resolutions h WHERE (h.chat,h.mid,h.code,h.day)=(s.chat,s.mid,s.code,s.day));
             CREATE TABLE IF NOT EXISTS ovn_off_alerts (
                 chat INTEGER, mid INTEGER, day TEXT, workers TEXT, retry_at INTEGER,
                 PRIMARY KEY(chat,mid,day,workers)
@@ -5462,7 +5475,7 @@ class Ledger:
                         SELECT 1 FROM availability_blocks p WHERE p.code=duty_members.code
                           AND p.starts<segments.ends AND p.ends>segments.starts
                     )
-                    AND NOT EXISTS (SELECT 1 FROM active_ovn_references v WHERE v.code=duty_members.code
+                    AND NOT EXISTS (SELECT 1 FROM pending_ovn_references v WHERE v.code=duty_members.code
                         AND v.starts-{OVERNIGHT_LEAD_SECONDS}<segments.ends AND v.starts+60*v.minutes>segments.starts)
                     AND NOT EXISTS (
                         SELECT 1 FROM bookings
@@ -5503,7 +5516,7 @@ class Ledger:
                         SELECT p.ends FROM availability_blocks p JOIN staff USING (code)
                         WHERE p.ends>:now AND p.ends<:close
                         UNION ALL
-                        SELECT v.starts+v.minutes*60 FROM active_ovn_references v JOIN staff USING(code)
+                        SELECT v.starts+v.minutes*60 FROM pending_ovn_references v JOIN staff USING(code)
                         WHERE v.starts+v.minutes*60>:now AND v.starts+v.minutes*60<:close
                         UNION ALL
                         SELECT a.opens FROM room_shift_starts a JOIN staff USING (code)
@@ -5720,12 +5733,12 @@ class Ledger:
         # Include prebookings recorded only in the designated group. When the
         # work ledger already contains that worker and time, show its priced row once.
         with self._lock:
-            refs = self._db.execute("""SELECT s.*,d.body,d.source,
+            refs = self._db.execute("""SELECT s.*,d.body,d.source,h.booking_id AS resolved_booking,
                 (SELECT flags FROM duty_overnight o WHERE o.day=s.day AND o.code=s.code) AS flags
-                FROM active_ovn_references s
-                LEFT JOIN ovn_reference_details d USING(chat,mid) WHERE s.day=?
+                FROM active_ovn_references s LEFT JOIN ovn_hold_resolutions h USING(chat,mid,code,day)
+                LEFT JOIN ovn_reference_details d USING(chat,mid) WHERE s.day=? AND (h.mid IS NULL OR h.booking_id IS NOT NULL)
                 ORDER BY s.chat,s.mid,s.code""",(day.isoformat(),)).fetchall()
-        reference_slots = {(r["code"], r["starts"]) for r in refs}
+        reference_slots = {(r["code"], r["starts"]) for r in refs if r["resolved_booking"] is None}
         for idx,(stamp,ident,order) in enumerate(ordered):
             missing = [code for code,(start,_) in zip(order.codes,order.member_slots)
                        if (code,start) in reference_slots and (code,start) not in room_slots]
@@ -5743,7 +5756,7 @@ class Ledger:
                 ordered[idx]=(stamp,ident,replace(order,agent=sources.pop()))
         occupied = {(code,stamp) for _,_,order in ordered for code,(stamp,_) in zip(order.codes,order.member_slots)}
         for _, group_rows in groupby(refs, itemgetter("chat","mid")):
-            members = [r for r in group_rows if (r["code"],r["starts"]) not in occupied]
+            members = [r for r in group_rows if r["resolved_booking"] is None and (r["code"],r["starts"]) not in occupied]
             if not members:
                 continue
             first = members[0]
@@ -5799,6 +5812,31 @@ class Ledger:
                                    code_flags=tuple(r["flags"] for r in members),slot_label=slot_label)
             ordered.append((stamp,first["mid"],order))
         return [order for _, _, order in sorted(ordered, key=itemgetter(0, 1))]
+
+    def settle_overnight_holds(self, now):
+        """Hand a prebooking to its room order, or expire just its provisional hold at 6pm MYT."""
+        local = now.astimezone(_LEDGER_MYT)
+        day = duty_day(local)
+        last_due = day if local >= datetime.combine(day, time(18), _LEDGER_MYT) else day-timedelta(days=1)
+        with self._write() as db:
+            db.execute("INSERT OR IGNORE INTO ovn_hold_policy VALUES(1,?)", (day.isoformat(),))
+            db.execute(f"""INSERT OR IGNORE INTO ovn_hold_resolutions
+                SELECT s.chat,s.mid,s.code,s.day,min(b.id),:now
+                FROM pending_ovn_references s JOIN bookings b ON b.code=s.code
+                JOIN routes r ON r.code=b.code AND r.target=b.target_chat
+                WHERE s.day>=(SELECT first_day FROM ovn_hold_policy)
+                  AND b.state='sent' AND {IS_OVERNIGHT_BOOKING}
+                  AND (b.source_chat=b.target_chat OR b.target_message>0 OR EXISTS (
+                    SELECT 1 FROM work_ovn_receipts w WHERE w.chat=b.target_chat AND w.booking_id=b.id))
+                  AND date(b.starts,'unixepoch','+5 hours')=s.day
+                  AND (b.starts=s.starts OR (s.starts IS NULL AND NOT EXISTS (
+                      SELECT 1 FROM active_ovn_references x WHERE x.code=s.code AND x.day=s.day
+                      AND (x.chat,x.mid)!=(s.chat,s.mid))))
+                GROUP BY s.chat,s.mid,s.code,s.day HAVING count(*)=1""", {"now":_timestamp(now)})
+            db.execute("""INSERT OR IGNORE INTO ovn_hold_resolutions
+                SELECT chat,mid,code,day,NULL,? FROM pending_ovn_references
+                WHERE day BETWEEN (SELECT first_day FROM ovn_hold_policy) AND ?""",
+                       (_timestamp(now),last_due.isoformat()))
 
     def bind_overnight_reference_group(self, chat):
         with self._write() as db:
@@ -5954,7 +5992,8 @@ class Ledger:
         text = (message.get("text") or message.get("caption") or "").strip()
         mid = message["message_id"]
         revision = message.get("edit_date") or message["date"]
-        cancelled = text.casefold() in {"cc", "cancel", "cancelled", "取消"}
+        named_cc = re.fullmatch(r"(?:cc\s+(\d{3}|MM)|(\d{3}|MM)\s+cc)", text, _FLAGS)
+        cancelled = bool(named_cc) or text.casefold() in {"cc", "cancel", "cancelled", "取消"}
         reply = message.get("reply_to_message") or {}
         reply_mid = reply.get("message_id") if reply.get("chat", {}).get("id") == chat else None
         posted = datetime.fromtimestamp((message.get("forward_origin") or {}).get("date")
@@ -5984,6 +6023,28 @@ class Ledger:
                 db.execute("INSERT OR REPLACE INTO ovn_reference_details VALUES(?,?,?,?)",(chat,mid,text,source))
             if decision:
                 return decision
+            if (named_cc or (cancelled and not reply_mid and not prior and not edited
+                             and not message.get("edit_date"))):
+                if not _direct_worker_author(message, allow_quote=True):
+                    return
+                code = (named_cc[1] or named_cc[2]).upper() if named_cc else None
+                slots = db.execute("""SELECT s.* FROM pending_ovn_references s
+                    LEFT JOIN ovn_reference_topics t USING(chat,mid)
+                    WHERE s.chat=? AND coalesce(t.topic,0)=? AND s.day>=?
+                    AND (? IS NULL OR s.code=?)""",
+                    (chat,source_topic(message) or 0,duty_day(posted).isoformat(),code,code)).fetchall()
+                if reply_mid:
+                    anchors = {(r["mid"],r["code"],r["day"]) for r in targets}
+                    slots = [r for r in slots if (r["mid"],r["code"],r["day"]) in anchors]
+                # Remember even an ambiguous command so replay cannot cancel a later booking.
+                db.execute("INSERT OR REPLACE INTO ovn_reference_messages VALUES(?,?,?,1)",(chat,mid,revision))
+                if len(slots) == 1:
+                    r = slots[0]
+                    db.execute("INSERT OR IGNORE INTO ovn_hold_resolutions VALUES(?,?,?,?,NULL,?)",
+                               (chat,r["mid"],r["code"],r["day"],revision))
+                elif slots:
+                    return mid, "Please reply cc to the original overnight booking."
+                return
             if cancelled and reply_mid:
                 mid = reply_mid
                 prior = db.execute("SELECT version,cancelled FROM ovn_reference_messages WHERE chat=? AND mid=?",
@@ -6064,6 +6125,9 @@ class Ledger:
                                          (chat, code, day_key)).fetchall()
                     if len(pending) == 1 and (pending[0]["starts"] in (None, starts) or starts is None):
                         original = pending[0]["mid"]
+                if original == mid or reply_mid == original:
+                    db.execute("INSERT OR IGNORE INTO ovn_reference_topics VALUES(?,?,?)",
+                               (chat,original,source_topic(message) or 0))
                 if original == mid:
                     keep.add(code)
                 latest = db.execute("""SELECT max(version) FROM (
@@ -6095,7 +6159,7 @@ class Ledger:
 
     def overnight_reference_slots(self, code, day):
         with self._lock:
-            return self._db.execute("""SELECT DISTINCT starts,minutes FROM active_ovn_references WHERE code=? AND day=? ORDER BY starts""",
+            return self._db.execute("""SELECT DISTINCT starts,minutes FROM pending_ovn_references WHERE code=? AND day=? ORDER BY starts""",
                 (code, day.isoformat())).fetchall()
 
     def overnight_slots_for_code(self, code, day):
@@ -6140,7 +6204,7 @@ class Ledger:
                         SELECT p.code,p.starts,p.ends FROM availability_blocks p JOIN roster r USING (code)
                         WHERE p.ends>r.first AND p.starts<r.closing+?
                         UNION ALL
-                        SELECT v.code,v.starts,v.starts+v.minutes*60 FROM active_ovn_references v
+                        SELECT v.code,v.starts,v.starts+v.minutes*60 FROM pending_ovn_references v
                         JOIN roster r ON r.code=v.code
                         WHERE ? AND v.starts+v.minutes*60>r.first AND v.starts<r.closing+?
                     )
@@ -7425,6 +7489,8 @@ class BookingBot:
         owner = bool(self.owner and self.owner == sender and not message.get("sender_chat"))
         if command in {"/now","/ovn","/times","/list","/ovnbook"} and self.owner:
             self.db.release_no_shows(self.now())
+        if command in {"/now","/ovn","/times","/list","/ovnbook","/ovndates"} and self.owner:
+            self.db.settle_overnight_holds(self.now())
         if command == "/cctest" and can_view_overnight_orders(message, self.owner, self.report_user_id):
             self.reply(message,self.db.cc_trial_report(duty_day(self.now())))
             return
@@ -7897,7 +7963,7 @@ class BookingBot:
             begin = datetime.combine(day, time(3), MYT)
             entries = self.db._db.execute(f"""
                 WITH slots(code, starts, confirmed) AS (
-                    SELECT code, starts, 1 FROM active_ovn_references WHERE day=?
+                    SELECT code, starts, 1 FROM pending_ovn_references WHERE day=?
                     UNION ALL
                     SELECT b.code, b.starts, b.state='sent' FROM bookings b
                     WHERE b.state IN {OCCUPIED} AND {IS_OVERNIGHT_BOOKING}
@@ -7934,6 +8000,7 @@ class BookingBot:
 
     def show_dated_overnight(self, message, inquiry):
         now = self.now().astimezone(MYT)
+        self.db.settle_overnight_holds(now)
         today = duty_day(now)
         try:
             day = _ovn_query_day(inquiry["day"], today)
@@ -8008,15 +8075,9 @@ class BookingBot:
 
     def ovn_booking_lines(self, now):
         day = duty_day(now)
-        opening = _timestamp(datetime.combine(day, time(3), MYT))
-        rows = self.db._db.execute(f"""WITH slots(code,starts) AS (
-            SELECT code,starts FROM active_ovn_references WHERE day=:day
-                AND (starts IS NULL OR minutes IS NULL OR starts+minutes*60>:now)
-            UNION SELECT b.code,b.starts FROM bookings b WHERE b.state IN {OCCUPIED}
-                AND {IS_OVERNIGHT_BOOKING} AND b.ends>:now
-                AND b.starts>=:opening AND b.starts<:opening+86400)
-            SELECT code,starts FROM slots ORDER BY starts,code""",
-            {"day":day.isoformat(), "now":_timestamp(now), "opening":opening}).fetchall()
+        rows = self.db._db.execute("""SELECT DISTINCT code,starts FROM pending_ovn_references
+            WHERE day=? AND (starts IS NULL OR minutes IS NULL OR starts+minutes*60>?)
+            ORDER BY starts,code""", (day.isoformat(),_timestamp(now))).fetchall()
         return [f"{code}👉{_slot_time(datetime.fromtimestamp(stamp,MYT),day) if stamp is not None else '时间待补'}"
                 for code,stamp in rows]
 
@@ -8026,7 +8087,7 @@ class BookingBot:
         with self.db.read_snapshot():
             booking_lines = self.ovn_booking_lines(now)
             rows = self.db.overnight_starts(now, references=True)
-            booked = {r[0] for r in self.db._db.execute("SELECT DISTINCT code FROM active_ovn_references WHERE day=?",
+            booked = {r[0] for r in self.db._db.execute("SELECT DISTINCT code FROM pending_ovn_references WHERE day=?",
                                                         (duty_day(now).isoformat(),))}
             if rows is not None:
                 rows = [r for r in rows if r[0] not in booked]
@@ -8081,21 +8142,6 @@ class BookingBot:
             pending = [r for r in pending if r[0] not in codes]
             ready = [r for r in ready if r[0] not in codes]
             later = [r for r in later if r[0] not in codes]
-        if heading == "Now":
-            day = duty_day(now)
-            with self.db._lock:
-                reserved = self.db._db.execute(f"""WITH slots(code,starts) AS (
-                      SELECT code,starts FROM active_ovn_references WHERE day=:day
-                        AND (starts IS NULL OR minutes IS NULL OR starts+minutes*60>:now)
-                      UNION SELECT b.code,b.starts FROM bookings b WHERE b.state IN {OCCUPIED}
-                        AND {IS_OVERNIGHT_BOOKING} AND b.ends>:now
-                        AND b.starts>=:opening AND b.starts<:opening+86400)
-                    SELECT DISTINCT s.code,s.starts FROM slots s JOIN duty_members d ON d.code=s.code
-                    WHERE d.day=:day ORDER BY s.starts,s.code""",
-                    {"day":day.isoformat(),"now":current,"opening":_timestamp(datetime.combine(day,time(3),MYT))}).fetchall()
-            if reserved:
-                booking_lines = [f"{code}👉{_slot_time(datetime.fromtimestamp(stamp,MYT),day) if stamp is not None else '时间待补'}"
-                                 for code,stamp in reserved]
         self.reply_grouped_codes(message, heading, ready, later=later, mirror=mirror, clarifying=clarifying,
                                 pending=pending, early=early, holds=holds, booking_lines=booking_lines)
 
@@ -8170,7 +8216,7 @@ class BookingBot:
         if booking_lines is not None:
             if not has_entries:
                 append("\n" + empty, "")
-            section = "\n\nOVN Booking"
+            section = "\n\nOvn Booking wait confirm" if heading == "Ovn list" else "\n\nOVN Booking"
             append(section, "")
             for line in booking_lines or ["暂无"]:
                 append("\n" + line, section + "\n" + line)
@@ -9122,7 +9168,7 @@ def _board_states(pages):
     for _, page in pages:
         waiting_section = ""
         for line in _BOARD_FOOTER.sub("",page).splitlines()[1:]:
-            if line == "OVN Booking":
+            if line in ("OVN Booking", "Ovn Booking wait confirm"):
                 break
             if line in ("Mirror 等待","外出待确认","顾客未到，继续等","提前预约待确认","有单，待签到"):
                 waiting_section = line
@@ -9405,7 +9451,7 @@ class _LiveAvailabilityBoards:
         with self.db.read_snapshot():
             refs = self.db._db.execute("""SELECT s.chat,s.mid,s.code,s.starts,s.minutes,
                     e.ended_at, d.day IS NOT NULL AND m.code IS NULL AND a.opens IS NULL AS absent
-                FROM active_ovn_references s
+                FROM pending_ovn_references s
                 LEFT JOIN effective_shift_ends e USING(day,code)
                 LEFT JOIN duty_days d USING(day) LEFT JOIN duty_members m USING(day,code)
                 LEFT JOIN room_shift_starts a USING(day,code)
@@ -9467,6 +9513,7 @@ class _LiveAvailabilityBoards:
             log.warning("名单更新异常提醒送达未确认。")
 
     def refresh(self, now, stopped=None):
+        self.db.settle_overnight_holds(now)
         self.db.release_no_shows(now)
         timestamp = now.timestamp()
         if timestamp < self.flood_until:

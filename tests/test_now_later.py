@@ -56,7 +56,7 @@ class TestNowLater(unittest.TestCase):
             self.book(code, self.at(23) if code != 'C1' else self.at(22, 45),
                       480, i * 2 + 2, overnight=(code != 'C1'))
         # A1 has exactly 15 minutes left before OVN. C1 has an adjacent ordinary job.
-        self.assertEqual(self.ask('/now 2h', self.at(20)), 'Now\n🇹🇭 A1👉8:45pm\n🇹🇭 C1👉8:45pm\n\nOVN Booking\nA1👉11pm\nB1👉11pm')
+        self.assertEqual(self.ask('/now 2h', self.at(20)), 'Now\n🇹🇭 A1👉8:45pm\n🇹🇭 C1👉8:45pm')
 
     def test_skip_short_gaps_and_round_up_checkout_seconds(self):
         self.roster({'A1': ('🇹🇭', True)})

@@ -42,7 +42,7 @@ class OnlyOvernightTest(unittest.TestCase):
             '9.45pm-10pm  Ovn standby', '10pm-6am  booking (OVN)',
         ])
         self.assertNotEqual(self.db.get(ordinary).state, 'cancelled')
-        self.assertEqual(self.ask('/ovn', self.at(15)), 'Ovn list\n🇹🇭 908\n\nOVN Booking\nMM👉10pm')
+        self.assertEqual(self.ask('/ovn', self.at(15)), 'Ovn list\n🇹🇭 908')
 
     def test_only_native_declarations_in_a_single_bound_worker_group_apply(self):
         self.roster()

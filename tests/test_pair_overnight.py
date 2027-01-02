@@ -136,9 +136,7 @@ class PairTest(unittest.TestCase):
                 with self.subTest(cmd=cmd, clock=clock):
                     self.original(cmd, chat=work.SOURCE, mid=None)
                     body = booking._BOARD_FOOTER.sub('', self.wire.call_args.args[1]['text'])
-                    available_rows, _, booked = body.partition('\n\nOVN Booking\n')
-                    self.assertEqual(available_rows.splitlines()[1:], [expected])
-                    self.assertEqual(booked.splitlines(), ['T71👉11pm', 'T72👉11pm'] if cmd.startswith('/now') else [])
+                    self.assertEqual(body.splitlines()[1:], [expected])
 
     def test_ordinary_booking_allows_a_query_ending_at_its_start(self):
         self.original('T71 11pm 30', mid=1)
@@ -203,7 +201,7 @@ class OrderedTest(unittest.TestCase):
                   for p in [call.args[1]] if 'reply_parameters' in p}
         self.assertNotIn(1, by_mid)
         self.assertEqual(host.snapshots[1], 'Ovn list\n🇹🇭 T71/T72')
-        self.assertEqual(booking._BOARD_FOOTER.sub('', by_mid[3]), 'Ovn list\n暂无\n\nOVN Booking\nT71👉11pm\nT72👉11pm')
+        self.assertEqual(booking._BOARD_FOOTER.sub('', by_mid[3]), 'Ovn list\n暂无')
         self.assertNotIn(4, by_mid)
         self.assertIn('金额待补', host.snapshots[4])
         self.assertIn('RM278',by_mid[6])
