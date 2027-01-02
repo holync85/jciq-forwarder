@@ -888,18 +888,28 @@ _RECEIPT_FIELDS = re.compile(
 
 
 def _receipt_overnight(lines, posted):
-    header = _RECEIPT_ARRIVAL.fullmatch(lines[0])
-    if not header:
+    if not 6 <= len(lines) <= 10:
         return None
-    if re.fullmatch(r"[^@\d\n]{0,64}@[A-Za-z0-9_]{3,32}", lines[-1]):
-        lines = lines[:-1]
-    if len(lines) < 6:
+    headers = [(i, match) for i, line in enumerate(lines)
+               if (match := _RECEIPT_ARRIVAL.fullmatch(line))]
+    if len(headers) != 1:
         return None
-    fields = _RECEIPT_FIELDS.fullmatch("\n".join(lines[1:-1]))
-    venue = lines[-1]
-    if not fields or not 2 <= len(venue) <= 180 or not any(char.isalpha() for char in venue):
+    index, header = headers[0]
+    body = lines[:index] + lines[index + 1:]
+    # Older dispatches can end with a contact after the venue.
+    for candidate in (body, body[:-1] if re.fullmatch(r"[^@\d\n]{0,64}@[A-Za-z0-9_]{3,32}", body[-1]) else []):
+        for i, venue in enumerate(candidate):
+            fields = _RECEIPT_FIELDS.fullmatch("\n".join(candidate[:i] + candidate[i + 1:]))
+            if fields:
+                break
+        else:
+            continue
+        break
+    else:
         return None
-    if (re.search(r"[@=?？]|\b(?:cc|hold|test|tomorrow|tbc|cancel|pending)\b|明天|取消|待定", venue, _FLAGS)
+    if (not 2 <= len(venue) <= 180 or not any(char.isalpha() for char in venue)
+            or re.fullmatch(r"@[A-Za-z0-9_]+", venue)
+            or re.search(r"[=?？]|\b(?:cc|hold|test|tomorrow|tbc|cancel|pending)\b|明天|取消|待定", venue, _FLAGS)
             or _FIELD_CLOCK.search(venue)):
         return None
     code, hours, base, fee, total, deposit, charged, paid, balance = fields.groups()
@@ -1027,7 +1037,7 @@ def parse_compact_overnight(text, posted):
         return None
     if (split := _CLOCK_PRICE_OVN.fullmatch(lines[0])):
         return _clock_price_overnight(lines, posted, split)
-    if _RECEIPT_ARRIVAL.fullmatch(lines[0]):
+    if any(_RECEIPT_ARRIVAL.fullmatch(line) for line in lines):
         return _receipt_overnight(lines, posted)
     if _ARRIVAL_PACKAGE.match(lines[0]):
         return _arrival_package_overnight(lines, posted)
@@ -2771,6 +2781,10 @@ class Ledger:
                 duty_day TEXT NOT NULL,
                 origin TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS ovn_payments (
+                chat INTEGER NOT NULL, mid INTEGER NOT NULL, order_key TEXT NOT NULL REFERENCES ovn_orders(order_key),
+                posted INTEGER NOT NULL, method TEXT NOT NULL, total_rm INTEGER NOT NULL, PRIMARY KEY(chat,mid)
+            );
             CREATE TABLE IF NOT EXISTS work_ovn_receipts (
                 chat INTEGER NOT NULL, message_id INTEGER NOT NULL,
                 booking_id INTEGER REFERENCES bookings(id), PRIMARY KEY(chat, message_id)
@@ -3656,7 +3670,8 @@ class Ledger:
         dispatch = re.match(r"^(?:(?:[0-9]{3}|MM)\s+)?(?:now send|send now|现在送|现在派车)",text,_FLAGS)
         room = self.work_codes(chat)
         context_candidate = len(room)==1 and _room_dispatch_patch(text,room[0],posted) is not None
-        if not context_candidate and not control and not signal and not dispatch and (not candidates or not re.search(
+        receipt = len(room) == 1 and bool(re.search(r"(?im)^\s*[\w-]+(?:[ +/]+[\w-]+)*\s+in\s*$", text))
+        if not receipt and not context_candidate and not control and not signal and not dispatch and (not candidates or not re.search(
                 r"now|send|book|ovn|incall|outcall|mirror|\brm\s*\d|\d\s*(?:[ap]m|hrs?|hour|min|shot|session|分钟|分鐘|次|s\b)|"
                 r"[0-9][.:][0-9]|现在送|包夜|小时|过夜|预约|派车|派車",text,_FLAGS)):
             return
@@ -3995,6 +4010,37 @@ class Ledger:
                     order.start > now or ((relative or menu) and now < order.start + timedelta(seconds=CHECKIN_GRACE_SECONDS))):
                 self.reserve(row["chat"], row["mid"], order.code, order.start, order.minutes, order.amount,
                              work_confirmed=True, room_priority=True, recover=True, posted=row["posted"], topic=row["topic"])
+
+    def replay_room_receipts(self, day, code, order_minute, payment_minute):
+        chat = self.get_route(code)
+        with self._write() as db:
+            rows = db.execute("""SELECT * FROM booking_intake WHERE source='room' AND day=? AND code=?
+                               AND chat=? ORDER BY posted,mid""", (day, code, chat)).fetchall()
+            originals = []
+            payments = []
+            for row in rows:
+                posted = datetime.fromtimestamp(row["posted"], MYT)
+                minute = posted.strftime("%H:%M")
+                if minute == order_minute and not _NONBOOKING.search(row["body"]):
+                    order = _receipt_overnight([v.strip() for v in row["body"].splitlines() if v.strip()], posted)
+                    if order and order.code == code:
+                        originals.append((row, order))
+                elif minute == payment_minute and row["posted"] == row["revision"]:
+                    payments.append(row)
+            result = "missing" if not originals else "ambiguous"
+            matched = False
+            if len(originals) == 1:
+                row, order = originals[0]
+                result = self.record_work_overnight(chat, row["mid"], order)
+                if result in ("recorded", "duplicate"):
+                    for pay in payments:
+                        if pay["topic"] != row["topic"]:
+                            continue
+                        message = {"date":pay["posted"], "chat":{"id":chat}, "message_id":pay["mid"]}
+                        if pay["reply_mid"]:
+                            message["reply_to_message"] = {"chat":{"id":chat}, "message_id":pay["reply_mid"]}
+                        matched = self._match_group_checkin(message, pay["body"]) or matched
+            print(f"OVN receipt replay {day} {code}: order={result} payment_candidates={len(payments)} matched={bool(matched)}", flush=True)
 
     def retry_dispatch_intake(self, now):
         # Recover an interrupted, just-arrived dispatch only before another room event could supersede it.
@@ -6513,7 +6559,9 @@ class Ledger:
                        FROM ranked GROUP BY order_key
                        HAVING count(DISTINCT chat)=1 AND max(work_count)=1
                    ), members AS (
-                   SELECT 0 AS kind, o.order_key AS key, o.agent, t.origin AS origin, o.service,
+                   SELECT 0 AS kind, o.order_key AS key, o.agent, t.origin AS origin,
+                          o.service || coalesce((SELECT '；' || method || ' RM' || total_rm || ' ✅'
+                              FROM ovn_payments WHERE order_key=o.order_key ORDER BY posted DESC,mid DESC LIMIT 1),'') AS service,
                           o.base_rm AS base, o.supplement_rm AS supplement, o.total_rm AS total,
                           b.id, b.code, b.starts, b.ends, b.state
                    FROM ovn_orders o JOIN ovn_order_members m USING(order_key)
@@ -7700,6 +7748,9 @@ class Ledger:
         """An itemized cash/bank IN receipt can confirm several members of one overnight."""
         if len(text)>500 or not _direct_worker_author(message) or message.get("edit_date"):
             return
+        return self._match_group_checkin(message, text)
+
+    def _match_group_checkin(self, message, text):
         lines = [s.strip() for s in text.splitlines() if s.strip()]
         if len(lines)!=4 or not _FIELD_DATE.fullmatch(lines[0]):
             return
@@ -7746,9 +7797,18 @@ class Ledger:
                         return
                     anchor = self._routed_work_reply(self._work_reply_candidates(db, chat, ref, include_retimes=True), chat)
                     matches = [group for group in matches if anchor and group[0]["id"] == anchor["id"]]
-            if len(matches)==1:
+            if len(matches) == 1 and all(r["state"] == "sent" for r in matches[0]):
+                order_key = matches[0][0]["order_key"]
+                previous = db.execute("SELECT order_key FROM ovn_payments WHERE chat=? AND mid=?",
+                                      (chat, message["message_id"])).fetchone()
+                if previous and previous[0] != order_key:
+                    return False
                 db.executemany("INSERT OR IGNORE INTO booking_attendance VALUES(?,?,?,?)",
-                               [(r["id"],chat,message["message_id"],stamp) for r in matches[0] if r["state"]=="sent"])
+                               [(r["id"],chat,message["message_id"],stamp) for r in matches[0]])
+                db.execute("INSERT OR IGNORE INTO ovn_payments VALUES(?,?,?,?,?,?)",
+                           (chat, message["message_id"], order_key, stamp, lines[3].split()[0].upper(), sum(parts)))
+                return True
+
 
 
 # Small synchronous Telegram Bot API client. Never retries sendMessage implicitly.
@@ -9685,6 +9745,16 @@ class BookingBot:
                 and re.fullmatch(r"[1-9]\d{0,5}",body) and _direct_worker_author(message)
                 and self.db.note_mirror_price(message,body)):
             return True
+        if not edited and _direct_worker_author(message, allow_quote=True) and self.db.is_destination(message["chat"]["id"]):
+            receipt = (message.get("text") or message.get("caption") or "").strip()
+            if self.db.record_group_checkin(message, receipt):
+                return True
+            if not _NONBOOKING.search(receipt):
+                order = _receipt_overnight([line.strip() for line in receipt.splitlines() if line.strip()],
+                                           datetime.fromtimestamp(message["date"], MYT))
+                if order:
+                    self.record_work_overnight(message, order)
+                    return True
         if self.db.context_dispatch(message):
             return True
         if self.db.room_wait_update(message,body):
@@ -9698,7 +9768,6 @@ class BookingBot:
             receipt = message.get("text") or message.get("caption") or ""
             if self.db.record_named_checkin(message, receipt):
                 return True
-            self.db.record_group_checkin(message, receipt)
         if not edited and self.db.dispatch_question(message, (message.get("text") or message.get("caption") or "").strip()):
             return True
         if self.observe_booking_revision(message, edited):
@@ -10538,6 +10607,7 @@ class _LiveAvailabilityBoards:
             initial_sync.wait()
         wake = self.db.availability_changed
         print("Now / Ovn 名单自动更新已启动", flush=True)
+        audited_receipts = False
         archived_day = None
         while not stopped.is_set():
             wake.clear()
@@ -10550,6 +10620,16 @@ class _LiveAvailabilityBoards:
                     self.db.restore_early_bookings(now)
                     archived_day = day
                 self.refresh(now, stopped)
+                if not audited_receipts and day.isoformat() == "2027-01-02":
+                    with self.db._lock:
+                        boards = self.db._db.execute("""SELECT kind,pages FROM live_availability
+                            WHERE kind IN ('ovnbook','ovn','list:920','now')""").fetchall()
+                        for kind, pages in boards:
+                            lines = [line for page in json.loads(pages) for line in page[1].splitlines()]
+                            listed = any(re.search(r"(?<!\d)920(?!\d)", line) for line in lines)
+                            detail = ("paid" if any("BANK RM840" in line for line in lines) else "unpaid") if kind=="ovnbook" else ""
+                            print(f"OVN receipt board 920 {kind} listed={listed} {detail}",flush=True)
+                    audited_receipts = True
             except Exception:
                 log.exception("Now / Ovn 名单刷新失败，将重试。")
             now = datetime.now(MYT).timestamp()
@@ -10646,6 +10726,8 @@ def install(bot, owner_id=None):
     except (OSError, sqlite3.Error, ValueError):
         log.warning("预约未启用，无法打开预约数据库。请核对持久磁盘的挂载路径和写入权限。")
         return None
+
+    db.replay_room_receipts("2027-01-02", "920", "19:49", "22:57")
 
     baseline = os.environ.get("CONFIRMED_SHIFT_BASELINE")
     if baseline:
@@ -10858,4 +10940,3 @@ def install(bot, owner_id=None):
         print(f"纯数字签到：已匹配 {bound}/{len(db.numeric_checkin_scopes)} 条私有绑定", flush=True)
     print("预约模块已启用 /now", flush=True)
     return db
-
