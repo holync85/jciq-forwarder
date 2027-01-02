@@ -307,6 +307,10 @@ class LiveNowTest(unittest.TestCase):
         edits = self.edits(at(13,10))
         self.assertEqual([mid for mid,_ in edits],[102])
         self.assertNotIn('working',edits[0][1])
+        self.wire.side_effect = booking.BoardMessageMissing('gone again',400)
+        self.edits(at(13,11))
+        self.assertFalse(any(c.args[0]=='sendMessage' and c.args[1]['chat_id']==-207
+                             for c in self.wire.call_args_list))
 
     def test_lost_replacement_receipt_does_not_send_again_on_restart(self):
         self.query('/list 275',10,101)

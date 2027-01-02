@@ -9189,10 +9189,13 @@ class _LiveAvailabilityBoards:
                     if key[2] != "now" and not key[2].startswith("list:"):
                         raise
                     with self.db._write() as db:
-                        # A lost send acknowledgement must never publish a second replacement.
+                        # A lost acknowledgement cannot be retried safely. Space
+                        # confirmed replacements apart if a chat removes them again.
                         prior = db.execute("""SELECT 1 FROM availability_board_history
                             WHERE chat=? AND topic=? AND kind=? AND command_mid=? AND page_no=?
-                                AND action='replace' AND status='pending' LIMIT 1""", (*key,command,index)).fetchone()
+                                AND action='replace' AND (status='pending' OR
+                                    (status='confirmed' AND confirmed_at>?)) LIMIT 1""",
+                                           (*key,command,index,_timestamp(datetime.now(MYT))-900)).fetchone()
                         if prior:
                             raise
                         db.execute("UPDATE availability_board_history SET action='replace' WHERE id=?", (event,))
