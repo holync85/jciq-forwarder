@@ -29,6 +29,69 @@ class LiveNowTest(unittest.TestCase):
         return [(payload['message_id'], payload['text']) for method, payload in
                 (call.args for call in self.wire.call_args_list) if method == 'editMessageText']
 
+    def check_room_boards(self, code, start_text, end_text, *, with_order):
+        from test_source_topics import datetime as telegram_clock
+
+        room = fixture.ROOMS[code]
+        when = at(13, 2, 10)
+        finished = at(13, 2, 40)
+        if with_order:
+            self.post(code, 10, f'{code} 1pm 250', at(12))
+        self.post(code, 11, f'{code} 4pm 315', at(12, 1))
+        booking.datetime.now.return_value = telegram_clock.now.return_value = at(12, 2)
+        self.query('/now', 30, 401)
+        self.query('/list ' + code, 31, 402)
+
+        def report(text, mid, instant):
+            telegram_clock.now.return_value = booking.datetime.now.return_value = instant
+            self.db.availability_changed.clear()
+            self.host.dispatch(text, chat=room, mid=mid, **{'from': fixture.WORKER})
+            self.assertTrue(self.db.availability_changed.is_set())
+            return dict(self.edits(instant))
+
+        working = report(start_text, 20, when)
+        self.assertIn('working', working[402])
+        self.assertIn(code + '👉', working[401])
+        free = report(end_text, 21, finished)
+        self.assertEqual(booking._board_states([[401, free[401]]])[code], '有空')
+        self.assertNotIn('working', free[402])
+        self.assertRegex(free[402], r'1\.02(?:\.40)?pm-4pm  free')
+        self.assertIn('4pm-5pm  booking', free[402])
+
+    def test_unquoted_checkout_for_booked_room(self):
+        self.check_room_boards('263', 'In', 'Out', with_order=True)
+
+    def test_numbered_checkout_for_plain_unmatched_in(self):
+        self.check_room_boards('283', 'In', 'Out 1', with_order=False)
+
+    def test_plain_checkout_closes_checked_in_extension_and_outcall(self):
+        self.post('263', 10, 'extend 6h', at(12))
+        self.post('283', 10, '283 2h2s\n司机收420+80', at(12))
+        self.post('283', 11, '现在出发', at(12, 10))
+        for code in ('263', '283'):
+            with self.subTest(code=code):
+                self.post(code, 12, 'In', at(13), sender=fixture.WORKER)
+                booking, = self.db.upcoming(code, at(13))
+                self.assertGreater(booking.end, at(14))
+                self.post(code, 13, 'Out', at(13, 15), sender=fixture.WORKER)
+                self.assertEqual(self.db.get(booking.id).end, at(13, 15))
+
+    def test_upgrade_resumes_latest_list_for_each_queried_code(self):
+        booking.datetime.now.return_value = at(13)
+        self.query('/list 263', 30, 401)
+        self.query('/list 275', 31, 402)
+        with self.db._write() as db:
+            db.execute("DELETE FROM live_availability WHERE kind='list:263'")
+            db.execute("UPDATE live_availability SET kind='list' WHERE kind='list:275'")
+            db.execute("UPDATE availability_board_history SET kind='list' WHERE kind LIKE 'list:%'")
+        reopened = booking.Ledger(os.environ['BOOKING_DB'])
+        self.addCleanup(reopened.close)
+        self.boards = booking._LiveAvailabilityBoards(reopened, self.bot.tg, 81, 'testbot')
+        self.post('263', 20, 'In', at(13, 2), sender=fixture.WORKER)
+        changed = dict(self.edits(at(13, 2)))
+        self.assertIn('working', changed[401])
+        self.assertNotIn('working', changed[402])
+
     def test_midnight_no_show_releases_at_deadline_and_survives_restart(self):
         self.post('275', 40, '275 1am 315', at(23,48))
         item, = self.db.upcoming('275',at(23))
@@ -126,7 +189,8 @@ class LiveNowTest(unittest.TestCase):
         self.addCleanup(reopened.close)
         self.boards = booking._LiveAvailabilityBoards(reopened, self.bot.tg, 81, 'testbot')
         changed = dict(self.edits(at(14)))
-        self.assertEqual(set(changed), {102, 104})
+        self.assertEqual(set(changed), {102, 103, 104})
+        self.assertIn('263', changed[103].splitlines()[0])
         self.assertIn('Times 8.45pm · 2h', changed[102])
         self.assertIn('275👉', changed[102])
         self.assertIn('275', changed[104].splitlines()[0])
