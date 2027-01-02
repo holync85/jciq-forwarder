@@ -6371,6 +6371,9 @@ class Ledger:
                 anchor = self._routed_work_reply(anchors, chat)
                 if anchor is not None:
                     quoted = anchor["id"]
+            # A native reply identifies a target even when the future-slot scan cannot.
+            if reply and (proposed is None or quoted != proposed):
+                proposed, decision = None, "review"
             snapshots = [(r["id"],r["starts"],r["ends"]) for r in matching if r["state"]=="sent" and r["starts"]>posted]
             cur = db.execute("INSERT INTO cc_trials(chat,mid,posted,code,candidates,proposed,quoted,had_reply,decision) "
                              "VALUES(?,?,?,?,?,?,?,?,?)", (chat,mid,posted,codes[0],json.dumps(snapshots),proposed,
