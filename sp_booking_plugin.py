@@ -169,6 +169,10 @@ _SHIFT_EN_END = r"(?: today)?(?: mai ka[?？]?| (?:na )?kh?a)?"
 _ROOM_OPENING = re.compile(
     rf"(?:(?P<day>today|tomorrow|tmr) )?(?:i )?work(?:s|ing)?"
     rf" (?:at |from )?{_SHIFT_CLOCK}(?: (?:na )?kh?a)?", _FLAGS)
+_ROOM_COMPANY_START_TH = re.compile(
+    r"(?:เจ้านาย\s*[,，]?\s*)?(?:วันนี้\s*)?(?:หนู|ฉัน)?\s*เริ่ม\s*"
+    r"(?:ทำ\s*(?:งาน\s*)?|งาน\s*)ตาม\s*เวลา\s*บริษัท\s*"
+    r"(?P<clock>\d{1,2}[.:]\d{2})\s*(?:นาฬิกา|น\.?)?\s*(?:นะคะ|ค่ะ|ครับ)?", _FLAGS)
 _ROOM_DAY_OFF = re.compile(
     r"(?:วันนี้\s*(?:ฉัน|หนู|ผม)?\s*(?:ขอ)?หยุด(?:งาน)?(?:หนึ่งวัน|ทั้งวัน)?(?:นะคะ|ค่ะ|คะ|ครับ)?|"
     r"(?:我)?今天(?:我)?(?:想|要|请|請)?(?:休息一天|休假|请假一天|請假一天)|"
@@ -184,10 +188,10 @@ def _room_shift_report(text, posted):
     day = duty_day(local)
     if _ROOM_DAY_OFF.fullmatch(value):
         return day, int(datetime.combine(day + timedelta(days=1), time(3), MYT).timestamp()), True
-    match = _ROOM_OPENING.fullmatch(value)
+    match = _ROOM_OPENING.fullmatch(value) or _ROOM_COMPANY_START_TH.fullmatch(value)
     if not match:
         return None
-    if (match["day"] or "").lower() in {"tomorrow", "tmr"}:
+    if (match.groupdict().get("day") or "").lower() in {"tomorrow", "tmr"}:
         day += timedelta(days=1)
     clock = _resume_clock(match["clock"], day)
     if clock is None:
