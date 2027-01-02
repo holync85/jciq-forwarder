@@ -4,7 +4,7 @@ import os
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -144,6 +144,25 @@ class TestOvernightBook(unittest.TestCase):
         self.db.observe_overnight_reference(dict(chat=row['chat'], pinned_message=row))
         self.db.observe_overnight_reference(row)
         self.assertEqual(len(self.db.overnight_reference_slots('280', now.date()+timedelta(days=1))),1)
+
+    def test_midnight_time_before_code_blocks_only_the_named_business_day(self):
+        posted = datetime(2027, 1, 1, 22, 24, tzinfo=booking.MYT)
+        day = date(2027, 1, 2)
+        start = datetime(2027, 1, 3, 0, tzinfo=booking.MYT)
+        self.db.set_route('251', ROOM)
+        self.db.bind_overnight_reference_group(-501)
+        original = dict(chat={'id': -501}, date=int(posted.timestamp()), message_id=20,
+                        text='明天 2/1\n12am 251 1020+80 12h 4s')
+        self.db.observe_overnight_reference(dict(chat=original['chat'], pinned_message=original))
+        self.db.observe_overnight_reference(original)
+        self.assertEqual([tuple(r) for r in self.db.overnight_reference_slots('251', day)],
+                         [(int(start.timestamp()), 720)])
+        self.assertFalse(self.db.overnight_reference_slots('251', start.date()))
+        for text in ('2/1 12am 251 1020+80 12h 4s?', '2/1 12am 251 1020+80 12h 4s wait',
+                     '2/1 12am 251 1020+80', '2/1 12am 251 1020+80 12h 4s cc'):
+            self.assertFalse(booking._dated_reference_rows(text, posted))
+        self.db.observe_overnight_reference(dict(original, message_id=21, text='cc', reply_to_message=original))
+        self.assertFalse(self.db.overnight_reference_slots('251', day))
 
     def test_worker_overnight_calendar_across_new_year_departure_and_return(self):
         now = datetime(2027, 1, 1, 1, tzinfo=booking.MYT)

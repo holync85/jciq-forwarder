@@ -6415,6 +6415,13 @@ def _reference_day(value, posted_day):
     return day
 
 
+# A dated prebooking may put the clock before the worker code and price.
+_TIME_FIRST_REFERENCE = re.compile(
+    rf"(?:book\s+)?{_COMPACT_TIME}\s+(?P<worker>\d{{3}}|MM)\s+"
+    r"(?:rm\s*)?\d+(?:\.\d{1,2})?(?:\s*\+\s*\d+(?:\.\d{1,2})?)?\s+"
+    r"(?:ovn\s+)?(?:6|8|10|12|24)\s*(?:hours?|hrs?|h)(?:\s*\d+\s*s)?(?:\s+ovn)?", _FLAGS)
+
+
 def _dated_reference_rows(text, posted):
     # Only date-specific declarations from the owner's selected prebooking group.
     if (not text or re.search(r"[?？]|有没有|有沒有|待确认|待確認|取消|\b(?:ada|can|available|ask|wait|pending|cancel\w*|cc)\b", text, _FLAGS)):
@@ -6447,6 +6454,8 @@ def _dated_reference_rows(text, posted):
     heading = re.match(r"(?:book\s+)?((?:\d{3}|MM)(?:[ +,&]+(?:\d{3}|MM))*)(?=\s|$)", body, _FLAGS)
     codes = re.findall(r"\d{3}|MM", heading[1], _FLAGS) if heading else []
     codes.extend(re.findall(r"^\s*(\d{3}|MM)\s+(?=(?:6|8|10|12)\s*(?:h|小))", body, _FLAGS | re.M))
+    if not codes and (timed := _TIME_FIRST_REFERENCE.fullmatch(body)):
+        codes.append(timed["worker"])
     term = re.search(r"(?<!\d)(6|8|10|12|24)\s*(?:hours?|hrs?|h|jam|(?:个|個)?\s*(?:小时|小時))(?![A-Za-z])", body, _FLAGS)
     if not codes or not (term or re.search(r"\b(?:ovn|overnight)\b|过夜|過夜|包夜", body, _FLAGS)):
         return []
