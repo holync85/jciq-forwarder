@@ -616,6 +616,9 @@ _ROOM_REQUEST = re.compile(rf"(?P<code>{_CODE})\s+房[号號]\s+(?:rm\s*)?(?P<am
 _JOB_NUMBER = r"(?P<job>[1-9]\d?(?:\.\d{1,2}){0,12})"
 _NUMBERED_IN = re.compile(rf"in\s*{_JOB_NUMBER}(?:(?:/|\s+)(?:rm\s*)?(?P<amount>[1-9]\d{{0,5}}))?", _FLAGS)
 _NUMBERED_OUT = re.compile(rf"out\s*{_JOB_NUMBER}(?:(?:/|\s+)(?:rm\s*)?(?P<amount>[1-9]\d{{0,5}}))?", _FLAGS)
+_MIRROR_OVN = re.compile(r"(?P<code>[1-9]\d{2}|MM)\s+mirror\s+(?:ovn|overnight)\s+"
+    r"(?P<hours>[1-9]\d?)\s*(?:h|hrs?|hours?)\s+rm\s*(?P<price>[1-9]\d{0,5})", _FLAGS)
+_MIRROR_CHANGE = re.compile(r"change(?:\s+to)?\s+([1-9]\d?)\s*(?:h|hrs?|hours?)(?:\s+(?:ka|kha|na))?[.!]?", _FLAGS)
 _MIRROR_HEADER = re.compile(
     r"mirror[ \t]+now[ \t]+(?:rm[ \t]*)?([1-9]\d{0,5})[ \t]+"
     r"([1-9]\d?)[ \t]*(?:h|hr|hrs|hour|hours)(?:[ \t]*[1-9]\d?[ \t]*s)?", _FLAGS)
@@ -694,7 +697,12 @@ def _mirror_offer(message, text):
     pair = _MIRROR_PRICE_PAIR.fullmatch(" ".join(lines))
     listed = _MIRROR_CODE_LIST.fullmatch(" ".join(lines))
     arrival = len(lines) == 1 and _MIRROR_ARRIVAL.fullmatch(lines[0])
-    if pair or arrival:
+    overnight = _MIRROR_OVN.fullmatch(text)
+    if overnight:
+        if int(overnight["hours"]) > 24:
+            return None
+        codes, minutes, amount = [overnight["code"].upper()], int(overnight["hours"])*60, overnight["price"]
+    elif pair or arrival:
         codes, minutes, amount = None, 60, (arrival["price"] or "") if arrival else ""
     elif package:
         if int(package[2]) > 24:
@@ -734,7 +742,7 @@ def _mirror_offer(message, text):
             or type(sent) is not int or not 0 < sent <= posted
             or duty_day(datetime.fromtimestamp(sent, MYT)) != duty_day(datetime.fromtimestamp(posted, MYT))):
         return None
-    short = package or compact or local_prices or pair or arrival
+    short = overnight or package or compact or local_prices or pair or arrival
     label = "short:" + " ".join(text.lower().split()) if short else "/".join(sorted(codes))
     # Keep the identity used by older workers for forwards and duplicate updates.
     identity_price = "" if arrival or (compact and not compact[1]) else amount
@@ -2843,6 +2851,10 @@ class Ledger:
                 booking_id INTEGER REFERENCES bookings(id), close_reason TEXT, PRIMARY KEY(chat,mid),
                 UNIQUE(chat,topic,origin), UNIQUE(chat,close_mid)
             );
+            CREATE TABLE IF NOT EXISTS mirror_overnights (
+                chat INTEGER NOT NULL, original INTEGER NOT NULL, duration_mid INTEGER NOT NULL,
+                PRIMARY KEY(chat,original), FOREIGN KEY(chat,original) REFERENCES mirror_offers(chat,mid)
+            );
             CREATE TABLE IF NOT EXISTS mirror_copies (
                 chat INTEGER NOT NULL, mid INTEGER NOT NULL, original INTEGER NOT NULL,
                 PRIMARY KEY(chat,mid), FOREIGN KEY(chat,original) REFERENCES mirror_offers(chat,mid)
@@ -3697,7 +3709,7 @@ class Ledger:
         signal = _historical_work_signal(text) or _canonical_work_checkin(text)
         dispatch = re.match(r"^(?:(?:[0-9]{3}|MM)\s+)?(?:now send|send now|现在送|现在派车)",text,_FLAGS)
         room = self.work_codes(chat)
-        context_candidate = len(room)==1 and _room_dispatch_patch(text,room[0],posted) is not None
+        context_candidate = len(room)==1 and (_MIRROR_CHANGE.fullmatch(text) or _room_dispatch_patch(text,room[0],posted) is not None)
         receipt = len(room) == 1 and bool(re.search(r"(?im)^\s*[\w-]+(?:[ +/]+[\w-]+)*\s+in\s*$", text))
         if not receipt and not context_candidate and not control and not signal and not dispatch and (not candidates or not re.search(
                 r"now|send|book|ovn|incall|outcall|mirror|\brm\s*\d|\d\s*(?:[ap]m|hrs?|hour|min|shot|session|分钟|分鐘|次|s\b)|"
@@ -5418,6 +5430,94 @@ class Ledger:
         db.execute("INSERT OR IGNORE INTO mirror_copies VALUES(?,?,?)",(chat,root,offer["mid"]))
         db.execute("UPDATE room_dispatches SET closed=1 WHERE chat=? AND mid=?", (chat,root))
 
+    def replay_mirror_change(self, message, hours):
+        """Reconcile an old one-hour fallback using the native worker amendment and archived room receipts."""
+        if not 1 <= hours <= 24 or not _direct_worker_author(message) or message.get("edit_date"):
+            return False
+        chat, mid, posted = message["chat"]["id"], message["message_id"], message["date"]
+        codes = self.work_codes(chat)
+        if len(codes)!=1 or self.is_roster_feed(chat) or self.is_ovn_source(chat, source_topic(message)):
+            return False
+        code, topic = codes[0], source_topic(message) or 0
+        day = duty_day(datetime.fromtimestamp(posted,MYT)).isoformat()
+        with self._write() as db:
+            receipts = db.execute("""SELECT mid,body,posted,revision,reply_mid FROM booking_intake
+                WHERE source='room' AND chat=? AND topic=? AND code=? AND day=? AND posted BETWEEN ? AND ?
+                ORDER BY mid""",(chat,topic,code,day,posted-900,posted+900)).fetchall()
+            roots = [r for r in receipts if r["mid"]<mid and _MIRROR_OVN.fullmatch(r["body"])]
+            visits = db.execute("""SELECT v.*,b.source_chat,b.source_message,b.amount,b.starts,b.ends,b.state
+                FROM ordinary_visits v JOIN bookings b ON b.id=v.booking_id
+                WHERE v.chat=? AND v.topic=? AND v.code=? AND v.day=? AND v.mid>? AND v.posted BETWEEN ? AND ?""",
+                (chat,topic,code,day,mid,posted,posted+900)).fetchall()
+            if len(roots)!=1 or len(visits)!=1:
+                return False
+            root, visit = roots[0], visits[0]
+            original = _MIRROR_OVN.fullmatch(root["body"])
+            if (original["code"].upper()!=code or visit["sender"]!=message["from"]["id"]
+                    or visit["checkout_mid"] or visit["state"]!="sent" or visit["source_chat"]!=chat
+                    or visit["starts"]!=visit["posted"]//60*60 or root["revision"]!=root["posted"]):
+                return False
+            between = [r for r in receipts if root["mid"]<r["mid"]<=visit["mid"]]
+            if any(r["revision"]!=r["posted"] for r in between):
+                return False
+            # Require both the newly confirmed price and the numbered check-in to agree.
+            checks = [r for r in between if r["mid"]==visit["mid"]]
+            signal = _numbered_checkin(checks[0]["body"]) if checks else None
+            prices = [r["mid"] for r in between if mid<r["mid"]<visit["mid"] and r["body"]==visit["amount"]]
+            if (not signal or signal["amount"]!=visit["amount"] or len(prices)!=1
+                    or not root["mid"]<=visit["source_message"]<=visit["mid"]
+                    or (visit["source_message"] not in (prices[0],visit["mid"],root["mid"]) and not
+                        db.execute("SELECT 1 FROM work_ovn_receipts WHERE chat=? AND message_id=? AND booking_id=?",
+                                   (chat,prices[0],visit["booking_id"])).fetchone())
+                    or any(r["mid"] not in (mid,prices[0],visit["mid"]) and
+                        (r["body"].lower() in ("cc","cancel","out","no see") or _MIRROR_CHANGE.fullmatch(r["body"])
+                         or _MIRROR_OVN.fullmatch(r["body"])) for r in between)):
+                return False
+            bid = visit["booking_id"]
+            linked = db.execute("SELECT booking_id FROM work_ovn_receipts WHERE chat=? AND message_id=?",
+                                (chat,root["mid"])).fetchone()
+            if linked and linked[0]!=bid:
+                return False
+            if db.execute(f"SELECT 1 FROM bookings b WHERE b.id=? AND {IS_OVERNIGHT_BOOKING}",(bid,)).fetchone():
+                return bool(linked and visit["ends"]==visit["starts"]+hours*3600)
+            if visit["ends"]!=visit["starts"]+3600:
+                return False
+            for receipt in (mid,prices[0],visit["mid"]):
+                conflict = db.execute("SELECT booking_id FROM work_ovn_receipts WHERE chat=? AND message_id=?",
+                                      (chat,receipt)).fetchone()
+                if conflict and conflict[0]!=bid:
+                    return False
+            db.execute("UPDATE bookings SET ends=? WHERE id=?",(visit["starts"]+hours*3600,bid))
+            db.execute("INSERT INTO ovn_booking_tags VALUES(?,?,?)",(bid,day,"Mirror OVN"))
+            for receipt in (root["mid"],mid,prices[0],visit["mid"]):
+                db.execute("INSERT OR IGNORE INTO work_ovn_receipts VALUES(?,?,?)",(chat,receipt,bid))
+            return True
+
+    def change_mirror_hours(self, message, hours):
+        if not 1 <= hours <= 24 or not _direct_worker_author(message):
+            return False
+        chat, mid, posted = message["chat"]["id"], message["message_id"], message["date"]
+        topic = source_topic(message) or 0
+        reply = message.get("reply_to_message") or {}
+        if reply and (reply.get("chat",{}).get("id") != chat or (source_topic(reply) or 0) != topic):
+            return False
+        with self._write() as db:
+            ref = reply.get("message_id")
+            rows = db.execute("""SELECT o.mid,o.code,n.duration_mid FROM mirror_candidate_status o
+                LEFT JOIN mirror_overnights n ON n.chat=o.chat AND n.original=o.mid
+                WHERE o.chat=? AND o.topic=? AND o.mid<? AND o.posted<=? AND o.deadline>?
+                AND o.closed IS NULL AND o.peer_checkin IS NULL AND (? IS NULL OR EXISTS
+                    (SELECT 1 FROM mirror_copies c WHERE c.chat=o.chat AND c.mid=? AND c.original=o.mid))
+                LIMIT 2""",(chat,topic,mid,posted,posted,ref,ref)).fetchall()
+            if len(rows)!=1 or rows[0]["duration_mid"] is None or self.work_codes(chat)!=[rows[0]["code"]]:
+                return False
+            root = rows[0]["mid"]
+            if mid >= rows[0]["duration_mid"]:
+                db.execute("UPDATE mirror_offers SET minutes=? WHERE chat=? AND mid=?", (hours*60,chat,root))
+                db.execute("UPDATE mirror_overnights SET duration_mid=? WHERE chat=? AND original=?", (mid,chat,root))
+            db.execute("INSERT OR IGNORE INTO mirror_copies VALUES(?,?,?)",(chat,mid,root))
+            return True
+
     def note_mirror_price(self, message, price):
         chat, mid, posted = message["chat"]["id"], message["message_id"], message["date"]
         topic = source_topic(message) or 0
@@ -5430,7 +5530,8 @@ class Ledger:
             ref = reply.get("message_id")
             rows = db.execute("""SELECT o.mid,o.code FROM mirror_candidate_status o WHERE chat=? AND topic=?
                 AND mid<? AND posted<=? AND closed IS NULL AND peer_checkin IS NULL AND deadline>?
-                AND ((? IS NULL AND arrival_activity IS NOT NULL) OR EXISTS
+                AND ((? IS NULL AND (arrival_activity IS NOT NULL OR EXISTS
+                    (SELECT 1 FROM mirror_overnights n WHERE n.chat=o.chat AND n.original=o.mid))) OR EXISTS
                 (SELECT 1 FROM mirror_copies c WHERE c.chat=o.chat AND c.mid=? AND c.original=o.mid))
                 LIMIT 2""", (chat,topic,mid,posted,posted,ref,ref)).fetchall()
             if len(rows) != 1 or self.work_codes(chat) != [rows[0]["code"]]:
@@ -5461,6 +5562,8 @@ class Ledger:
         row = db.execute("SELECT mid,booking_id FROM mirror_offers WHERE chat=? AND topic=? AND origin=?",
                          (chat,topic,origin)).fetchone()
         if row:
+            if _MIRROR_OVN.fullmatch((message.get("text") or "").strip()):
+                db.execute("INSERT OR IGNORE INTO mirror_overnights VALUES(?,?,?)",(chat,row["mid"],row["mid"]))
             db.execute("INSERT OR IGNORE INTO mirror_copies VALUES(?,?,?)",(chat,mid,row["mid"]))
             if (codes is None or _LOCAL_MIRROR_PRICES.fullmatch((message.get("text") or "").strip())) and mid == row["mid"]:
                 db.execute("""INSERT INTO mirror_short_context VALUES(?,?,?,?)
@@ -5762,6 +5865,8 @@ class Ledger:
             bid = db.execute("""INSERT INTO bookings(source_chat,source_message,code,starts,ends,amount,
                                 target_chat,target_message,state) VALUES(?,?,?,?,?,?,?,?,'sent')""",
                              (chat,offer["mid"],code,stamp,end,amount or offer["amount"],chat,offer["mid"])).lastrowid
+            db.execute("""INSERT INTO ovn_booking_tags SELECT ?,?, 'Mirror OVN' FROM mirror_overnights
+                WHERE chat=? AND original=?""",(bid,day,chat,offer["mid"]))
             db.execute("""UPDATE mirror_offers SET closed=COALESCE(closed,?), close_mid=COALESCE(close_mid,?),
                           close_reason=COALESCE(close_reason,'started'), booking_id=? WHERE chat=? AND mid=?""",
                        (posted,mid,bid,chat,offer["mid"]))
@@ -9793,6 +9898,11 @@ class BookingBot:
                     and self.db.is_destination(message["chat"]["id"])):
                 self.db.track_order_input(original)
                 body = (original.get("text") or original.get("caption") or "").strip()
+                change = _MIRROR_CHANGE.fullmatch(body)
+                if change:
+                    matched = self.db.replay_mirror_change(original,int(change[1]))
+                    print(f"Mirror overnight original amendment replay matched={bool(matched)}",flush=True)
+                    return True
                 if _DRIVER_COLLECTION.fullmatch(body) and _direct_worker_author(original):
                     accepted = self.db.context_dispatch(original,create=True)
                     print(f"Native overnight order replay mid={original['message_id']} accepted={accepted}", flush=True)
@@ -9916,6 +10026,10 @@ class BookingBot:
                 if reference and self.db.mirror_copy(message["chat"]["id"],reference,source_topic(message)):
                     if self.observe_mirror(message,body):
                         return True
+        if not edited and message.get("date"):
+            change = _MIRROR_CHANGE.fullmatch(body)
+            if change and self.db.change_mirror_hours(message, int(change[1])):
+                return True
         if (not edited and not message.get("edit_date") and message.get("date") and body.isdecimal()
                 and re.fullmatch(r"[1-9]\d{0,5}",body) and _direct_worker_author(message)
                 and self.db.note_mirror_price(message,body)):
