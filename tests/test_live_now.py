@@ -290,6 +290,35 @@ class LiveNowTest(unittest.TestCase):
         self.assertEqual(self.edits(at(13, 0, 2)), [])
         self.assertEqual(len(self.edits(at(13, 0, 4))), 1)
 
+    def test_missing_list_republishes_only_its_page_and_updates_the_new_message(self):
+        self.query('/list 275', 10, 101)
+        self.post('275', 20, 'In', at(13), sender=fixture.WORKER)
+        def deliver(method, payload):
+            if method == 'editMessageText' and payload['message_id'] == 101:
+                return booking.Telegram._decode(method,400,b'{"ok":false,"error_code":400,"description":"Bad Request: message to edit not found"}')
+            return {'message_id': 102}
+        self.wire.side_effect = deliver
+        self.edits(at(13))
+        sent = [p for method,p in (c.args for c in self.wire.call_args_list) if method=='sendMessage']
+        self.assertEqual(len(sent),1)
+        self.assertEqual((sent[0]['chat_id'],sent[0]['message_thread_id'],sent[0]['reply_parameters']['message_id']),(-207,3,10))
+        self.assertIn('working',sent[0]['text'])
+        self.post('275',21,'Out',at(13,10),sender=fixture.WORKER)
+        edits = self.edits(at(13,10))
+        self.assertEqual([mid for mid,_ in edits],[102])
+        self.assertNotIn('working',edits[0][1])
+
+    def test_lost_replacement_receipt_does_not_send_again_on_restart(self):
+        self.query('/list 275',10,101)
+        self.post('275',20,'In',at(13),sender=fixture.WORKER)
+        self.wire.side_effect = [booking.BoardMessageMissing('gone',400),booking.SendUncertain('timeout')]
+        self.edits(at(13))
+        self.boards = booking._LiveAvailabilityBoards(self.db,self.bot.tg,81,'testbot')
+        self.wire.side_effect = booking.BoardMessageMissing('gone',400)
+        self.edits(at(13,1))
+        sends = [p for method,p in (c.args for c in self.wire.call_args_list) if method=='sendMessage' and p.get('message_thread_id')==3]
+        self.assertEqual(sends,[])
+
     def test_ordered_receiver_edits_without_another_query(self):
         import threading
         from types import SimpleNamespace

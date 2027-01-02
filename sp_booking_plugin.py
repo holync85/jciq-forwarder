@@ -6851,6 +6851,10 @@ class SendUncertain(Exception):
     """The request may have reached Telegram, but delivery cannot be confirmed."""
 
 
+class BoardMessageMissing(SendRejected):
+    """Telegram confirmed that this edit's destination message no longer exists."""
+
+
 class NoRedirect(request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -6881,6 +6885,8 @@ class Telegram:
                 description = str(body.get("description", "")).lower()
                 if method == "editMessageText" and code == 400 and "message is not modified" in description:
                     return True
+                if method == "editMessageText" and code == 400 and description == "bad request: message to edit not found":
+                    raise BoardMessageMissing("Telegram 找不到原名单消息", code)
                 raise SendRejected(f"{method} 被 Telegram 拒绝（{code}）", code, retry)
         raise SendUncertain(f"{method} 未返回有效结果（HTTP {status}）")
 
@@ -9174,11 +9180,24 @@ class _LiveAvailabilityBoards:
         options = {"reply_markup": markup} if markup is not None else {}
         try:
             if mode=="edit":
-                acknowledgement = self.client._call("editMessageText", {"chat_id":chat,"message_id":mid,"text":text,**options})
-                if isinstance(acknowledgement,dict) and "text" in acknowledgement and (
-                        acknowledgement.get("message_id")!=mid or acknowledgement["text"]!=text):
-                    raise SendUncertain("Telegram 返回的名单与本次更新不一致")
-            else:
+                try:
+                    acknowledgement = self.client._call("editMessageText", {"chat_id":chat,"message_id":mid,"text":text,**options})
+                    if isinstance(acknowledgement,dict) and "text" in acknowledgement and (
+                            acknowledgement.get("message_id")!=mid or acknowledgement["text"]!=text):
+                        raise SendUncertain("Telegram 返回的名单与本次更新不一致")
+                except BoardMessageMissing:
+                    if key[2] != "now" and not key[2].startswith("list:"):
+                        raise
+                    with self.db._write() as db:
+                        # A lost send acknowledgement must never publish a second replacement.
+                        prior = db.execute("""SELECT 1 FROM availability_board_history
+                            WHERE chat=? AND topic=? AND kind=? AND command_mid=? AND page_no=?
+                                AND action='replace' AND status='pending' LIMIT 1""", (*key,command,index)).fetchone()
+                        if prior:
+                            raise
+                        db.execute("UPDATE availability_board_history SET action='replace' WHERE id=?", (event,))
+                    mode = "replace"
+            if mode != "edit":
                 if topic > 1:
                     options["message_thread_id"] = topic
                 mid = self.client.send(chat,text,reply_to=command,**options)
@@ -9191,7 +9210,7 @@ class _LiveAvailabilityBoards:
 
         after = [] if mode=="publish" else list(pages)
         delivered = [mid, text] if markup is None else [mid, text, markup]
-        if mode=="edit":
+        if mode in ("edit","replace"):
             after[index] = delivered
         else:
             after.append(delivered)
