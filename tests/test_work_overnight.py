@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from test_overlap_boards import assert_room_notice
 import sp_booking_plugin as booking
 from test_source_topics import ContinueHandling, Host
 
@@ -148,14 +149,14 @@ class TestWorkOvernight(unittest.TestCase):
     def test_overlapping_ordinary_order_stays_intact_and_conflict_does_not_revive(self):
         self.host.dispatch('/record T71 11pm 7 1h', chat=SOURCE, owner=True, forum=False)
         self.original()
-        self.assertIn('already has a booking', self.wire.call_args.args[1]['text'])
-        self.assertEqual(self.report(), [])
-        self.assertTrue(self.db.cancel(self.db.lookup(SOURCE, 1).id))
-        self.wire.reset_mock()
+        assert_room_notice(self, NOW, GROUP, 60, 'T71')
+        self.assertEqual(self.count(), 2)
+        self.original('cc', mid=400)
         self.original()
-        self.wire.assert_not_called()
-        self.assertEqual(self.count(), 1)
         self.assertEqual(self.report(), [])
+        self.assertEqual(self.count(), 2)
+        self.assertEqual(self.db.lookup(SOURCE, 1).state, 'sent')
+        self.assertEqual(self.db.lookup(GROUP, 3).state, 'cancelled')
 
     def test_existing_commercial_detail_matches_repost_with_spacing_and_capitalization(self):
         self.host.dispatch('/record T71 10pm 420 12h OVN', chat=SOURCE, owner=True, forum=False)
@@ -282,15 +283,16 @@ class TestWorkOvernight(unittest.TestCase):
         self.original('T71 12am 250', mid=15, chat=-42)
         self.wire.assert_not_called()
         self.original('T71 12am 250 2h', mid=13)
-        self.assertIn('already has a booking', self.wire.call_args.args[1]['text'])
-        self.assertEqual(self.count(), 1)
+        assert_room_notice(self, NOW, GROUP, 60, 'T71')
+        self.assertEqual(self.count(), 2)
+        self.original('new', mid=400)
         self.assertTrue(self.db.cancel(first.id))
         self.original('T71 12am 250', mid=12)
         self.original('T71 12am 250 2h', mid=13)
         self.original('T71 12am 250', mid=15, chat=-42)
-        self.assertEqual(self.count(), 1)
-        self.original('T71 12am 250 2h', mid=14)
         self.assertEqual(self.count(), 2)
+        self.assertEqual(self.db.lookup(GROUP,13).state, 'sent')
+        self.assertEqual(self.db.get(first.id).state, 'cancelled')
 
     def test_matching_worker_confirmation_while_sp_delivery_is_in_flight(self):
         midnight = (NOW + timedelta(days=1)).replace(hour=0, minute=0)

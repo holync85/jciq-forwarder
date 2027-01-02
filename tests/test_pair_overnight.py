@@ -2,6 +2,7 @@ import unittest
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
+from test_overlap_boards import assert_room_notice
 import sp_booking_plugin as booking
 import test_work_overnight as work
 from test_source_topics import Host, ContinueHandling
@@ -72,16 +73,20 @@ class PairTest(unittest.TestCase):
         self.cancel(work.GROUP,3,10)
         self.cancel(ROOM2,2,11)
         self.original('T72 11pm 27 2h',chat=ROOM2,mid=99)
-        self.original(BRIEF,mid=5)
-        self.assertIn('do not match',self.wire.call_args.args[1]['text'])
-        self.assertEqual(self.db.available_codes(self.at23,60),['T71'])
-        self.assertEqual(self.report(),[])
+        self.original(BRIEF,mid=500)
+        assert_room_notice(self, EVENT, ROOM2, 120, 'T72')
+        self.assertEqual(self.db.available_codes(self.at23,60),[])
+        pending, = self.report()
+        self.assertCountEqual(pending.codes, ['T71','T72'])
+        self.assertEqual(self.db.lookup(ROOM2,99).state, 'sent')
 
     def test_pending_conflict_does_not_overwrite_and_late_detail_cannot_revive_cancelled_members(self):
         self.original(BRIEF,mid=10)
         self.original(BRIEF+'\nHold',mid=11,chat=ROOM2)
         self.original('T71 11pm 120 12h',mid=13)
-        self.assertIn('already has a booking',self.wire.call_args.args[1]['text'])
+        assert_room_notice(self, EVENT, work.GROUP, 720, 'T71')
+        ordinary = self.db.lookup(work.GROUP,13)
+        self.assertEqual(ordinary.state, 'sent')
         self.cancel(work.GROUP,10,20)
         self.assertIn('The other codes on this booking are still reserved',self.wire.call_args.args[1]['text'])
         self.original(DETAIL,mid=14,chat=ROOM2,**mention_fields())
@@ -92,6 +97,7 @@ class PairTest(unittest.TestCase):
         self.assertEqual(self.report(),[])
         self.original(BRIEF,mid=16)
         self.assertIsNone(self.report()[0].total)
+        self.assertEqual(self.db.get(ordinary.id).state, 'sent')
 
     def test_preparation_time_applies_only_to_active_overnight_bookings(self):
         at = self.at23 - timedelta(minutes=75)

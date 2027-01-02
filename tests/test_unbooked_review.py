@@ -1,5 +1,6 @@
 import unittest
 
+from test_overlap_boards import assert_room_notice
 import sp_booking_plugin as booking
 import test_ovnbook as fixture
 import test_source_topics as telegram
@@ -95,11 +96,11 @@ class UnbookedReviewTest(unittest.TestCase):
         self.host.dispatch('950 11pm 750 2h', chat=ROOM, mid=74)
         for _ in range(2):
             self.host.dispatch(HEADER, chat=ROOM, mid=75)
-        row, = self.db.upcoming('950', self.posted)
-        self.assertEqual((row.start, row.end, row.amount), (at(23), at(25), '750'))
-        report = self.reviews()
-        self.assertNotIn(LINK + '74', report)
-        self.assertEqual(report.count(LINK + '75'), 1)
+        original, new = self.db.upcoming('950', self.posted)
+        self.assertEqual((original.start, original.end, original.amount), (at(23), at(25), '750'))
+        self.assertEqual((new.start, new.end, new.amount), (at(23,30), at(24,30), '250'))
+        assert_room_notice(self, self.posted, ROOM, 60, '950')
+        self.assertNotIn(LINK + '75', self.reviews())
 
     def test_nonorders_and_other_chats_create_no_review(self):
         for mid, text in enumerate((

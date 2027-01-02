@@ -1,5 +1,6 @@
 import unittest
 
+from test_overlap_boards import assert_room_notice
 import sp_booking_plugin as booking
 import test_mirror_wait as mirror
 from test_work_extension import at
@@ -133,9 +134,12 @@ class JointOutcallTest(unittest.TestCase):
         self.message(self.sp,20,self.text+'\nOVN 8h',at(12))
         self.db.reserve(mirror.ROOMS['283'],22,'283',at(26),60,'250',work_confirmed=True)
         self.message(mirror.ROOMS['299'],18,self.text,at(14))
-        self.assertFalse(self.db.overnight_orders(mirror.fixture.DAY))
-        self.assertFalse(self.db.upcoming('299',at(12)))
-        self.assertFalse(self.db.upcoming('263',at(12)))
+        group_order, = self.db.overnight_orders(mirror.fixture.DAY)
+        self.assertCountEqual(group_order.codes, ['283','299','263'])
+        self.assertEqual(len(self.db.upcoming('283',at(12))), 2)
+        for code in ('299','263'):
+            self.assertEqual(len(self.db.upcoming(code,at(12))), 1)
+        assert_room_notice(self, at(14), mirror.ROOMS['283'], 60, '283')
 
     package = "9pm - 12hrs4s\n263 - 1050\n283 -1050\nDrivefee - 80\nTotal - 2180\nNorth Tower"
 

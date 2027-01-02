@@ -1,6 +1,7 @@
 import unittest
 from datetime import datetime, timedelta
 
+from test_overlap_boards import assert_room_notice
 import sp_booking_plugin as booking
 import test_ovnbook as fixture
 import test_source_topics as source
@@ -304,8 +305,5 @@ class TestWorkExtension(unittest.TestCase):
         self.assertEqual([row for row in after if row.id in {b.id for b in before}], before)
         self.assertEqual([(r.start, r.end) for r in after if r.id not in {b.id for b in before}],
                          [(at(11, 42), at(17, 42))])
-        notices = [call.args[1]['text'] for call in self.wire.call_args_list
-                   if call.args[0] == 'sendMessage' and call.args[1].get('chat_id') == WORK]
-        self.assertTrue(any('overlaps' in text for text in notices),
-                        'the work group needs a warning about the 2pm appointment')
+        assert_room_notice(self, at(11,42), WORK, 60, '222')
         self.assertIn('222👉5:42pm', self.query('/now', at(12)))
