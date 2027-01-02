@@ -7797,12 +7797,30 @@ class Ledger:
                         return
                     anchor = self._routed_work_reply(self._work_reply_candidates(db, chat, ref, include_retimes=True), chat)
                     matches = [group for group in matches if anchor and group[0]["id"] == anchor["id"]]
-            if len(matches) == 1 and all(r["state"] == "sent" for r in matches[0]):
+            if len(matches) == 1:
+                for member in matches[0]:
+                    if member["state"] == "sent":
+                        continue
+                    if member["state"] != "cancelled" or not db.execute(
+                            """SELECT 1 FROM no_show_releases n JOIN bookings b ON b.id=n.booking_id
+                               WHERE b.id=? AND n.deadline>=? AND NOT EXISTS(
+                                 SELECT 1 FROM work_cancel_events c WHERE c.chat=b.target_chat AND c.message_id>b.target_message)
+                               AND NOT EXISTS(SELECT 1 FROM room_rebook_events e WHERE e.booking_id=b.id)
+                               AND NOT EXISTS(SELECT 1 FROM bookings other WHERE other.id!=b.id AND other.code=b.code
+                                 AND other.state IN ('sent','held','sending','uncertain')
+                                 AND other.starts<b.ends AND b.starts<other.ends)""",
+                            (member["id"], stamp)).fetchone():
+                        return False
+
                 order_key = matches[0][0]["order_key"]
                 previous = db.execute("SELECT order_key FROM ovn_payments WHERE chat=? AND mid=?",
                                       (chat, message["message_id"])).fetchone()
                 if previous and previous[0] != order_key:
                     return False
+                for member in matches[0]:
+                    if member["state"] == "cancelled":
+                        db.execute("UPDATE bookings SET state='sent' WHERE id=?", (member["id"],))
+                        db.execute("DELETE FROM no_show_releases WHERE booking_id=?", (member["id"],))
                 db.executemany("INSERT OR IGNORE INTO booking_attendance VALUES(?,?,?,?)",
                                [(r["id"],chat,message["message_id"],stamp) for r in matches[0]])
                 db.execute("INSERT OR IGNORE INTO ovn_payments VALUES(?,?,?,?,?,?)",
@@ -9625,6 +9643,17 @@ class BookingBot:
     def observe_work_order(self, message, *, edited=False):
         if not self.owner or not group(message):
             return False
+        if (not edited and (message.get("text") or "").strip().lower() in ("/replay", f"/replay@{self.username}")
+                and _direct_worker_author(message) and message["from"]["id"] in (self.owner, self.report_user_id)):
+            original = message.get("reply_to_message") or {}
+            if (original.get("chat", {}).get("id") == message["chat"]["id"]
+                    and source_topic(original) == source_topic(message)
+                    and 0 < original.get("message_id", 0) < message["message_id"]
+                    and self.db.is_destination(message["chat"]["id"])):
+                self.db.track_order_input(original)
+                matched = self.db.record_group_checkin(original, original.get("text") or original.get("caption") or "")
+                print(f"OVN native payment replay matched={bool(matched)}", flush=True)
+            return True
         if self.db.room_number_exchange(message):
             return True
         self.db.track_order_input(message)
