@@ -2532,6 +2532,13 @@ class Ledger:
                 starts INTEGER, minutes INTEGER, PRIMARY KEY(chat,mid,code)
             );
             CREATE INDEX IF NOT EXISTS ovn_reference_by_day ON ovn_reference_slots(day,code);
+            CREATE TABLE IF NOT EXISTS ovn_reference_updates (
+                chat INTEGER NOT NULL, mid INTEGER NOT NULL, code TEXT NOT NULL,
+                original INTEGER NOT NULL, day TEXT NOT NULL, version INTEGER NOT NULL,
+                PRIMARY KEY(chat,mid,code)
+            );
+            CREATE INDEX IF NOT EXISTS ovn_updates_by_original
+                ON ovn_reference_updates(chat,original,code,day,version);
             CREATE TABLE IF NOT EXISTS ovn_source_topics (
                 chat INTEGER NOT NULL, topic INTEGER NOT NULL CHECK(topic>0), PRIMARY KEY(chat,topic)
             );
@@ -5465,6 +5472,13 @@ class Ledger:
         with self._write() as db:
             db.execute("INSERT OR IGNORE INTO ovn_reference_groups VALUES (?)", (chat,))
 
+    @staticmethod
+    def _reference_targets(db, chat, mid):
+        return db.execute("""SELECT s.* FROM ovn_reference_slots s WHERE s.chat=? AND
+            (s.mid=? OR EXISTS (SELECT 1 FROM ovn_reference_updates u WHERE u.chat=s.chat
+             AND u.mid=? AND u.original=s.mid AND u.code=s.code AND u.day=s.day))""",
+            (chat, mid, mid)).fetchall()
+
     def observe_overnight_reference(self, message, *, edited=False):
         chat = message["chat"]["id"]
         with self._lock:
@@ -5480,38 +5494,123 @@ class Ledger:
         revision = message.get("edit_date") or message["date"]
         cancelled = text.casefold() in {"cc", "cancel", "cancelled", "取消"}
         reply = message.get("reply_to_message") or {}
-        if cancelled and reply.get("chat", {}).get("id") == chat and not pinned:
-            mid = reply["message_id"]
+        reply_mid = reply.get("message_id") if reply.get("chat", {}).get("id") == chat else None
         posted = datetime.fromtimestamp((message.get("forward_origin") or {}).get("date")
                                         or message.get("forward_date") or message["date"], MYT)
         rows = [] if cancelled else _dated_reference_rows(text, posted)
-        extra = re.fullmatch(r"\+\s*(\d{3}|MM)", text, _FLAGS)
-        if extra and reply.get("chat", {}).get("id") == chat and reply.get("date"):
-            original = _dated_reference_rows(reply.get("text", ""), datetime.fromtimestamp(reply["date"], MYT))
-            if len(original) == 1:
-                rows = [(extra[1].upper(), *original[0][1:])]
-
         events = [] if cancelled else _dated_roster_events(text, posted)
-        if not (rows or events or cancelled or edited or message.get("edit_date")):
+        text = _reference_clock_text(text)
+        detail_text = re.sub(rf"^({_OVN_DATE})\s+(\d{{3}}|MM)\s+", r"\2 \1 ", text, flags=_FLAGS)
+        detail = _REFERENCE_DETAIL.fullmatch(detail_text)
+        confirmed = _REFERENCE_CONFIRM_REPLY.fullmatch(text)
+        extra = re.fullmatch(r"\+\s*(?:多一个|多一個|再加)?\s*(\d{3}|MM)", text, _FLAGS)
+        if not (rows or events or cancelled or detail or (reply_mid and (confirmed or extra))
+                or edited or message.get("edit_date")):
             return
         with self._write() as db:
+            targets = self._reference_targets(db, chat, reply_mid) if reply_mid else []
+            if cancelled and reply_mid:
+                mid = reply_mid
             prior = db.execute("SELECT version,cancelled FROM ovn_reference_messages WHERE chat=? AND mid=?",
                                (chat, mid)).fetchone()
-            if prior and (prior["cancelled"] or prior["version"] > revision):
+            if prior and (prior["cancelled"] or prior["version"] > revision or
+                          (prior["version"] == revision and not (cancelled or edited or message.get("edit_date")))):
                 return
-            if not (rows or events or prior or cancelled):
+            if cancelled and reply_mid:
+                if targets and all(r["mid"] != reply_mid for r in targets):
+                    for r in targets:
+                        db.execute("DELETE FROM ovn_reference_slots WHERE chat=? AND mid=? AND code=? AND day=?",
+                                   (chat, r["mid"], r["code"], r["day"]))
+            own = self._reference_targets(db, chat, mid)
+            # A confirmation in reply to a dated availability question establishes the
+            # original message as the booking. A later reply to either message can fill it.
+            if confirmed and reply_mid and not targets and reply.get("date") and not reply.get("from", {}).get("is_bot"):
+                question = _OVN_QUESTION.fullmatch((reply.get("text") or reply.get("caption") or "").strip())
+                if question and not db.execute("SELECT 1 FROM ovn_reference_messages WHERE chat=? AND mid=?",
+                                               (chat, reply_mid)).fetchone():
+                    question_date = datetime.fromtimestamp(reply["date"], MYT)
+                    candidate = _dated_reference_rows(f"{question['code']} {question['day']} OVN", question_date)
+                    if candidate:
+                        code, day, _, _ = candidate[0]
+                        if self.get_route(code) and self.overnight_roster_status(day).get(code) != "out":
+                            db.execute("INSERT INTO ovn_reference_messages VALUES(?,?,?,0)",
+                                       (chat, reply_mid, reply["date"]))
+                            db.execute("INSERT INTO ovn_reference_slots VALUES(?,?,?,?,NULL,NULL)",
+                                       (chat, reply_mid, code, day.isoformat()))
+                            targets = self._reference_targets(db, chat, reply_mid)
+            if extra and len(targets) == 1:
+                target = targets[0]
+                rows = [(extra[1].upper(), date.fromisoformat(target["day"]), target["starts"], target["minutes"])]
+            elif extra and reply_mid and reply.get("date") and not db.execute(
+                    "SELECT 1 FROM ovn_reference_messages WHERE chat=? AND mid=?", (chat, reply_mid)).fetchone():
+                anchor = _dated_reference_rows(reply.get("text") or "", datetime.fromtimestamp(reply["date"], MYT))
+                if len(anchor) == 1:
+                    rows = [(extra[1].upper(), *anchor[0][1:])]
+            if not rows and (detail or confirmed):
+                context = targets or own
+                if detail and detail["code"]:
+                    context = [r for r in context if r["code"] == detail["code"].upper()]
+                if detail and detail["code"] and not detail["day"] and not context and not reply_mid:
+                    candidates = db.execute("SELECT * FROM ovn_reference_slots WHERE chat=? AND code=? AND day>=?",
+                                            (chat, detail["code"].upper(), duty_day(posted).isoformat())).fetchall()
+                    if len(candidates) == 1 and candidates[0]["starts"] is None:
+                        targets = context = candidates
+                if detail and detail["day"]:
+                    try:
+                        day_key = _reference_day(detail["day"], duty_day(posted)).isoformat()
+                    except (ValueError, OverflowError):
+                        return
+                    if not context and not reply_mid and detail["code"]:
+                        context = db.execute("SELECT * FROM ovn_reference_slots WHERE chat=? AND code=? AND day=?",
+                                             (chat, detail["code"].upper(), day_key)).fetchall()
+                        if len(context) == 1:
+                            targets = context
+                    context = [r for r in context if r["day"] == day_key]
+                if len(context) == 1:
+                    r = context[0]
+                    day = date.fromisoformat(r["day"])
+                    clock = detail["clock"] if detail else confirmed["clock"]
+                    suffix = (clock or "") + (" " + detail["term"] if detail and detail["term"] else "")
+                    rows = _dated_reference_rows(f"{r['code']} {day:%d/%m/%Y} OVN {suffix}", posted)
+            if not (rows or events or cancelled or (prior and (edited or message.get("edit_date")))):
                 return
             db.execute("INSERT OR REPLACE INTO ovn_reference_messages VALUES(?,?,?,?)",
                        (chat, mid, revision, int(cancelled)))
-            db.execute("DELETE FROM ovn_reference_slots WHERE chat=? AND mid=?", (chat, mid))
+            keep = set()
+            for code, day, starts, minutes in rows:
+                if not self.get_route(code) or self.overnight_roster_status(day).get(code) == "out":
+                    continue
+                day_key = day.isoformat()
+                matches = [r for r in (*own, *targets) if r["code"] == code and r["day"] == day_key]
+                original = matches[0]["mid"] if matches else mid
+                attach_to_existing = extra or (not reply_mid and
+                    (starts is not None or re.search(_REFERENCE_CONFIRMED, text, _FLAGS)))
+                if not matches and not prior and attach_to_existing:
+                    pending = db.execute("SELECT mid,starts FROM ovn_reference_slots WHERE chat=? AND code=? AND day=?",
+                                         (chat, code, day_key)).fetchall()
+                    if len(pending) == 1 and (pending[0]["starts"] in (None, starts) or starts is None):
+                        original = pending[0]["mid"]
+                if original == mid:
+                    keep.add(code)
+                latest = db.execute("""SELECT max(version) FROM (
+                    SELECT version FROM ovn_reference_updates WHERE chat=? AND original=? AND code=? AND day=?
+                    UNION ALL SELECT version FROM ovn_reference_messages WHERE chat=? AND mid=?)""",
+                    (chat, original, code, day_key, chat, original)).fetchone()[0]
+                if latest is None or latest <= revision:
+                    db.execute("""INSERT INTO ovn_reference_slots VALUES(?,?,?,?,?,?)
+                        ON CONFLICT(chat,mid,code) DO UPDATE SET day=excluded.day,
+                        starts=coalesce(excluded.starts,CASE WHEN day=excluded.day THEN starts END),
+                        minutes=coalesce(excluded.minutes,CASE WHEN day=excluded.day THEN minutes END)""",
+                        (chat, original, code, day_key, starts, minutes))
+                if original != mid:
+                    db.execute("INSERT OR REPLACE INTO ovn_reference_updates VALUES(?,?,?,?,?,?)",
+                               (chat, mid, code, original, day_key, revision))
+            for r in own:
+                if r["mid"] == mid and r["code"] not in keep:
+                    db.execute("DELETE FROM ovn_reference_slots WHERE chat=? AND mid=? AND code=?", (chat, mid, r["code"]))
             db.execute("DELETE FROM ovn_roster_events WHERE chat=? AND mid=?", (chat, mid))
             db.executemany("INSERT OR REPLACE INTO ovn_roster_events VALUES(?,?,?,?,?)",
                            [(chat, mid, code, day.isoformat(), status) for code, day, status in events])
-
-            db.executemany("INSERT INTO ovn_reference_slots VALUES(?,?,?,?,?,?)",
-                           [(chat, mid, code, day.isoformat(), starts, minutes)
-                            for code, day, starts, minutes in rows
-                            if self.get_route(code) is not None and self.overnight_roster_status(day).get(code) != "out"])
 
     def overnight_roster_status(self, day):
         with self._lock:
@@ -6422,9 +6521,36 @@ _TIME_FIRST_REFERENCE = re.compile(
     r"(?:ovn\s+)?(?:6|8|10|12|24)\s*(?:hours?|hrs?|h)(?:\s*\d+\s*s)?(?:\s+ovn)?", _FLAGS)
 
 
+_REFERENCE_CONFIRMED = r"(?:已(?:经|經)?(?:确认|確認|订|訂|定)|确认|確認|确定|確定|(?:sudah\s+|dah\s+)?(?:confirm(?:ed)?|booked))"
+_REFERENCE_OVN = r"(?:包夜|过夜|過夜|ovn|overnight)"
+_REFERENCE_CONFIRM_REPLY = re.compile(
+    rf"(?:{_REFERENCE_OVN}\s*)?{_REFERENCE_CONFIRMED}(?:\s*{_REFERENCE_OVN})?"
+    rf"(?:了|啦)?(?:\s*[,，]?\s*(?:时间待补|時間待補|time\s+tbc|{_COMPACT_TIME}))?\s*[.!。✅]?", _FLAGS)
+_REFERENCE_DETAIL = re.compile(
+    rf"(?:(?P<code>\d{{3}}|MM)\s+)?(?:(?P<day>{_OVN_DATE})\s+)?"
+    rf"(?:(?:补时间|補時間|时间|時間|改到|改成|time|at|start(?:s)?(?:\s+at)?)\s*[:：]?\s*)?"
+    rf"{_COMPACT_TIME}(?:\s+(?P<term>(?:6|8|10|12|24)\s*(?:hours?|hrs?|h|小时|小時)))?\s*[.!。]?", _FLAGS)
+
+
+def _reference_clock_text(text):
+    def clock(match):
+        period, hour, minute = match.groups()
+        pm = period in {"下午", "晚上", "晚", "傍晚"}
+        if period in {"晚上", "晚"} and hour == "12":
+            pm = False
+        minute = "30" if minute == "半" else (minute or "00")
+        return f"{hour}:{int(minute):02d}{'pm' if pm else 'am'}"
+    return re.sub(r"(凌晨|早上|上午|下午|晚上|傍晚|晚)\s*(1[0-2]|[1-9])\s*[点點时時]"
+                  r"(?:(半|\d{1,2})分?)?", clock, text)
+
+
 def _dated_reference_rows(text, posted):
     # Only date-specific declarations from the owner's selected prebooking group.
-    if (not text or re.search(r"[?？]|有没有|有沒有|待确认|待確認|取消|\b(?:ada|can|available|ask|wait|pending|cancel\w*|cc)\b", text, _FLAGS)):
+    text = _reference_clock_text(text or "")
+    text = re.sub(r"\b(?:time|timing)\s+(?:pending|to be confirmed)\b", "time tbc", text or "", flags=_FLAGS)
+    text = re.sub(r"(?:时间|時間|几点|幾點)\s*(?:待确认|待確認|(?:还没|還沒|未|尚未)(?:确定|確定|定|确认|確認))", "时间待补", text)
+    if (not text or re.search(r"[?？吗嗎]|能不能|可以吗|还没确认|還沒確認|可不可以|是否|能接|能包夜|可以接|等确认|等確認|(?:尚未|未|没|沒|不)[确確][定认認]|没[有訂订定]|沒有|不要|不[订訂定]|"
+                              r"(?:还没|還沒|未|不)\s*(?:confirm|book)|\b(?:not|no|belum|jangan|maybe|if|please confirm|confirm later|nak tanya)\b|有没有|有沒有|待确认|待確認|取消|\b(?:ada|can|available|ask|wait|pending|cancel\w*|cc)\b", text, _FLAGS)):
         return []
     if not re.search(r"\d/\d", text):
         tomorrow = (duty_day(posted) + timedelta(days=1)).strftime("%d/%m/%Y")
@@ -6451,6 +6577,13 @@ def _dated_reference_rows(text, posted):
     body = (text[:stamp.start()] + " " + tail).strip()
     body = re.sub(r"^\([a-z]+\)\s*", "", body, flags=_FLAGS)
     body = re.sub(r"^(?:明天|明日|tmr|tomorrow)\s*", "", body, flags=_FLAGS)
+    body = re.sub(r"^的\s*", "", body)
+    # Confirmations often precede the codes or join the two codes with 和/、.
+    if re.search(_REFERENCE_CONFIRMED, body, _FLAGS):
+        body = re.sub(rf"^(?:(?:{_REFERENCE_CONFIRMED}|{_REFERENCE_OVN})[\s:：,，]*)+", "", body, flags=_FLAGS) + (
+            " OVN" if re.search(_REFERENCE_OVN, body, _FLAGS) else "")
+        body = re.sub(r"(?<=\d)\s*(?:和|及|、|跟|与|與|，|and)\s*(?=\d{3}(?!\d))", " + ", body, flags=_FLAGS)
+        body = re.sub(r"(?<=\d)(?=[都已确確包])", " ", body)
     heading = re.match(r"(?:book\s+)?((?:\d{3}|MM)(?:[ +,&]+(?:\d{3}|MM))*)(?=\s|$)", body, _FLAGS)
     codes = re.findall(r"\d{3}|MM", heading[1], _FLAGS) if heading else []
     codes.extend(re.findall(r"^\s*(\d{3}|MM)\s+(?=(?:6|8|10|12)\s*(?:h|小))", body, _FLAGS | re.M))
