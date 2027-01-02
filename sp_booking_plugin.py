@@ -10348,8 +10348,12 @@ class _LiveAvailabilityBoards:
             db.execute("""INSERT OR IGNORE INTO overlap_notices(newer,older,chat,starts,ends,old_start,old_end,topic)
                 SELECT newer,older,chat,starts,ends,old_start,old_end,topic FROM room_booking_overlaps
                 WHERE min(ends,old_end)>?""",(stamp,))
-            rows = db.execute("""SELECT a.id,a.chat,a.topic,v.* FROM overlap_notices a JOIN room_booking_overlaps v
+            rows = db.execute("""SELECT a.id,a.chat,a.topic,v.*,o.amount AS old_amount,n.amount AS new_amount,
+                    CASE WHEN o.source_chat=a.chat AND o.source_message>0 THEN o.source_message
+                         WHEN o.target_chat=a.chat AND o.target_message>0 THEN o.target_message END AS old_mid
+                FROM overlap_notices a JOIN room_booking_overlaps v
                 USING(newer,older,chat,starts,ends,old_start,old_end)
+                JOIN bookings o ON o.id=v.older JOIN bookings n ON n.id=v.newer
                 WHERE a.decision IS NULL AND a.prompt IS NULL AND a.retry_at<=? AND min(v.ends,v.old_end)>?""",
                 (stamp,stamp)).fetchall()
         for row in rows:
@@ -10361,9 +10365,17 @@ class _LiveAvailabilityBoards:
                 begin=datetime.fromtimestamp(start,MYT)
                 return _slot_range(begin,datetime.fromtimestamp(end,MYT),duty_day(begin))
             minutes=(row["seconds"]+59)//60
-            question=(f"⚠️ {row['code']} overlaps by {minutes} minutes\nOriginal booking {slot(row['old_start'],row['old_end'])}"
-                      f"\nNew booking #{row['newer']}  {slot(row['starts'],row['ends'])}"
-                      "\nReply new to confirm the new booking or cc to cancel it.")
+            old_price = f" · RM{row['old_amount']}" if row["old_amount"] else ""
+            new_price = f" · RM{row['new_amount']}" if row["new_amount"] else ""
+            chat = str(row["chat"])
+            lines = [f"⚠️ {row['code']} overlaps by {minutes} minutes",
+                     f"Original booking #{row['older']} · {slot(row['old_start'],row['old_end'])}{old_price}"]
+            if row["old_mid"] and chat.startswith("-100") and chat[4:].isdigit():
+                lines.append(f"Open original booking: https://t.me/c/{chat[4:]}/{row['old_mid']}")
+            lines.extend([f"New booking #{row['newer']} · {slot(row['starts'],row['ends'])}{new_price}",
+                          f"Overlap: {slot(max(row['starts'],row['old_start']),min(row['ends'],row['old_end']))}",
+                          "Reply new to confirm the new booking or cc to cancel it."])
+            question = "\n".join(lines)
             try:
                 prompt=self.client.send(row["chat"],question,reply_to=row["original"] or None,
                                         message_thread_id=row["topic"] or None)
