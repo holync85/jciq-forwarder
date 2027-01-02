@@ -1305,11 +1305,31 @@ _RELATIVE_PACKAGE_LAST = re.compile(
     r"\s+(?:rm\s*)?(?P<price>[1-9]\d{1,5})\s+(?P<delay>[1-9]\d?)\s*min(?:s|utes?)?", _FLAGS)
 
 
+def _stacked_room_order(text):
+    """Read a source label followed by the ordinary order fields on separate lines."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) != 5 or _NONBOOKING.search(text) or _REVIEW_QUESTION.search(text):
+        return None
+    source, code, clock, price, sessions = lines
+    if (not re.fullmatch(r"[^\s/@?？]{1,64}", source) or source.isdigit()
+            or source.casefold() in {"cc", "hold", "off", "out", "no", "cancelled", "wait", "pending"}
+            or not re.fullmatch(r"[0-9]{2,4}|MM", code, _FLAGS)
+            or not re.fullmatch(_WORK_CLOCK_FIELD, clock, _FLAGS)
+            or not re.fullmatch(_WORK_PRICE_FIELD, price, _FLAGS)
+            or not re.fullmatch(r"[1-9]\d?\s*s", sessions, _FLAGS)):
+        return None
+    return f"{code} {clock} {price}"
+
+
 def _ordinary_work_line(text, *, allow_source=True, posted=None):
     """Normalize an ordinary native work order for the shared booking parser."""
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     while len(lines) > 1 and _is_work_order_note(lines[-1]):
         lines.pop()
+    if allow_source and len(lines) == 5:
+        stacked = _stacked_room_order("\n".join(lines))
+        if stacked:
+            return stacked
     relative = re.fullmatch(
         r"([0-9]{2,4}|MM)\s+([1-9]\d?)\s*min(?:utes?)?\s+(?:rm\s*)?([1-9]\d{1,5})"
         r"\s+([1-9]\d?)\s*(?:hr?s?|hours?)\s*[1-9]\d?s(?:\s*\n(?:华人生客|華人生客))?",
@@ -3265,7 +3285,7 @@ class Ledger:
             try:
                 order = _shared_room_slot(row["body"], row["code"], row["posted"])
                 trailing = _RELATIVE_PACKAGE_LAST.fullmatch(" ".join(row["body"].split()))
-                if not order and (trailing or row["rejected_mid"] is not None):
+                if not order and (trailing or row["rejected_mid"] is not None or _stacked_room_order(row["body"])):
                     line = _ordinary_work_line(row["body"], posted=row["posted"])
                     order = parse_order(line, datetime.fromtimestamp(row["posted"], MYT)) if line else None
             except OrderError:
