@@ -1813,6 +1813,7 @@ class OvernightOrder:
     status: str
     code_flags: tuple[str | None, ...] = ()
     member_slots: tuple[tuple[int, int], ...] = ()
+    slot_label: str = ""
 
 
 def _code(value):
@@ -2539,6 +2540,13 @@ class Ledger:
             );
             CREATE INDEX IF NOT EXISTS ovn_updates_by_original
                 ON ovn_reference_updates(chat,original,code,day,version);
+            CREATE TABLE IF NOT EXISTS ovn_decisions (
+                chat INTEGER, mid INTEGER, topic INTEGER, revision INTEGER, old_slots TEXT,
+                proposed TEXT, state TEXT, body TEXT, source TEXT, PRIMARY KEY(chat,mid)
+            );
+            CREATE TABLE IF NOT EXISTS ovn_reference_details (
+                chat INTEGER, mid INTEGER, body TEXT, source TEXT, PRIMARY KEY(chat,mid)
+            );
             CREATE TABLE IF NOT EXISTS ovn_source_topics (
                 chat INTEGER NOT NULL, topic INTEGER NOT NULL CHECK(topic>0), PRIMARY KEY(chat,topic)
             );
@@ -5466,6 +5474,52 @@ class Ledger:
                                    code_flags=tuple(r["flags"] for r in active),
                                    member_slots=tuple((r["starts"],r["ends"]) for r in active))
             ordered.append((order.start, first["id"], order))
+        # Include prebookings recorded only in the designated group. When the
+        # work ledger already contains that worker and time, show its priced row once.
+        with self._lock:
+            refs = self._db.execute("""SELECT s.*,d.body,d.source,
+                (SELECT flags FROM duty_overnight o WHERE o.day=s.day AND o.code=s.code) AS flags
+                FROM ovn_reference_slots s JOIN ovn_reference_groups USING(chat)
+                LEFT JOIN ovn_reference_details d USING(chat,mid) WHERE s.day=?
+                ORDER BY s.chat,s.mid,s.code""",(day.isoformat(),)).fetchall()
+        occupied = {(code,stamp) for _,_,order in ordered for code,(stamp,_) in zip(order.codes,order.member_slots)}
+        for _, group_rows in groupby(refs, itemgetter("chat","mid")):
+            members = [r for r in group_rows if (r["code"],r["starts"]) not in occupied]
+            if not members:
+                continue
+            first = members[0]
+            codes = tuple(r["code"] for r in members)
+            body = first["body"] or ""
+            prices = dict(re.findall(r"^\s*(\d{3}|MM)\s+(?:6|8|10|12|24)\s*(?:hours?|hrs?|h)\s+(?:RM\s*)?(\d+)\s*$",body,_FLAGS|re.M))
+            total_field = re.search(r"^\s*(?:Total|合计|总计)\s*[:：]?\s*(?:RM\s*)?(\d+(?:\.\d{1,2})?)\s*$",body,_FLAGS|re.M)
+            fee_field = re.search(r"^\s*(?:Driver|车费|車費)\s*[-:：]?\s*(?:RM\s*)?(\d+)\s*$",body,_FLAGS|re.M)
+            complete = not prices or set(codes)==set(prices)
+            fee = Decimal(fee_field[1]) if fee_field and complete else None
+            total = Decimal(total_field[1]) if total_field and complete else None
+            base = total-fee if total is not None and fee is not None else None
+            if total is None and prices and all(code in prices for code in codes):
+                base = sum(Decimal(prices[c]) for c in codes)
+                total = base+(fee or 0)
+            if total is None:
+                compact = re.search(r"\b(?:overnight|ovn)\s+(?:RM\s*)?(\d+)\s*$",body,_FLAGS)
+                if compact:
+                    total = Decimal(compact[1])
+            # A shared date does not imply a start time or an eight-hour duration.
+            slots = tuple((r["starts"], r["starts"]+r["minutes"]*60 if r["starts"] is not None and r["minutes"] else None)
+                          for r in members)
+            labels = []
+            for code,(begin,end) in zip(codes,slots):
+                label = "时间待补" if begin is None else _slot_time(datetime.fromtimestamp(begin,MYT),day)
+                if end is not None:
+                    label = _slot_range(datetime.fromtimestamp(begin,MYT),datetime.fromtimestamp(end,MYT),day)
+                labels.append(label)
+            slot_label = labels[0] if len(set(labels))==1 else " / ".join(f"{c} {v}" for c,v in zip(codes,labels))
+            stamp = min((begin for begin,_ in slots if begin is not None),default=_timestamp(datetime.combine(day,time(11),MYT)))
+            venue = next((line.strip() for line in body.splitlines() if re.search(r"\bhotel\b|酒店",line,_FLAGS) and len(line)<120),"")
+            service = "OVN" + (" · "+venue if venue else "")
+            order = OvernightOrder(stamp,stamp,first["source"] or "预约群","",codes,service,base,fee,total,"",
+                                   code_flags=tuple(r["flags"] for r in members),slot_label=slot_label)
+            ordered.append((stamp,first["mid"],order))
         return [order for _, _, order in sorted(ordered, key=itemgetter(0, 1))]
 
     def bind_overnight_reference_group(self, chat):
@@ -5479,7 +5533,124 @@ class Ledger:
              AND u.mid=? AND u.original=s.mid AND u.code=s.code AND u.day=s.day))""",
             (chat, mid, mid)).fetchall()
 
-    def observe_overnight_reference(self, message, *, edited=False):
+    def _review_overnight(self, db, message, rows, day_text, reply_mid, prior, username, source):
+        chat, mid = message["chat"]["id"], message["message_id"]
+        topic = source_topic(message) or 0
+        version = message.get("edit_date") or message["date"]
+        reply = message.get("reply_to_message") or {}
+        command = re.fullmatch(r"(new|cc)(?:\s+(\d{3}|MM))?", day_text, _FLAGS)
+        if command and reply_mid and source_topic(message) == source_topic(reply):
+            target = reply_mid
+            marker = re.search(r"^OVN #(\d+) ", reply.get("text") or "")
+            author = reply.get("from") or {}
+            if marker and author.get("is_bot") and username and author.get("username","").lower() == username:
+                target = int(marker[1])
+            case = db.execute("SELECT * FROM ovn_decisions WHERE chat=? AND mid=? AND topic=?",
+                              (chat,target,topic)).fetchone()
+            if case:
+                if marker and author.get("is_bot") and username and author.get("username","").lower() == username:
+                    stamp = re.search(r"^OVN #\d+ v(\d+) ", reply.get("text") or "")
+                    if not stamp or int(stamp[1]) != case["revision"]:
+                        return mid, "This request was edited. Reply to the latest prompt. 预约已编辑，请回复最新的确认提示。"
+                if case["state"] != "pending" or not _direct_worker_author(message):
+                    return (mid, "")
+                if command[1].lower() == "cc":
+                    db.execute("UPDATE ovn_decisions SET state='cc' WHERE chat=? AND mid=?", (chat,target))
+                    return mid, "Cc · Latest request discarded. Original kept. 最新预约已撤销，保留原单。"
+                proposed = json.loads(case["proposed"])
+                previous = json.loads(case["old_slots"])
+                corrected = command[2] and command[2].upper()
+                if corrected and len(proposed) != 1:
+                    return mid, "Please specify one worker per change. 请逐个编号更改。"
+                for slot in proposed:
+                    if corrected:
+                        slot[0] = corrected
+                    code, day, start, minutes = slot
+                    if not self.get_route(code) or self.overnight_roster_status(date.fromisoformat(day)).get(code) == "out":
+                        return mid, f"{code} unavailable or unregistered. Reply to the request with New + correct code, or Cc. 编号未绑定或已 OUT。请回复原消息 New 加正确编号，或 Cc。"
+                    if start and minutes and not any(old[1]==code and old[3]==start and old[4]==minutes for old in previous):
+                        clash = db.execute(f"SELECT 1 FROM bookings WHERE code=? AND starts<? AND ends>? AND state IN {OCCUPIED} LIMIT 1",
+                                           (code,start+minutes*60,start)).fetchone()
+                        if clash:
+                            return mid, f"{code} has another booking at that time. Original kept. 该时段已有其他预约，保留原单。"
+                # Check the exact records seen when asking. A later decision must
+                # never overwrite a booking that changed while this reply was pending.
+                existing = self._review_matches(db, chat, proposed)
+                for old in previous:
+                    current = db.execute("SELECT mid,code,day,starts,minutes FROM ovn_reference_slots WHERE chat=? AND mid=? AND code=?",
+                                         (chat,old[0],old[1])).fetchone()
+                    if not current or list(current) != old:
+                        return mid, "The original changed. Please repost the latest request. 原单已变更，请重发最新预约。"
+                if any(list(r) not in previous and any(n[0]==r["code"] for n in proposed) for r in existing) or len(previous) > len(proposed):
+                    return mid, "Several bookings match. Reply Cc here, then reply to the intended original with the updated booking. 有多张可能的原单，请先回复 Cc，再对要更改的原单回复完整预约。"
+                for old_mid, code, day, _, _ in previous:
+                    db.execute("DELETE FROM ovn_reference_slots WHERE chat=? AND mid=? AND code=? AND day=?",
+                               (chat,old_mid,code,day))
+                db.execute("INSERT OR REPLACE INTO ovn_reference_messages VALUES(?,?,?,0)",(chat,target,case["revision"]))
+                for code, day, start, minutes in proposed:
+                    db.execute("INSERT OR REPLACE INTO ovn_reference_slots VALUES(?,?,?,?,?,?)",
+                               (chat,target,code,day,start,minutes))
+                db.execute("INSERT OR REPLACE INTO ovn_reference_details VALUES(?,?,?,?)",
+                           (chat,target,case["body"],case["source"]))
+                db.execute("UPDATE ovn_decisions SET state='new' WHERE chat=? AND mid=?",(chat,target))
+                return mid, "New · Latest booking confirmed. 已采用最新预约：" + ", ".join(r[0] for r in proposed)
+        known = db.execute("SELECT * FROM ovn_decisions WHERE chat=? AND mid=?", (chat,mid)).fetchone()
+        if known and (known["revision"] >= version or known["state"] == "cc"):
+            return mid, ""
+        if not rows:
+            if known and known["state"] == "pending":
+                db.execute("UPDATE ovn_decisions SET state='cc',revision=? WHERE chat=? AND mid=?",(version,chat,mid))
+                return mid, "Pending change withdrawn. Original kept. 待确认更改已撤回，保留原单。"
+            return None
+        proposed = [[code,day.isoformat(),start,minutes] for code,day,start,minutes in rows]
+        matches = self._review_matches(db,chat,proposed)
+        anchored = self._reference_targets(db,chat,reply_mid) if reply_mid else []
+        own = self._reference_targets(db,chat,mid) if prior else []
+        if anchored or own:
+            anchor_ids = {(r["mid"],r["code"]) for r in (*anchored,*own)}
+            scoped = [r for r in matches if (r["mid"],r["code"]) in anchor_ids]
+            if scoped:
+                matches = scoped
+            # Explicitly linked same-code details and ordinary edits retain the
+            # existing fill-in workflow. A changed worker still needs a decision.
+            if own and matches and all(any(r["code"]==n[0] and (r["mid"],r["code"]) in anchor_ids
+                                   for n in proposed) for r in matches):
+                return None
+        if own and not matches and len(own)==len(proposed)==1 and own[0]["code"]!=proposed[0][0]:
+            matches = [db.execute("SELECT mid,code,day,starts,minutes FROM ovn_reference_slots WHERE chat=? AND mid=? AND code=?",
+                                  (chat,own[0]["mid"],own[0]["code"])).fetchone()]
+        if known and known["state"]=="pending" and not matches:
+            matches = [dict(zip(("mid","code","day","starts","minutes"),r)) for r in json.loads(known["old_slots"])]
+        if not matches and all(self.get_route(n[0]) for n in proposed) and not known:
+            return None
+        # Supplying a missing time for a single confirmed slot is unambiguous.
+        if len(proposed)==len(matches)==1 and matches[0]["code"]==proposed[0][0] and matches[0]["starts"] is None and proposed[0][2] is not None:
+            return None
+        db.execute("INSERT OR REPLACE INTO ovn_decisions VALUES(?,?,?,?,?,?, 'pending',?,?)",
+                   (chat,mid,topic,version,json.dumps([[r[k] for k in ("mid","code","day","starts","minutes")] for r in matches]),json.dumps(proposed),day_text,source))
+        old = ", ".join(dict.fromkeys(r["code"] for r in matches)) or "?"
+        new = ", ".join(n[0] for n in proposed)
+        return mid, (f"OVN #{mid} v{version} · {rows[0][1]:%d/%m} · {old} → {new}\n"
+                     "Possible duplicate or wrong code. Reply New to use the latest booking, or Cc to keep the original. For a typo, reply New + correct code.\n"
+                     "疑似重复预约或编号写错。回复 New 用最新单，Cc 保留原单。编号写错请回复 New 加正确编号。")
+
+    @staticmethod
+    def _review_matches(db, chat, proposed):
+        matches = {}
+        for code, day, start, minutes in proposed:
+            for row in db.execute("SELECT mid,code,day,starts,minutes FROM ovn_reference_slots WHERE chat=? AND day=?",
+                                  (chat,day)):
+                exact = row["code"] == code
+                similar = (code.isdigit() and row["code"].isdigit() and len(code)==len(row["code"])
+                           and (sorted(code)==sorted(row["code"]) or sum(a!=b for a,b in zip(code,row["code"]))==1))
+                a, length = row["starts"], row["minutes"]
+                if exact and a is not None and start is not None and length and minutes:
+                    exact = a < start+minutes*60 and start < a+length*60
+                if exact or (similar and a is not None and a==start and minutes and minutes==length):
+                    matches[row["mid"],row["code"]] = row
+        return list(matches.values())
+
+    def observe_overnight_reference(self, message, *, edited=False, username=None):
         chat = message["chat"]["id"]
         with self._lock:
             if not self._db.execute("SELECT 1 FROM ovn_reference_groups WHERE chat=?", (chat,)).fetchone():
@@ -5504,18 +5675,30 @@ class Ledger:
         detail = _REFERENCE_DETAIL.fullmatch(detail_text)
         confirmed = _REFERENCE_CONFIRM_REPLY.fullmatch(text)
         extra = re.fullmatch(r"\+\s*(?:多一个|多一個|再加)?\s*(\d{3}|MM)", text, _FLAGS)
-        if not (rows or events or cancelled or detail or (reply_mid and (confirmed or extra))
+        if not (rows or events or cancelled or detail or (reply_mid and (confirmed or extra or re.fullmatch(r"new(?:\s+(?:\d{3}|MM))?", text, _FLAGS)))
                 or edited or message.get("edit_date")):
             return
         with self._write() as db:
             targets = self._reference_targets(db, chat, reply_mid) if reply_mid else []
-            if cancelled and reply_mid:
-                mid = reply_mid
             prior = db.execute("SELECT version,cancelled FROM ovn_reference_messages WHERE chat=? AND mid=?",
                                (chat, mid)).fetchone()
-            if prior and (prior["cancelled"] or prior["version"] > revision or
-                          (prior["version"] == revision and not (cancelled or edited or message.get("edit_date")))):
+            if prior and (prior["cancelled"] or prior["version"] >= revision and not (edited and prior["version"]==revision)):
                 return
+            origin = message.get("forward_origin") or {}
+            source = ((origin.get("sender_user") or message.get("forward_from") or {}).get("first_name")
+                      or origin.get("sender_user_name") or message.get("forward_sender_name")
+                      or (message.get("from") or {}).get("first_name") or "")
+            decision = self._review_overnight(db,message,rows,text,reply_mid,prior,username,source)
+            if rows and not decision:
+                db.execute("INSERT OR REPLACE INTO ovn_reference_details VALUES(?,?,?,?)",(chat,mid,text,source))
+            if decision:
+                return decision
+            if cancelled and reply_mid:
+                mid = reply_mid
+                prior = db.execute("SELECT version,cancelled FROM ovn_reference_messages WHERE chat=? AND mid=?",
+                                   (chat, mid)).fetchone()
+                if prior and (prior["cancelled"] or prior["version"] > revision):
+                    return
             if cancelled and reply_mid:
                 if targets and all(r["mid"] != reply_mid for r in targets):
                     for r in targets:
@@ -6584,9 +6767,13 @@ def _dated_reference_rows(text, posted):
             " OVN" if re.search(_REFERENCE_OVN, body, _FLAGS) else "")
         body = re.sub(r"(?<=\d)\s*(?:和|及|、|跟|与|與|，|and)\s*(?=\d{3}(?!\d))", " + ", body, flags=_FLAGS)
         body = re.sub(r"(?<=\d)(?=[都已确確包])", " ", body)
+    short = re.fullmatch(r"(\d{3}|MM)\s*[^\w\s/?]*", body, _FLAGS)
+    if short:
+        return [(short[1].upper(),day,None,None)]
     heading = re.match(r"(?:book\s+)?((?:\d{3}|MM)(?:[ +,&]+(?:\d{3}|MM))*)(?=\s|$)", body, _FLAGS)
     codes = re.findall(r"\d{3}|MM", heading[1], _FLAGS) if heading else []
     codes.extend(re.findall(r"^\s*(\d{3}|MM)\s+(?=(?:6|8|10|12)\s*(?:h|小))", body, _FLAGS | re.M))
+    codes.extend(re.findall(r"^\s*(\d{3}|MM)\s*[-–]\s*(?:RM\s*)?\d+(?:\.\d+)?\s*$", body, _FLAGS | re.M))
     if not codes and (timed := _TIME_FIRST_REFERENCE.fullmatch(body)):
         codes.append(timed["worker"])
     term = re.search(r"(?<!\d)(6|8|10|12|24)\s*(?:hours?|hrs?|h|jam|(?:个|個)?\s*(?:小时|小時))(?![A-Za-z])", body, _FLAGS)
@@ -6702,6 +6889,7 @@ def _report_rows(day, orders):
         source = " ".join((order.agent or order.origin or "未注明").split())
         service = " ".join(service.split())
         slot = "待 In 确认开始时间" if order.status == "外出待签到" else _slot_range(start, end, day)
+        slot = order.slot_label or slot
         if order.total is None:
             price = amount = "金额待补"
         else:
@@ -6931,7 +7119,10 @@ class BookingBot:
                 if command == "/now":
                     self.show_now(message, " ".join(args))
                 elif command == "/ovndates":
-                    self.show_overnight_dates(message, args)
+                    if len(args) == 1 and (valid_code(args[0]) or re.fullmatch(_OVN_DATE,args[0])):
+                        self.show_board(message,"ovndates",args[0])
+                    else:
+                        self.show_overnight_dates(message, args)
                 elif command == "/list":
                     self.show_worker_schedule(message, args)
                 elif command == "/times":
@@ -7122,6 +7313,8 @@ class BookingBot:
                               report_user_id=self.report_user_id)
         if kind == "ovn":
             renderer.render_overnight(message)
+        elif kind == "ovndates":
+            renderer.show_overnight_dates(message,[duration])
         elif kind == "list":
             renderer.render_worker_schedule(message, duration)
         elif kind == "times":
@@ -8036,7 +8229,12 @@ class BookingBot:
         if not self.owner or not group(message):
             return False
         self.db.track_order_input(message)
-        self.db.observe_overnight_reference(message, edited=edited)
+        decision = self.db.observe_overnight_reference(message, edited=edited, username=self.username)
+        if decision:
+            target, answer = decision
+            if answer:
+                self.reply(dict(message,message_id=target),answer)
+            return True
         if _OVN_QUESTION.fullmatch((message.get("text") or "").strip()):
             return False
         if edited and message.get("edit_date"):
@@ -8545,7 +8743,7 @@ class _LiveAvailabilityBoards:
             mid = pages[index][0] if mode=="edit" else None
             now = datetime.now(MYT)
             body, markup = page if isinstance(page, tuple) else (page, None)
-            text = _stamp_board(body, now)
+            text = body if key[2] == "ovndates" else _stamp_board(body, now)
             with self.db._write() as db:
                 event = db.execute("""INSERT INTO availability_board_history
                         (chat,topic,kind,command_mid,duration,page_no,action,mid,stamp,before_pages,proposed_text,proposed_markup)
@@ -8642,7 +8840,7 @@ class _LiveAvailabilityBoards:
                 old = pages[index][1]
                 # On upgrade even an unchanged legacy page needs its first timestamp.
                 old_markup = pages[index][2] if len(pages[index]) > 2 else None
-                if old_markup == markup and old != body and _BOARD_FOOTER.sub("",old)==body:
+                if old_markup == markup and ((key[2] == "ovndates" and old == body) or (old != body and _BOARD_FOOTER.sub("",old)==body)):
                     continue
             self._deliver(key,command,duration,pages,private,index,page)
 
