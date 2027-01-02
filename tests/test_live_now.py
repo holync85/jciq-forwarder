@@ -92,6 +92,27 @@ class LiveNowTest(unittest.TestCase):
         self.assertEqual(self.wire.call_count, 3)
         self.assertFalse(self.db.open_order_reviews(fixture.fixture.DAY))
 
+    def test_named_checkin_and_checkout_update_both_private_now_replies(self):
+        order = self.post('275', 20, '275 315pm 6h750', at(14,23))
+        self.post('275', 21, 'in 275 6h3s', at(15,14), sender=fixture.WORKER,
+                  reply_to_message=order)
+        at_query = at(15,24)
+        schedule = self.bot.board_pages({'chat': {'id': 81, 'type': 'private'},
+                                         'message_id': 40, 'date': int(at_query.timestamp())}, 'list', '275')
+        self.assertIn('3.24pm-9.15pm  working', schedule[0])
+        self.assertEqual(self.db.release_no_shows(at(15,32)), 0)
+        for mid, delivered in ((41,101),(42,102)):
+            self.wire.return_value = {'message_id': delivered}
+            self.boards.publish({'chat': {'id': 81, 'type': 'private'}, 'message_id': mid},
+                                'now', '', ['Now scan pending'])
+        self.edits(at(15,32))
+        self.post('275', 22, 'Out 1 #b', at(15,33), sender=fixture.WORKER)
+        pages = dict(self.edits(at(15,33)))
+        self.assertEqual(set(pages), {101,102})
+        for text in pages.values():
+            self.assertIn('275',text)
+            self.assertNotIn('275👉',text)
+
     def test_latest_times_and_list_keep_parameters_through_restart(self):
         booking.datetime.now.return_value = at(13)
         self.query('/times 6pm', 1, 101)

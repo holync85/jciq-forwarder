@@ -148,7 +148,7 @@ class WorkOutcallTest(unittest.TestCase):
                              ['🇹🇭 222', '🇹🇭 977👉8:12pm'])
         schedule = self.query('/list 977', at(18, 21))
         self.assertNotIn('外出途中', schedule)
-        self.assertIn('6.21pm-8.12pm  booking', schedule)
+        self.assertIn('6.21pm-8.12pm  working', schedule)
         self.assertEqual(self.query('/now', at(20, 12)), 'Now\n🇹🇭 222/977')
         self.post('取消', 16, at(18, 25), reply_to_message=native(14, 'In1.3', ROOM, at(18, 12, 37)))
         self.assertEqual(self.query('/now', at(18, 25)), 'Now\n🇹🇭 222/977')

@@ -39,7 +39,7 @@ class StaffPauseTest(unittest.TestCase):
                                  ['🇹🇭 222', '🇹🇭 299👉8pm'])
         schedule = self.query('/list 299', at(17, 18))
         self.assertEqual(schedule.splitlines()[1:], [
-            '5.18pm-5.42pm  booking',
+            '5.18pm-5.42pm  working',
             '5.42pm-8pm  暂停接单', '8pm-3am  free',
         ])
         for command in ('/now', '/ovn', '/times 8pm'):

@@ -29,7 +29,7 @@ class TestWorkerList(unittest.TestCase):
         text = self.query()
         self.assertEqual(text.splitlines(), [
             '🇹🇭 222',
-            '12.15am-1am  booking',
+            '12.15am-1am  working',
             '1am-3am  free',
         ])
         self.assertTrue(self.host.dispatch('/LIST 222', chat=fixture.DESK, topic=8))
@@ -85,7 +85,7 @@ class TestWorkerList(unittest.TestCase):
         self.assertEqual(report.slots[0][2], report.ended_at)
         text = self.query()
         self.assertEqual(text.splitlines(), [
-            '🇹🇭 222', '已放工', '12.15am-1am  booking',
+            '🇹🇭 222', '已放工', '12.15am-1am  working',
         ])
 
     def test_screenshot_remaining_slots_at_message_time_and_exact_boundaries(self):
@@ -103,7 +103,7 @@ class TestWorkerList(unittest.TestCase):
             '10.45pm-11pm  Ovn standby', '11pm-7am  booking (OVN)',
         ])
         telegram.datetime.now.return_value = self.at(23)
-        self.assertEqual(self.query().splitlines()[1:], ['11pm-7am  booking (OVN)'])
+        self.assertEqual(self.query().splitlines()[1:], ['11pm-7am  working'])
 
     def test_roster_flags_header_and_future_shift(self):
         self.roster({'222': ('🇲🇾🇹🇭', True)}, starts={'222': self.at(14)})
