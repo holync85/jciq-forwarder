@@ -2544,6 +2544,10 @@ class Ledger:
                 chat INTEGER, mid INTEGER, topic INTEGER, revision INTEGER, old_slots TEXT,
                 proposed TEXT, state TEXT, body TEXT, source TEXT, PRIMARY KEY(chat,mid)
             );
+            CREATE TABLE IF NOT EXISTS ovn_review_prior_versions (
+                chat INTEGER, mid INTEGER, old_mid INTEGER, code TEXT, day TEXT,
+                starts INTEGER, minutes INTEGER, PRIMARY KEY(chat,mid,old_mid,code)
+            );
             CREATE TABLE IF NOT EXISTS ovn_reference_details (
                 chat INTEGER, mid INTEGER, body TEXT, source TEXT, PRIMARY KEY(chat,mid)
             );
@@ -5554,11 +5558,24 @@ class Ledger:
                         return mid, "This request was edited. Reply to the latest prompt. 预约已编辑，请回复最新的确认提示。"
                 if case["state"] != "pending" or not _direct_worker_author(message):
                     return (mid, "")
+                # Explicitly verified earlier copies of an original are retired
+                # only after a decision, within the same transaction as its result.
+                copies = [list(r) for r in db.execute("""SELECT old_mid,code,day,starts,minutes
+                    FROM ovn_review_prior_versions WHERE chat=? AND mid=?""",(chat,target))]
+                prior_slots = json.loads(case["old_slots"])
+                for old in prior_slots if copies else ():
+                    current = db.execute("""SELECT mid,code,day,starts,minutes FROM ovn_reference_slots
+                        WHERE chat=? AND mid=? AND code=?""",(chat,old[0],old[1])).fetchone()
+                    if not current or list(current)!=old or any(r not in prior_slots for r in copies):
+                        return mid, "Original changed. Please check the latest booking. 原单已变更，请核对最新预约。"
                 if command[1].lower() == "cc":
+                    for old_mid, code, day, _, _ in copies:
+                        db.execute("DELETE FROM ovn_reference_slots WHERE chat=? AND mid=? AND code=? AND day=?",
+                                   (chat,old_mid,code,day))
                     db.execute("UPDATE ovn_decisions SET state='cc' WHERE chat=? AND mid=?", (chat,target))
                     return mid, "Cc · Latest request discarded. Original kept. 最新预约已撤销，保留原单。"
                 proposed = json.loads(case["proposed"])
-                previous = json.loads(case["old_slots"])
+                previous = prior_slots
                 corrected = command[2] and command[2].upper()
                 if corrected and len(proposed) != 1:
                     return mid, "Please specify one worker per change. 请逐个编号更改。"
@@ -5581,7 +5598,7 @@ class Ledger:
                                          (chat,old[0],old[1])).fetchone()
                     if not current or list(current) != old:
                         return mid, "The original changed. Please repost the latest request. 原单已变更，请重发最新预约。"
-                if any(list(r) not in previous and any(n[0]==r["code"] for n in proposed) for r in existing) or len(previous) > len(proposed):
+                if any(list(r) not in previous and any(n[0]==r["code"] for n in proposed) for r in existing) or len(previous)-len(copies) > len(proposed):
                     return mid, "Several bookings match. Reply Cc here, then reply to the intended original with the updated booking. 有多张可能的原单，请先回复 Cc，再对要更改的原单回复完整预约。"
                 for old_mid, code, day, _, _ in previous:
                     db.execute("DELETE FROM ovn_reference_slots WHERE chat=? AND mid=? AND code=? AND day=?",
