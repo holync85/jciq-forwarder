@@ -7802,6 +7802,72 @@ class Ledger:
             db.execute("UPDATE bookings SET ends=? WHERE id=?", (max(row["starts"]+1,posted//60*60),row["id"]))
             return True
 
+    def restore_paid_dispatch_receipts(self, day):
+        """Use the original room message and the actual Telegram reply, including after midnight."""
+        with self._lock:
+            receipts=self._db.execute("""SELECT i.* FROM booking_intake i JOIN booking_intake o
+                ON o.chat=i.chat AND o.mid=i.reply_mid AND o.topic=i.topic AND o.day=i.day AND o.code=i.code
+                WHERE i.day=? AND i.source='room' AND o.source='room' AND i.revision=i.posted
+                AND o.body LIKE '%已付%' AND i.body LIKE '%in%' AND NOT EXISTS
+                (SELECT 1 FROM ovn_payments p WHERE p.chat=i.chat AND p.mid=i.mid)""",(day.isoformat(),)).fetchall()
+        for row in receipts:
+            chat={"id":row["chat"]}
+            topic={"is_topic_message":True,"message_thread_id":row["topic"]} if row["topic"] else {}
+            message={"chat":chat,"message_id":row["mid"],"date":row["posted"],**topic,
+                     "reply_to_message":{"chat":chat,"message_id":row["reply_mid"],**topic}}
+            if self._match_group_checkin(message,row["body"]):
+                print(f"Reconciled native prepaid OVN code={row['code']} order={row['reply_mid']} receipt={row['mid']}",flush=True)
+
+    def _recover_paid_dispatch(self, db, message, day, code, base, fee):
+        chat, mid, posted = message["chat"]["id"], message["message_id"], message["date"]
+        target=message.get("reply_to_message") or {}
+        ref=target.get("message_id",0)
+        if target.get("chat",{}).get("id")!=chat or not 0<ref<mid or source_topic(target)!=source_topic(message):
+            return
+        topic=source_topic(message) or 0
+        root=db.execute("""SELECT body,posted FROM booking_intake WHERE chat=? AND mid=? AND topic=?
+            AND day=? AND code=? AND source='room' AND posted<=?""",(chat,ref,topic,day.isoformat(),code,posted)).fetchone()
+        if not root or not _DRIVER_COLLECTION.fullmatch(root["body"].strip()):
+            return
+        fields=_room_dispatch_patch(root["body"],code,root["posted"])
+        if not fields or (int(fields["price"]),fields["fee"])!=(base,fee):
+            return
+        if db.execute("SELECT 1 FROM room_dispatches WHERE chat=? AND mid=? AND closed=1",(chat,ref)).fetchone():
+            return
+        existing=self._work_reply_candidates(db,chat,ref)
+        if existing:
+            return  # The normal receipt matcher validates the linked order and its state.
+        linked=db.execute("""SELECT body,mid,posted FROM booking_intake WHERE chat=? AND topic=? AND code=?
+            AND source='room' AND day=? AND mid>? AND mid<? AND posted BETWEEN ? AND ? ORDER BY mid""",
+            (chat,topic,code,day.isoformat(),ref,mid,root["posted"],posted)).fetchall()
+        observed=[]
+        for row in linked:
+            if _WAIT_CANCEL.fullmatch(row["body"].strip()) or _DRIVER_COLLECTION.fullmatch(row["body"].strip()):
+                return
+            signal=_canonical_work_checkin(row["body"]) or (_historical_work_signal(row["body"]) or (None,None))[0]
+            if signal:
+                if not signal.startswith("in"):
+                    return
+                observed.append(row)
+        if len(observed)>1 or (observed and posted-observed[0]["posted"]>3600):
+            return
+        start=(observed[0]["posted"] if observed else posted)//60*60
+        if observed and self._work_reply_candidates(db,chat,observed[0]["mid"]):
+            return
+        if db.execute("""SELECT 1 FROM bookings WHERE code=? AND state IN ('sent','held','sending','uncertain')
+            AND starts<=? AND ends>?""",(code,start,start)).fetchone():
+            return
+        order=WorkOvernight(code,"编号群",datetime.fromtimestamp(start,MYT),int(fields["hours"])*60,
+                            _dispatch_service(fields),base,fee)
+        if self.record_work_overnight(chat,ref,order)!="recorded":
+            return
+        booking=self.lookup(chat,ref)
+        db.execute("UPDATE room_dispatches SET booking_id=? WHERE chat=? AND mid=?",(booking.id,chat,ref))
+        if observed:
+            worker=observed[0]
+            db.execute("INSERT OR IGNORE INTO work_ovn_receipts VALUES(?,?,?)",(chat,worker["mid"],booking.id))
+            db.execute("INSERT OR IGNORE INTO booking_attendance VALUES(?,?,?,?)",(booking.id,chat,worker["mid"],worker["posted"]))
+
     def record_group_checkin(self, message, text):
         """An itemized cash/bank IN receipt can confirm several members of one overnight."""
         if len(text)>500 or not _direct_worker_author(message) or message.get("edit_date"):
@@ -7830,6 +7896,8 @@ class Ledger:
             local = self.work_codes(chat)
             if len(local)!=1 or local[0] not in members:
                 return
+            if members==local and message.get("reply_to_message"):
+                self._recover_paid_dispatch(db,message,day,local[0],parts[0],parts[-1])
             rows = db.execute("""SELECT b.id,b.code,b.amount,b.state,o.order_key FROM ovn_orders o
                 JOIN ovn_order_members m USING(order_key) JOIN bookings b ON b.id=m.booking_id
                 WHERE o.duty_day=? AND o.total_rm=? AND o.supplement_rm=? AND EXISTS
@@ -10723,6 +10791,7 @@ class _LiveAvailabilityBoards:
                 day = duty_day(now)
                 if day != archived_day:
                     self.db.archive_past_signals(day)
+                    self.db.restore_paid_dispatch_receipts(day)
                     self.db.restore_future_room_slots(now)
                     self.db.restore_early_bookings(now)
                     archived_day = day
@@ -10751,7 +10820,12 @@ class _LiveAvailabilityBoards:
                             relevant=[body for body in bodies if re.search(r"(?<!\d)900(?!\d)",body)]
                             state=( _board_states(list(enumerate(bodies))).get(code) if kind=="now" else
                                 any(_PAID_OVN_WAIT in body for body in relevant))
-                            print(f"OVN native audit code={code} originals={orders} {kind} pending={state}",flush=True)
+                            lines=[line for body in relevant for line in body.splitlines() if code in line or "booking (OVN)" in line]
+                            if kind=="ovnbook":
+                                booked=[o for o in self.db.overnight_orders(day) if code in o.codes]
+                                lines=[(o.slot_label or _slot_range(datetime.fromtimestamp(o.start,MYT),datetime.fromtimestamp(o.end,MYT),day),
+                                        str(o.total),"BANK" in o.service) for o in booked]
+                            print(f"OVN native audit code={code} originals={orders} {kind} pending={state} rows={lines}",flush=True)
                     audited_receipts = True
             except Exception:
                 log.exception("Now / Ovn 名单刷新失败，将重试。")
