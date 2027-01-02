@@ -7207,24 +7207,44 @@ class BookingBot:
             rows = self.db.overnight_starts(probe, roster_day=basis, references=True) if basis else None
             planned = self.db.overnight_roster_status(day)
             tomorrow = self.db.overnight_roster_status(day+timedelta(days=1))
-            booked = {r[0] for r in self.db._db.execute("""SELECT DISTINCT code FROM ovn_reference_slots
-                JOIN ovn_reference_groups USING(chat) WHERE day=?""", (day.isoformat(),))}
             begin = datetime.combine(day, time(3), MYT)
-            booked.update(r[0] for r in self.db._db.execute(f"""SELECT DISTINCT b.code FROM bookings b
-                WHERE b.state IN {OCCUPIED} AND {IS_OVERNIGHT_BOOKING} AND b.starts>=? AND b.starts<?""",
-                (_timestamp(begin), _timestamp(begin+timedelta(days=1)))))
+            entries = self.db._db.execute(f"""
+                WITH slots(code, starts, confirmed) AS (
+                    SELECT code, starts, 1 FROM ovn_reference_slots
+                    JOIN ovn_reference_groups USING(chat) WHERE day=?
+                    UNION ALL
+                    SELECT b.code, b.starts, b.state='sent' FROM bookings b
+                    WHERE b.state IN {OCCUPIED} AND {IS_OVERNIGHT_BOOKING}
+                      AND b.starts>=? AND b.starts<?
+                )
+                SELECT code, starts, max(confirmed), (
+                    SELECT flags FROM duty_overnight o WHERE o.code=slots.code
+                    AND o.day<=? AND o.flags<>'' ORDER BY o.day DESC LIMIT 1)
+                FROM slots GROUP BY code, starts ORDER BY code, starts
+                """, (day.isoformat(), _timestamp(begin), _timestamp(begin+timedelta(days=1)),
+                      day.isoformat())).fetchall()
+            booked = {r[0] for r in entries}
             unavailable = booked | {code for code, status in planned.items() if status == "out"}
             unavailable.update(code for code, status in tomorrow.items() if status == "out")
             if day == today:
                 unavailable.update(self.db.mirror_waiting_codes(now))
             ready = [(code, flags) for code, flags, _ in rows or [] if code not in unavailable]
-        heading = f"{day:%d/%m/%Y} · OVN"
-        if rows is None:
-            self.reply(message, heading + "\n名单待确认")
-            return
-        if basis != day:
+        heading = f"{day:%d/%m/%Y} · OVN Available"
+        if basis is not None and basis != day:
             heading += "（预计）"
-        self.reply_grouped_codes(message, heading, ready)
+        booking_lines = []
+        for code, group_rows in groupby(entries, itemgetter(0)):
+            slots = list(group_rows)
+            flags = slots[0][3] or ""
+            times = []
+            for _, stamp, confirmed, _ in slots:
+                if stamp is None:
+                    continue
+                label = _slot_time(datetime.fromtimestamp(stamp, MYT), day)
+                times.append(label if confirmed else label + "（待确认）")
+            booking_lines.append(f"{flags} {code}👉{' / '.join(times) or '时间待补'}".lstrip())
+        self.reply_grouped_codes(message, heading, ready, booking_lines=booking_lines,
+                                 empty="名单待确认" if rows is None else "暂无")
 
     def show_dated_overnight(self, message, inquiry):
         now = self.now().astimezone(MYT)
@@ -7356,9 +7376,11 @@ class BookingBot:
         self.reply_grouped_codes(message, heading, ready, later=later, mirror=mirror, clarifying=clarifying,
                                 pending=pending, early=early, holds=holds)
 
-    def reply_grouped_codes(self, message, heading, rows, *, later=(), mirror=(), clarifying=(), pending=(), early=(), holds=()):
-        if not rows and not later and not mirror and not clarifying and not pending and not early and not holds:
-            self.reply(message, heading + "\n暂无")
+    def reply_grouped_codes(self, message, heading, rows, *, later=(), mirror=(), clarifying=(), pending=(), early=(), holds=(),
+                            booking_lines=None, empty="暂无"):
+        has_entries = any((rows, later, mirror, clarifying, pending, early, holds))
+        if not has_entries and booking_lines is None:
+            self.reply(message, heading + "\n" + empty)
             return
         ranks = {"": 6, "🇲🇾": 0, "🇻🇳": 2, "🇹🇭": 3, "🇮🇩": 4, "🇱🇦": 5}
         pages = [heading]
@@ -7422,6 +7444,13 @@ class BookingBot:
             section="\n\n外出待确认"
             append(section,section)
             append_groups(clarifying,section)
+        if booking_lines is not None:
+            if not has_entries:
+                append("\n" + empty, "")
+            section = "\n\nOVN Booking"
+            append(section, "")
+            for line in booking_lines or ["暂无"]:
+                append("\n" + line, section)
         for page in pages:
             self.reply(message, page)
 
