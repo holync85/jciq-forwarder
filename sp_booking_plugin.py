@@ -3905,8 +3905,8 @@ class Ledger:
                 if header and _BODY.fullmatch(header["body"]):
                     return False  # Already supported by the ordinary booking and revision handlers.
                 root=mid
-                if self.lookup(chat,mid) or db.execute("SELECT 1 FROM work_ovn_receipts WHERE chat=? AND message_id=?",
-                                                       (chat,mid)).fetchone():
+                if self.lookup(chat,mid) or db.execute("SELECT 1 FROM work_ovn_receipts WHERE chat=? AND message_id=? AND (booking_id IS NOT NULL OR ?)",
+                                                       (chat,mid,"collection" not in patch)).fetchone():
                     return False
                 if recover and text.isdecimal():
                     # Legacy intake did not retain authors or numeric-message context.
@@ -3915,11 +3915,22 @@ class Ledger:
                         "SELECT 1 FROM booking_intake WHERE chat=? AND mid>? LIMIT 1",(chat,mid)).fetchone():
                     return False
                 if recover and "collection" in patch:
-                    later = db.execute("SELECT body FROM booking_intake WHERE chat=? AND topic=? AND mid>? AND day=?",
-                                       (chat,topic,mid,day.isoformat()))
-                    if any(_canonical_work_checkin(item[0]) or _historical_work_signal(item[0]) for item in later):
+                    later = db.execute("""SELECT body,reply_mid FROM booking_intake WHERE chat=? AND topic=?
+                        AND mid>? AND day=? ORDER BY mid""",(chat,topic,mid,day.isoformat()))
+                    for entry in later:
+                        note=entry["body"].strip()
+                        if (_canonical_work_checkin(note) or _historical_work_signal(note)
+                                or _WAIT_CANCEL.fullmatch(note) or _DRIVER_COLLECTION.fullmatch(note)):
+                            return False
+                        if entry["reply_mid"]==mid and not re.fullmatch(
+                                r"(?:去哪里|去哪裡|where(?: to)?)[?？]?|[0-9]{3}\s+[0-9.:]+\s*[ap]m\s+"
+                                r"[0-9]{1,6}\s+[A-Za-z][A-Za-z0-9 \-]{1,80}",note,_FLAGS):
+                            return False
+                    cancelled=db.execute("SELECT 1 FROM work_cancel_events WHERE chat=? AND message_id>? LIMIT 1",
+                                         (chat,mid)).fetchone()
+                    if cancelled:
                         return False
-                if recover and db.execute("""SELECT 1 FROM work_cancel_events WHERE chat=? AND message_id>?
+                elif recover and db.execute("""SELECT 1 FROM work_cancel_events WHERE chat=? AND message_id>?
                         UNION ALL SELECT 1 FROM booking_intake WHERE chat=? AND mid>? AND
                         (reply_mid=? OR lower(trim(body)) IN ('cc','cancel','取消')) LIMIT 1""",(chat,mid,chat,mid,mid)).fetchone():
                     return False
@@ -10725,6 +10736,22 @@ class _LiveAvailabilityBoards:
                             listed = any(re.search(r"(?<!\d)920(?!\d)", line) for line in lines)
                             detail = ("paid" if any("BANK RM840" in line for line in lines) else "unpaid") if kind=="ovnbook" else ""
                             print(f"OVN receipt board 920 {kind} listed={listed} {detail}",flush=True)
+                    code="900"
+                    with self.db.read_snapshot():
+                        intake=self.db._db.execute("""SELECT body FROM booking_intake WHERE day=? AND source='room'
+                            AND chat=? AND code=?""",(day.isoformat(),self.db.get_route(code),code)).fetchall()
+                        orders=sum(bool(_DRIVER_COLLECTION.fullmatch(row[0].strip())) for row in intake)
+                        reader=self.report_user_id or self.owner
+                        msg={"chat":{"id":reader,"type":"private"},"from":{"id":reader},"message_id":0}
+                        bot=BookingBot(self.db,self.client,self.owner,self.username,clock=lambda:now,
+                                       report_user_id=self.report_user_id)
+                        for kind in ("ovnbook","ovn","list","now"):
+                            pages=bot.board_pages(msg,kind,code if kind=="list" else "")
+                            bodies=[page[0] if isinstance(page,tuple) else page for page in pages]
+                            relevant=[body for body in bodies if re.search(r"(?<!\d)900(?!\d)",body)]
+                            state=( _board_states(list(enumerate(bodies))).get(code) if kind=="now" else
+                                any(_PAID_OVN_WAIT in body for body in relevant))
+                            print(f"OVN native audit code={code} originals={orders} {kind} pending={state}",flush=True)
                     audited_receipts = True
             except Exception:
                 log.exception("Now / Ovn 名单刷新失败，将重试。")
