@@ -130,3 +130,59 @@ class EarlyBookingTest(unittest.TestCase):
         self.post(None, 1002, "/now", at(13,40), sender={"id": fixture.fixture.OWNER})
         self.assertIn("222👉2:40pm", self.wire.call_args.args[1]["text"])
         self.assertEqual(self.db.lookup(fixture.ROOMS["222"], 15).end, at(14,40))
+
+    def wait_deadline(self):
+        return self.db._db.execute("SELECT follow_up FROM booking_waits").fetchone()[0]
+
+    def test_customer_not_here_alone_extends_then_real_checkin(self):
+        self.book()
+        self.post("222", 35, "顾客还没到", at(13,25), sender=fixture.WORKER)
+        self.assertEqual(self.wait_deadline(),int(at(13,40).timestamp()))
+        self.post(None, 1001, "/now", at(13,30), sender={"id": fixture.fixture.OWNER})
+        board = self.wire.call_args.args[1]["text"]
+        self.assertIn("顾客未到，继续等",board)
+        self.assertIn("222👉跟进 1:40pm",board)
+        self.post("222", 38, "in1/250", at(13,40), sender=fixture.WORKER)
+        self.post(None, 1002, "/now", at(13,40), sender={"id": fixture.fixture.OWNER})
+        self.assertIn("222👉2:40pm", self.wire.call_args.args[1]["text"])
+        self.assertEqual(self.db._db.execute("SELECT count(*) FROM booking_waits").fetchone()[0],0)
+
+    def test_each_wait_renews_once_and_only_cc_releases(self):
+        self.book()
+        self.post("222", 35, "Wait", at(13,25), sender=fixture.WORKER)
+        again = self.post("222", 38, "继续等待", at(13,38), sender=fixture.WORKER)
+        self.bot.handle(again)
+        self.assertEqual(self.wait_deadline(),int(at(13,53).timestamp()))
+        self.assertEqual(self.db.release_no_shows(at(13,55)),0)
+        self.assertFalse(self.free(13,55))
+        self.post("222", 39, "cc", at(13,56), sender=fixture.WORKER)
+        self.assertTrue(self.free(13,56))
+        self.assertEqual(self.db.lookup(fixture.ROOMS["222"],15).state,"cancelled")
+
+    def test_regular_booking_wait_past_midnight_and_cancel(self):
+        self.post("222", 19, "222 11.30pm 250 1h", at(23))
+        self.post("222", 22, "客人还没来", at(23,40), sender=fixture.WORKER)
+        self.assertEqual(self.db.release_no_shows(at(36)),0)
+        self.assertFalse(self.free(36))
+        self.post("222", 25, "取消", at(36), sender=fixture.WORKER)
+        self.assertTrue(self.free(36))
+        self.assertEqual(self.db.lookup(fixture.ROOMS["222"],19).state,"cancelled")
+
+    def test_non_wait_cancel_questions_and_wrong_room(self):
+        self.book()
+        self.post("263", 20, "wait", at(13,24), sender=fixture.WORKER)
+        self.post("222", 21, "顾客还没到吗？", at(13,24), sender=fixture.WORKER)
+        self.post("222", 22, "不要等", at(13,24), sender=fixture.WORKER)
+        self.assertIsNone(self.db._db.execute("SELECT 1 FROM booking_waits").fetchone())
+        self.post("222", 23, "WAIT", at(13,25), sender=fixture.WORKER)
+        self.post("222", 24, "不要取消", at(13,26), sender=fixture.WORKER)
+        self.post("222", 25, "cc?", at(13,27), sender=fixture.WORKER)
+        self.assertEqual(self.db.release_no_shows(at(13,40)),0)
+        self.assertFalse(self.free(13,40))
+
+    def test_quoted_checkin_after_original_end_uses_waited_booking(self):
+        self.book()
+        wait = self.post("222", 35, "wait", at(13,25), sender=fixture.WORKER)
+        self.post("222", 36, "in1/250", at(14,30), sender=fixture.WORKER, reply_to_message=wait)
+        self.assertEqual(self.db.lookup(fixture.ROOMS["222"],15).end,at(15,30))
+        self.assertTrue(self.free(15,30))
