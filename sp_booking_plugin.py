@@ -619,6 +619,11 @@ _NUMBERED_OUT = re.compile(rf"out\s*{_JOB_NUMBER}(?:(?:/|\s+)(?:rm\s*)?(?P<amoun
 _MIRROR_HEADER = re.compile(
     r"mirror[ \t]+now[ \t]+(?:rm[ \t]*)?([1-9]\d{0,5})[ \t]+"
     r"([1-9]\d?)[ \t]*(?:h|hr|hrs|hour|hours)(?:[ \t]*[1-9]\d?[ \t]*s)?", _FLAGS)
+_MIRROR_ARRIVAL = re.compile(
+    r"(?:客人|顾客|顧客)\s*(?:已(?:经|經)?\s*)?到(?:了)?\s*(?:mirror|照镜|照鏡)"
+    r"(?:[ \t]+(?:rm[ \t]*)?[1-9]\d{1,4})?(?:[ \t]+room)?[.!。！]?", _FLAGS)
+_MIRROR_ARRIVAL_WAIT = re.compile(
+    r"(?:wait(?:ing)?|still waiting|(?:客人|顾客|顧客)?(?:还在等|還在等|继续等|繼續等|等一下))[.!。！]?", _FLAGS)
 _MIRROR_SHORT = re.compile(r"(?:(rm)[ \t]*)?([1-9]\d{1,5})[ \t]+[1-9]\d?[ \t]*s[ \t]+mirror(?:[ \t]+r)?", _FLAGS)
 _LOCAL_MIRROR_PRICES = re.compile(r"(?P<code>[1-9]\d{2}|MM)\s*(?:看看|照镜|照鏡)\s*"
                                   r"(?:rm\s*)?[1-9]\d{1,3}\s*/\s*[1-9]\d{1,3}", _FLAGS)
@@ -658,7 +663,8 @@ def _mirror_offer(message, text):
     local_prices = _LOCAL_MIRROR_PRICES.fullmatch(lines[0]) if len(lines) == 1 else None
     pair = _MIRROR_PRICE_PAIR.fullmatch(" ".join(lines))
     listed = _MIRROR_CODE_LIST.fullmatch(" ".join(lines))
-    if pair:
+    arrival = len(lines) == 1 and _MIRROR_ARRIVAL.fullmatch(lines[0])
+    if pair or arrival:
         codes, minutes, amount = None, 60, ""
     elif listed:
         codes, minutes, amount = listed["codes"].split("-"), 60, listed["price"]
@@ -696,11 +702,12 @@ def _mirror_offer(message, text):
             or type(sent) is not int or not 0 < sent <= posted
             or duty_day(datetime.fromtimestamp(sent, MYT)) != duty_day(datetime.fromtimestamp(posted, MYT))):
         return None
-    label = "short:" + " ".join(text.lower().split()) if compact or local_prices or pair else "/".join(sorted(codes))
+    short = compact or local_prices or pair or arrival
+    label = "short:" + " ".join(text.lower().split()) if short else "/".join(sorted(codes))
     key = f"{sender['id']}:{sent}:{minutes}:{amount}:" + label
-    if (compact or local_prices or pair) and not origin and not any(k.startswith("forward_") for k in message):
+    if short and not origin and not any(k.startswith("forward_") for k in message):
         key += f":{message['chat']['id']}:{message['message_id']}"
-    return codes, minutes, amount, key
+    return codes, minutes, amount, key, bool(arrival)
 _WORK_PACKAGE_CHANGE = re.compile(
     rf"(?P<worker>[\w@'-]{{1,40}})[ \t]+change[ \t]+{_DURATION}[ \t]*[1-9]\d?[ \t]*s"
     r"[ \t]+\([ \t]*rm[ \t]*(?P<amount>[1-9]\d{0,5})[ \t]*\)", re.IGNORECASE)
@@ -2819,10 +2826,13 @@ class Ledger:
             # second for historical queries. Identical native posts alone cannot link rooms.
             if "acknowledged" not in columns:
                 db.execute("ALTER TABLE mirror_offers ADD COLUMN acknowledged INTEGER")
+            if "arrival_activity" not in columns:
+                db.execute("ALTER TABLE mirror_offers ADD COLUMN arrival_activity INTEGER")
                 db.execute("DROP VIEW IF EXISTS mirror_wait_intervals")
                 db.execute("DROP VIEW IF EXISTS mirror_candidate_status")
             db.execute(f"""CREATE VIEW IF NOT EXISTS mirror_candidate_status AS
-                SELECT o.*, CASE WHEN o.acknowledged IS NULL THEN min(o.posted+{CHECKIN_GRACE_SECONDS},
+                SELECT o.*, CASE WHEN o.arrival_activity IS NOT NULL OR o.acknowledged IS NULL
+                    THEN min(coalesce(o.arrival_activity,o.posted)+{CHECKIN_GRACE_SECONDS},
                     CAST(strftime('%s',o.day||'T03:00:00+08:00','+1 day') AS INTEGER))
                     ELSE CAST(strftime('%s',o.day||'T03:00:00+08:00','+1 day') AS INTEGER) END AS deadline, (
                     SELECT MIN(v.posted) FROM mirror_offers winner
@@ -4547,7 +4557,7 @@ class Ledger:
             return self._register_mirror_offer(db, message, offer)
 
     def _register_mirror_offer(self, db, message, offer):
-        codes, minutes, amount, origin = offer
+        codes, minutes, amount, origin, arrival = offer
         chat, mid, posted = message["chat"]["id"], message["message_id"], message["date"]
         topic = source_topic(message) or 0
         day = duty_day(datetime.fromtimestamp(posted, MYT)).isoformat()
@@ -4556,12 +4566,12 @@ class Ledger:
                 or self.is_ovn_source(chat, source_topic(message))):
             return False
         forwarded = any(k.startswith("forward_") for k in message)
-        db.execute("""INSERT INTO mirror_offers(chat,mid,code,topic,day,posted,origin,amount,minutes,forwarded)
-                      VALUES (?,?,?,?,?,?,?,?,?,?)
+        db.execute("""INSERT INTO mirror_offers(chat,mid,code,topic,day,posted,origin,amount,minutes,forwarded,arrival_activity)
+                      VALUES (?,?,?,?,?,?,?,?,?,?,?)
                       ON CONFLICT(chat,mid) DO UPDATE SET forwarded=1
                           WHERE excluded.forwarded=1 AND mirror_offers.origin=excluded.origin
                       ON CONFLICT(chat,topic,origin) DO NOTHING""",
-                   (chat,mid,bound[0],topic,day,posted,origin,amount,minutes,forwarded))
+                   (chat,mid,bound[0],topic,day,posted,origin,amount,minutes,forwarded,posted if arrival else None))
         row = db.execute("SELECT mid,booking_id FROM mirror_offers WHERE chat=? AND topic=? AND origin=?",
                          (chat,topic,origin)).fetchone()
         if row:
@@ -4617,6 +4627,46 @@ class Ledger:
                 return True
             db.execute("UPDATE mirror_short_context SET last_mid=? WHERE chat=? AND topic=?", (mid,chat,topic))
         return False
+
+    def follow_arrival_mirror(self, message, text):
+        """Apply a room update only to a single live arrival in the same topic."""
+        chat, mid, posted = message["chat"]["id"], message["message_id"], message["date"]
+        topic = source_topic(message) or 0
+        reply = message.get("reply_to_message")
+        cancel = text.casefold() in {"cc", "取消"}
+        waiting = bool(_MIRROR_ARRIVAL_WAIT.fullmatch(text))
+        ack = text.casefold() in {"r", "@", "ok", "okay", "ok ka", "收到", "好"}
+        named = (bool(re.fullmatch(r"[@\w'-]{1,40}", text))
+                 and text.casefold() in message["chat"].get("title", "").casefold())
+        if not (cancel or waiting or ack or named):
+            return False
+        if reply and (reply.get("chat",{}).get("id") != chat or (source_topic(reply) or 0) != topic):
+            return False
+        with self._write() as db:
+            rows = db.execute("""SELECT o.*, c.last_mid FROM mirror_candidate_status o
+                JOIN routes r ON r.code=o.code AND r.target=o.chat
+                LEFT JOIN mirror_short_context c ON c.chat=o.chat AND c.topic=o.topic AND c.original=o.mid
+                WHERE o.chat=? AND o.topic=? AND o.mid<? AND o.posted<=? AND o.deadline>?
+                AND o.closed IS NULL AND o.peer_checkin IS NULL
+                AND (? IS NULL OR EXISTS (SELECT 1 FROM mirror_copies copy WHERE copy.chat=o.chat
+                    AND copy.mid=? AND copy.original=o.mid)) LIMIT 2""",
+                (chat,topic,mid,posted,posted,reply and reply.get("message_id"),reply and reply.get("message_id"))).fetchall()
+            if len(rows) != 1 or rows[0]["arrival_activity"] is None:
+                return False
+            offer = rows[0]
+            if cancel:
+                db.execute("""UPDATE mirror_offers SET closed=?,close_mid=?,closed_by=?,close_reason='cancelled'
+                    WHERE chat=? AND mid=?""", (posted,mid,message["from"]["id"],chat,offer["mid"]))
+                return True
+            if not reply and not waiting and offer["last_mid"] != mid-1:
+                return False
+            if not (waiting or ack or (named and _local_package_worker(message,text,offer["code"])[0])):
+                return False
+            db.execute("""UPDATE mirror_offers SET arrival_activity=max(arrival_activity,?)
+                WHERE chat=? AND mid=?""", (posted,chat,offer["mid"]))
+            db.execute("""UPDATE mirror_short_context SET last_mid=max(last_mid,?) WHERE chat=? AND topic=?
+                AND original=?""", (mid,chat,topic,offer["mid"]))
+            return False
 
     def acknowledge_mirror(self, message, text):
         if not re.fullmatch(r"(?:ok(?:ay)?(?: (?:na )?ka)?|yes(?: ka)?|收到|好的?|可以|baik|boleh|ค่ะ|ได้ค่ะ)[.!！。]*", text, re.I):
@@ -8813,6 +8863,8 @@ class BookingBot:
         if (not edited and not message.get("edit_date") and message.get("date")
                 and _direct_worker_author(message, allow_quote=True)):
             if not message.get("quote"):
+                if self.db.follow_arrival_mirror(message, text):
+                    return True
                 self.db.acknowledge_mirror(message, text)
             if self.db.short_mirror_followup(message, text):
                 return True
